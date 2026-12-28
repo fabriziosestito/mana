@@ -5,9 +5,9 @@ end
 defmodule Conf.Inspect do
   @moduledoc """
   The Inspect protocol end to end: inspect/1 and IO.inspect through
-  Inspect.Algebra, Code.Identifier, and the leaf impls. The program uses
-  small maps only, because the flatmap key order matches the sorted order
-  of BEAM. It uses no pids, refs, or funs, because their rendering is
+  Inspect.Algebra, Code.Identifier, and the leaf impls. The program never
+  prints a map with two atom keys, because BEAM orders atom keys by atom
+  index. It uses no pids, refs, or funs, because their rendering is
   nondeterministic.
   """
 
@@ -58,10 +58,10 @@ defmodule Conf.Inspect do
     IO.puts(inspect({:ok, 1}))
     IO.puts(inspect({:error, {:nested, [1, 2]}, "msg"}))
 
-    # Maps: small, so the sorted flatmap order is deterministic on both sides.
+    # Maps: small, with keys whose order does not depend on the atom index.
     IO.puts(inspect(%{}))
     IO.puts(inspect(%{a: 1}))
-    IO.puts(inspect(%{a: 1, b: 2, z: 26}))
+    IO.puts(inspect(%{"a" => 1, "b" => 2, "z" => 26}))
     IO.puts(inspect(%{"bin" => 1, "key" => 2}))
     IO.puts(inspect(%{1 => :one, 2 => :two}))
     IO.puts(inspect(%{{:t, 1} => [:v], :atom => %{nested: true}}))

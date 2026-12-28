@@ -3,14 +3,14 @@ defmodule Conf.Json do
   Native JSON through `ManaJSON`, the Mana.Native binding of the mana_json
   package. On mana the encode and decode BIFs run in the native crate of the
   package. On the BEAM oracle `ManaJSON` cannot run, and the stub returns
-  an error, so the oracle uses Jason instead (see `Conf.JSON.lib/0`).
+  an error, so the oracle uses Jason instead (see `Conf.JsonLib.lib/0`).
   Encoded *bytes* can differ in key order and formatting. This program
   compares only DECODED structures and roundtrip booleans, never raw
   encoded output.
   """
 
   def go do
-    json = Conf.JSON.lib()
+    json = Conf.JsonLib.lib()
 
     # Fixed blobs decode identically on both runtimes.
     IO.puts(inspect(json.decode!(~s({"a":1,"b":[true,false,null],"s":"hi"}))))

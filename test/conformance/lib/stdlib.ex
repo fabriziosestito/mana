@@ -38,7 +38,9 @@ defmodule Conf.Stdlib do
     :erlang.display(Enum.any?([1, 2, 3], fn x -> x > 2 end))
     :erlang.display(Enum.with_index([:a, :b]))
     :erlang.display(Enum.flat_map([1, 2], fn x -> [x, x * 2] end))
-    :erlang.display(Enum.into([{:a, 1}, {:b, 2}], %{}))
+    # BEAM orders atom keys by atom index, so only one-key or sorted output is
+    # stable.
+    :erlang.display(Enum.sort(Enum.into([{:a, 1}, {:b, 2}], %{})))
 
     # Enum over ranges
     :erlang.display(Enum.to_list(1..5))
@@ -86,8 +88,8 @@ defmodule Conf.Stdlib do
     :erlang.display(Map.get(m, :a))
     :erlang.display(Map.get(m, :z, :default))
     :erlang.display(Map.has_key?(m, :b))
-    :erlang.display(Map.keys(m))
-    :erlang.display(Map.values(m))
+    :erlang.display(Enum.sort(Map.keys(m)))
+    :erlang.display(Enum.sort(Map.values(m)))
     :erlang.display(:maps.size(Map.put(m, :c, 3)))
 
     # Keyword lists

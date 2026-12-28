@@ -22,7 +22,7 @@ defmodule Conf.WsClient do
     # Native JSON on the Phoenix socket serializer path: ManaJSON (serde) on
     # the native binary, Jason on the BEAM oracle, where ManaJSON cannot run.
     # This proves that ManaJSON is a drop-in for the LiveView serializer.
-    Application.put_env(:phoenix, :json_library, Conf.JSON.lib())
+    Application.put_env(:phoenix, :json_library, Conf.JsonLib.lib())
 
     Application.put_env(:phx_app, PhxAppWeb.Endpoint,
       adapter: Bandit.PhoenixAdapter,

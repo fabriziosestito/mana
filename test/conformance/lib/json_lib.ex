@@ -1,4 +1,4 @@
-defmodule Conf.JSON do
+defmodule Conf.JsonLib do
   @moduledoc """
   Runtime pick of the JSON library for the conformance drivers.
 
