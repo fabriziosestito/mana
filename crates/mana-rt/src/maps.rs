@@ -80,8 +80,7 @@ pub(crate) fn raise_map_err(ctx: &mut ProcCtx, tag_is_badmap: bool, culprit: u64
 
 /// Raises the error `{Tag, Culprit}`.
 pub(crate) fn raise_pair(ctx: &mut ProcCtx, tag: u64, culprit: u64) -> u64 {
-    let p = alloc_space(3);
-    ctx.global.eternal.lock().push((p as usize, false));
+    let p = mana_rt_alloc_eternal(ctx, 3, 0);
     unsafe {
         *p = (2 << 8) | KIND_TUPLE;
         *p.add(1) = tag;
