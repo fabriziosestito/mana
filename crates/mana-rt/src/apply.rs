@@ -1,7 +1,15 @@
 use super::*;
 
 extern "C" {
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$start$__DATA$mana_behaviours"
+    )]
     static __start_mana_behaviours: u64;
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$end$__DATA$mana_behaviours"
+    )]
     static __stop_mana_behaviours: u64;
 }
 
@@ -22,7 +30,15 @@ pub(crate) fn behaviours_of(m: u64) -> Vec<u64> {
 }
 
 extern "C" {
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$start$__DATA$mana_exports"
+    )]
     static __start_mana_exports: u64;
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$end$__DATA$mana_exports"
+    )]
     static __stop_mana_exports: u64;
 }
 

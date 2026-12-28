@@ -275,11 +275,17 @@ pub(crate) fn atom_by_name(name: &str) -> u64 {
 }
 
 // Closed-world atom table. Codegen plants one pointer per atom static in
-// the `mana_atoms` ELF section. The linker deduplicates them (linkonce_odr)
-// and provides the __start/__stop bounds. Every program registers the
+// the `mana_atoms` section. The linker deduplicates them (linkonce_odr) and
+// provides the bounds: __start/__stop on ELF, section$start/section$end on
+// Mach-O. Every program registers the
 // well-known atoms, so the section is never empty.
 extern "C" {
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$start$__DATA$mana_atoms"
+    )]
     static __start_mana_atoms: u64;
+    #[cfg_attr(target_os = "macos", link_name = "\u{1}section$end$__DATA$mana_atoms")]
     static __stop_mana_atoms: u64;
 }
 

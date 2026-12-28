@@ -338,6 +338,7 @@ dependencies = [
  "crossbeam-queue",
  "getrandom",
  "hmac",
+ "libc",
  "mana-abi",
  "miniz_oxide",
  "mio",

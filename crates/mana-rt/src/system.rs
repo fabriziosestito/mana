@@ -407,7 +407,11 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
             unsafe {
                 *t = (2 << 8) | KIND_TUPLE;
                 *t.add(1) = atom_intern(b"unix");
-                *t.add(2) = atom_intern(b"linux");
+                *t.add(2) = atom_intern(if cfg!(target_os = "macos") {
+                    b"darwin"
+                } else {
+                    b"linux"
+                });
             }
             t as u64
         }

@@ -36,20 +36,29 @@ pub(crate) fn bytes_to_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
 
 pub(crate) fn posix_atom(e: &std::io::Error) -> u64 {
     let name: &[u8] = match e.raw_os_error() {
-        Some(libc) => match libc {
-            1 => b"eperm",
-            2 => b"enoent",
-            9 => b"ebadf",
-            13 => b"eacces",
-            17 => b"eexist",
-            18 => b"exdev",
-            20 => b"enotdir",
-            21 => b"eisdir",
-            22 => b"einval",
-            28 => b"enospc",
-            36 => b"enametoolong",
+        Some(errno) => match errno {
+            libc::EPERM => b"eperm",
+            libc::ENOENT => b"enoent",
+            libc::EBADF => b"ebadf",
+            libc::EACCES => b"eacces",
+            libc::EEXIST => b"eexist",
+            libc::EXDEV => b"exdev",
+            libc::ENOTDIR => b"enotdir",
+            libc::EISDIR => b"eisdir",
+            libc::EINVAL => b"einval",
+            libc::ENOSPC => b"enospc",
+            libc::ENAMETOOLONG => b"enametoolong",
             // BEAM efile maps ENOTEMPTY to eexist. This is an old compatibility quirk.
-            39 => b"eexist",
+            libc::ENOTEMPTY => b"eexist",
+            libc::EMFILE => b"emfile",
+            libc::EPIPE => b"epipe",
+            libc::EADDRINUSE => b"eaddrinuse",
+            libc::EADDRNOTAVAIL => b"eaddrnotavail",
+            libc::ECONNREFUSED => b"econnrefused",
+            libc::ECONNRESET => b"econnreset",
+            libc::EHOSTUNREACH => b"ehostunreach",
+            libc::ENETUNREACH => b"enetunreach",
+            libc::ETIMEDOUT => b"etimedout",
             _ => b"einval",
         },
         None => match e.kind() {

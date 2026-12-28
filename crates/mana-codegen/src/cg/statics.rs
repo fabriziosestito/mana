@@ -1,5 +1,15 @@
 use crate::*;
 
+/// A Mach-O section name must carry its segment. The runtime reads the bounds
+/// of these sections through `section$start$__DATA$<name>`.
+fn table_section(name: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("__DATA,{name}")
+    } else {
+        name.to_string()
+    }
+}
+
 impl<'ctx, 'p> Cg<'ctx, 'p> {
     pub(crate) fn small_int(&self, n: i64) -> IntValue<'ctx> {
         debug_assert!((-(1i64 << 60)..(1i64 << 60)).contains(&n));
@@ -196,7 +206,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     g.set_initializer(&init);
                     g.set_constant(true);
                     g.set_alignment(8);
-                    g.set_section(Some("mana_behaviours"));
+                    g.set_section(Some(&table_section("mana_behaviours")));
                     g.set_linkage(Linkage::Internal);
                     g.as_pointer_value()
                 })
@@ -239,7 +249,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             g.set_initializer(&init);
             g.set_constant(true);
             g.set_alignment(8);
-            g.set_section(Some("mana_exports"));
+            g.set_section(Some(&table_section("mana_exports")));
             g.set_linkage(Linkage::Internal);
             used.push(g.as_pointer_value());
         }
@@ -252,7 +262,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             r.set_initializer(&g.as_pointer_value());
             r.set_constant(true);
             r.set_alignment(8);
-            r.set_section(Some("mana_atoms"));
+            r.set_section(Some(&table_section("mana_atoms")));
             r.set_linkage(Linkage::LinkOnceODR);
             used.push(r.as_pointer_value());
         }
