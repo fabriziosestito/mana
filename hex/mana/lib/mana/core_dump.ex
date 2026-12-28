@@ -14,7 +14,7 @@ defmodule Mana.CoreDump do
       {:ok, {_module, [{:debug_info, {:debug_info_v1, backend, data}}]}} ->
         case backend.debug_info(:core_v1, :elixir, data, []) do
           {:ok, core} ->
-            File.write!(out_path, :core_pp.format(core))
+            File.write!(out_path, :unicode.characters_to_binary(:core_pp.format(core)))
             :ok
 
           {:error, reason} ->

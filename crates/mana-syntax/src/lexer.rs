@@ -90,6 +90,22 @@ impl<'a> Lexer<'a> {
         c
     }
 
+    /// The character that starts with the byte `first`, which `bump` returned.
+    fn rest_of_char(&mut self, first: u8) -> char {
+        if first.is_ascii() {
+            return first as char;
+        }
+        // The source is a `str`, so a non-ASCII byte starts a whole character.
+        let bytes = &self.src[self.pos - 1..];
+        let len = first.leading_ones() as usize;
+        let c = std::str::from_utf8(&bytes[..len])
+            .ok()
+            .and_then(|s| s.chars().next())
+            .expect("a str holds whole characters");
+        self.pos += len - 1;
+        c
+    }
+
     fn skip_trivia(&mut self) {
         loop {
             match self.peek() {
@@ -290,7 +306,7 @@ impl<'a> Lexer<'a> {
                 None => return Err(format!("line {}: unterminated atom", self.line)),
                 Some(b'\'') => break,
                 Some(b'\\') => s.push(self.lex_escape()?),
-                Some(c) => s.push(c as char),
+                Some(c) => s.push(self.rest_of_char(c)),
             }
         }
         Ok(Tok::Atom(s))
@@ -303,7 +319,7 @@ impl<'a> Lexer<'a> {
                 None => return Err(format!("line {}: unterminated string", self.line)),
                 Some(b'"') => break,
                 Some(b'\\') => s.push(self.lex_escape()?),
-                Some(c) => s.push(c as char),
+                Some(c) => s.push(self.rest_of_char(c)),
             }
         }
         Ok(Tok::Str(s))
@@ -313,7 +329,7 @@ impl<'a> Lexer<'a> {
         match self.bump() {
             None => Err(format!("line {}: unterminated char", self.line)),
             Some(b'\\') => Ok(Tok::Char(self.lex_escape()? as i64)),
-            Some(c) => Ok(Tok::Char(c as i64)),
+            Some(c) => Ok(Tok::Char(self.rest_of_char(c) as i64)),
         }
     }
 
@@ -331,9 +347,51 @@ impl<'a> Lexer<'a> {
             b'e' => '\u{1b}',
             b's' => ' ',
             b'd' => '\u{7f}',
-            b'0' => '\0',
-            other => other as char,
+            b'0'..=b'7' => {
+                let mut code = (c - b'0') as u32;
+                for _ in 0..2 {
+                    match self.peek() {
+                        Some(d @ b'0'..=b'7') => code = code * 8 + (d - b'0') as u32,
+                        _ => break,
+                    }
+                    self.bump();
+                }
+                self.escaped_char(code)?
+            }
+            b'x' => {
+                let mut code = 0u32;
+                if self.peek() == Some(b'{') {
+                    self.bump();
+                    loop {
+                        match self.bump() {
+                            Some(b'}') => break,
+                            Some(d) if d.is_ascii_hexdigit() => {
+                                code = code.saturating_mul(16) + (d as char).to_digit(16).unwrap()
+                            }
+                            _ => return Err(format!("line {}: bad \\x escape", self.line)),
+                        }
+                    }
+                } else {
+                    for _ in 0..2 {
+                        match self.bump().and_then(|d| (d as char).to_digit(16)) {
+                            Some(d) => code = code * 16 + d,
+                            None => return Err(format!("line {}: bad \\x escape", self.line)),
+                        }
+                    }
+                }
+                self.escaped_char(code)?
+            }
+            b'^' => match self.bump() {
+                Some(c) => (c & 0x1f) as char,
+                None => return Err(format!("line {}: unterminated escape", self.line)),
+            },
+            other => self.rest_of_char(other),
         })
+    }
+
+    fn escaped_char(&self, code: u32) -> LexResult<char> {
+        char::from_u32(code)
+            .ok_or_else(|| format!("line {}: {:#x} is not a character", self.line, code))
     }
 }
 
