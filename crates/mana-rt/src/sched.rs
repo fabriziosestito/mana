@@ -370,11 +370,12 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                     let quiet = ctx.exc_class == find_atom("exit").unwrap_or(0)
                         && exit_reason_is_quiet(ctx.exc_reason);
                     if pid != 0 && !quiet {
-                        let mut class = String::new();
-                        let mut reason = String::new();
-                        write_term(ctx.exc_class, &mut class);
-                        write_term(ctx.exc_reason, &mut reason);
-                        eprintln!("mana: process <0.{}.0> exited: {} {}", pid, class, reason);
+                        eprintln!(
+                            "mana: process <0.{}.0> exited: {} {}",
+                            pid,
+                            term_text(ctx.exc_class),
+                            term_text(ctx.exc_reason)
+                        );
                     }
                     ctx.exc_reason
                 } else {

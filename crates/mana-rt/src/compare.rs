@@ -1,106 +1,105 @@
 use super::*;
 
+/// `==` and `<`. An integer and a float compare by value.
 #[no_mangle]
 pub extern "C" fn mana_rt_compare(a: u64, b: u64) -> i64 {
+    compare_terms(a, b, false) as i64
+}
+
+/// The term order. With `exact`, it is the order of map keys: an integer sorts
+/// before every float, at any depth, so `Equal` means `=:=`.
+pub(crate) fn compare_terms(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering::Equal;
     if a == b {
-        return 0;
+        return Equal;
     }
     let (ra, rb) = (type_rank(a), type_rank(b));
     if ra != rb {
-        return if ra < rb { -1 } else { 1 };
+        return ra.cmp(&rb);
     }
+    let words = |pa: *const u64, pb: *const u64, n: usize, exact: bool| {
+        (0..n)
+            .map(|i| unsafe { compare_terms(*pa.add(i), *pb.add(i), exact) })
+            .find(|c| c.is_ne())
+            .unwrap_or(Equal)
+    };
     match ra {
-        0 => {
-            if bignum_parts(a).is_some() || bignum_parts(b).is_some() {
-                if is_int_term(a) && is_int_term(b) {
-                    return int_cmp_exact(a, b);
-                }
-                let (x, y) = (num_val(a), num_val(b));
-                return (x > y) as i64 - (x < y) as i64;
-            }
-            if a & TAG_MASK == TAG_SMALL && b & TAG_MASK == TAG_SMALL {
-                let (x, y) = ((a as i64) >> 3, (b as i64) >> 3);
-                return (x > y) as i64 - (x < y) as i64;
-            }
-            let (x, y) = (num_val(a), num_val(b));
-            (x > y) as i64 - (x < y) as i64
-        }
-        1 => {
-            let (x, y) = (atom_bytes(a), atom_bytes(b));
-            match x.cmp(y) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            }
-        }
-        2 | 4 => {
-            let (x, y) = (a >> 4, b >> 4);
-            (x > y) as i64 - (x < y) as i64
-        }
-        3 => (a > b) as i64 - (a < b) as i64,
-        6 => unsafe {
+        0 => compare_numbers(a, b, exact),
+        1 => atom_bytes(a).cmp(atom_bytes(b)),
+        2 | 4 => (a >> 4).cmp(&(b >> 4)),
+        // The code address and the captures identify a fun. The address of the
+        // closure does not: the GC moves it.
+        3 => unsafe {
             let (pa, pb) = (a as *const u64, b as *const u64);
-            let (na, nb) = ((*pa >> 8) as usize, (*pb >> 8) as usize);
-            if na != nb {
-                return if na < nb { -1 } else { 1 };
-            }
-            for i in 0..na {
-                let c = mana_rt_compare(*pa.add(1 + i), *pb.add(1 + i));
-                if c != 0 {
-                    return c;
-                }
-            }
-            for i in 0..na {
-                let c = mana_rt_compare(*pa.add(1 + na + i), *pb.add(1 + na + i));
-                if c != 0 {
-                    return c;
-                }
-            }
-            0
+            (*pa.add(1), *pa)
+                .cmp(&(*pb.add(1), *pb))
+                .then_with(|| words(pa.add(2), pb.add(2), (*pa >> 16) as usize, exact))
         },
         5 => unsafe {
             let (pa, pb) = (a as *const u64, b as *const u64);
             let (na, nb) = ((*pa >> 8) as usize, (*pb >> 8) as usize);
-            if na != nb {
-                return if na < nb { -1 } else { 1 };
-            }
-            for i in 0..na {
-                let c = mana_rt_compare(*pa.add(1 + i), *pb.add(1 + i));
-                if c != 0 {
-                    return c;
-                }
-            }
-            0
+            na.cmp(&nb)
+                .then_with(|| words(pa.add(1), pb.add(1), na, exact))
         },
-        9 => {
-            let (xa, xb) = (bin_bytes(a), bin_bytes(b));
-            match xa.cmp(xb) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            }
-        }
+        6 => unsafe {
+            let (pa, pb) = (a as *const u64, b as *const u64);
+            let (na, nb) = ((*pa >> 8) as usize, (*pb >> 8) as usize);
+            na.cmp(&nb)
+                .then_with(|| words(pa.add(1), pb.add(1), na, true))
+                .then_with(|| words(pa.add(1 + na), pb.add(1 + na), na, exact))
+        },
         8 => unsafe {
             let (mut x, mut y) = (a, b);
             loop {
                 let (px, py) = ((x & !TAG_MASK) as *const u64, (y & !TAG_MASK) as *const u64);
-                let c = mana_rt_compare(*px, *py);
-                if c != 0 {
+                let c = compare_terms(*px, *py, exact);
+                if c.is_ne() {
                     return c;
                 }
                 x = *px.add(1);
                 y = *py.add(1);
                 if x == y {
-                    return 0;
+                    return Equal;
                 }
-                let (tx, ty) = (x & TAG_MASK == TAG_CONS, y & TAG_MASK == TAG_CONS);
-                match (tx, ty) {
-                    (true, true) => continue,
-                    _ => return mana_rt_compare(x, y),
+                if x & TAG_MASK != TAG_CONS || y & TAG_MASK != TAG_CONS {
+                    return compare_terms(x, y, exact);
                 }
             }
         },
-        _ => 0,
+        9 => bin_bytes(a).cmp(bin_bytes(b)),
+        _ => Equal,
+    }
+}
+
+fn compare_numbers(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
+    match (is_int_term(a), is_int_term(b)) {
+        (true, true) => int_cmp_exact(a, b).cmp(&0),
+        (true, false) if exact => std::cmp::Ordering::Less,
+        (false, true) if exact => std::cmp::Ordering::Greater,
+        (true, false) => compare_int_float(a, num_val(b)),
+        (false, true) => compare_int_float(b, num_val(a)).reverse(),
+        (false, false) if exact => num_val(a).total_cmp(&num_val(b)),
+        (false, false) => num_val(a)
+            .partial_cmp(&num_val(b))
+            .unwrap_or(std::cmp::Ordering::Equal),
+    }
+}
+
+/// A float at or above 2^53 is an integer, and the conversion of an integer
+/// that large to a float loses digits. So the comparison is between integers.
+fn compare_int_float(i: u64, f: f64) -> std::cmp::Ordering {
+    if f.abs() < 9007199254740992.0 {
+        return num_val(i).partial_cmp(&f).unwrap();
+    }
+    let (neg, mag) = int_mag(i).unwrap();
+    if neg != (f < 0.0) {
+        return neg.cmp(&(f < 0.0)).reverse();
+    }
+    let c = bigint::mag_cmp(&mag, &bigint::f64_to_mag(f.abs()));
+    if neg {
+        c.reverse()
+    } else {
+        c
     }
 }
 
@@ -156,6 +155,16 @@ pub extern "C" fn mana_rt_eq_exact(a: u64, b: u64) -> i64 {
                 KIND_MAP => {
                     for i in 0..2 * (ha >> 8) as usize {
                         if mana_rt_eq_exact(*pa.add(1 + i), *pb.add(1 + i)) == 0 {
+                            return 0;
+                        }
+                    }
+                    1
+                }
+                KIND_FUN => {
+                    for i in 0..1 + (ha >> 16) as usize {
+                        let (x, y) = (*pa.add(1 + i), *pb.add(1 + i));
+                        // Word 0 is the code address, not a term.
+                        if x != y && (i == 0 || mana_rt_eq_exact(x, y) == 0) {
                             return 0;
                         }
                     }
@@ -288,7 +297,7 @@ pub extern "C" fn mana_rt_subtract(ctx: *mut ProcCtx, left: u64, right: u64) -> 
         }
         let p = (t & !TAG_MASK) as *const u64;
         let h = unsafe { *p };
-        if let Some(pos) = rem.iter().position(|&r| mana_rt_compare(r, h) == 0) {
+        if let Some(pos) = rem.iter().position(|&r| mana_rt_eq_exact(r, h) == 1) {
             rem.remove(pos);
         } else {
             kept.push(h);

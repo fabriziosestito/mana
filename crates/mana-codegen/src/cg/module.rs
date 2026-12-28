@@ -168,9 +168,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ("binary", "list_to_bin", 1) => ("mana_rt_list_to_binary", 0, &[]),
                 ("binary", "referenced_byte_size", 1) => ("mana_rt_byte_size", 0, &[]),
                 ("binary", "compile_pattern", 1) => ("", 0, &[]),
-                // TODO(bitstring): Elixir.Float decomposes IEEE bits with
-                // sub-bit segments, so the precision ops go native (see the
-                // Elixir.Float entries below).
                 ("os", "system_time", 0) => {
                     ("mana_rt_system_time", 0, &[(1_000_000_000u64 << 3) | 0b001])
                 }
@@ -181,9 +178,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ("Elixir.System", "cmd", 3) => ("mana_rt_system_cmd", 0, &[]),
                 // TODO(bitstring): Float.round/ceil/floor decompose IEEE
                 // bits with sub-byte segments.
-                ("Elixir.Float", "round", 2) => ("mana_rt_float_prec", 0, &[0]),
-                ("Elixir.Float", "ceil", 2) => ("mana_rt_float_prec", 0, &[1]),
-                ("Elixir.Float", "floor", 2) => ("mana_rt_float_prec", 0, &[2]),
+                ("Elixir.Float", "round", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_ROUND]),
+                ("Elixir.Float", "ceil", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_CEIL]),
+                ("Elixir.Float", "floor", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_FLOOR]),
+                // TODO(bitstring): it matches the sign bit with a 1-bit segment.
+                ("io_lib_format", "signbit", 1) => ("mana_rt_float_signbit", 0, &[]),
                 _ => return Ok(false),
             };
         let f = self.fns.borrow()[fname];

@@ -80,6 +80,8 @@ pub(crate) fn export_table() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), 
     TABLE.get_or_init(|| exports().iter().map(|(k, v)| (*k, v.c_code)).collect())
 }
 
+// Compiled code reads only the leading ProcCtx fields, never `Global`.
+#[allow(improper_ctypes)]
 extern "C" {
     fn mana_call_fun(
         ctx: *mut ProcCtx,
@@ -401,7 +403,6 @@ pub(crate) fn is_cut_module(name: &[u8]) -> bool {
             | b"unicode"
             | b"persistent_term"
             | b"code"
-            | b"io_lib"
             | b"logger"
             | b"ets"
             | b"application"
@@ -420,6 +421,7 @@ pub(crate) fn is_cut_module(name: &[u8]) -> bool {
             | b"global"
             | b"global_group"
             | b"net_kernel"
+            | b"init"
             | b"zlib"
     )
 }
@@ -496,6 +498,43 @@ pub extern "C" fn mana_rt_code_app_dir(ctx: *mut ProcCtx, app: u64, is_priv: u64
 }
 
 #[no_mangle]
+pub extern "C" fn mana_rt_code_ensure_modules_loaded(ctx: *mut ProcCtx, mods: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut missing = Vec::new();
+    let mut cur = mods;
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return raise_badarg(ctx);
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        let m = unsafe { *p };
+        cur = unsafe { *p.add(1) };
+        if m & TAG_MASK != TAG_ATOM {
+            return raise_badarg(ctx);
+        }
+        if !module_is_compiled(m) {
+            missing.push(m);
+        }
+    }
+    if missing.is_empty() {
+        return known().ok;
+    }
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    for &m in missing.iter().rev() {
+        let pair = shared_tuple(roots.ctx, &[m, known().nofile]);
+        roots.prepend(list, pair);
+    }
+    let t = alloc_nursery(roots.ctx, 3);
+    unsafe {
+        *t = (2 << 8) | KIND_TUPLE;
+        *t.add(1) = atom_error();
+        *t.add(2) = roots.get(list);
+    }
+    t as u64
+}
+
+#[no_mangle]
 pub extern "C" fn mana_rt_code_ensure_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if m & TAG_MASK != TAG_ATOM {
@@ -534,7 +573,7 @@ extern "C" {
 }
 
 pub(crate) fn make_fun_undef_code() -> usize {
-    unsafe { &raw const mana_fun_undef as usize }
+    &raw const mana_fun_undef as usize
 }
 
 #[no_mangle]

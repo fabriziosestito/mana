@@ -83,6 +83,34 @@ pub extern "C" fn mana_rt_pid_to_list(ctx: *mut ProcCtx, pid: u64) -> u64 {
     bytes_to_charlist(ctx, s.as_bytes())
 }
 
+#[no_mangle]
+pub extern "C" fn mana_rt_ref_to_list(ctx: *mut ProcCtx, r: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if r & 0xF != REF_TAG4 {
+        return raise_badarg(ctx);
+    }
+    term_to_charlist(ctx, r)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_fun_to_list(ctx: *mut ProcCtx, f: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if type_rank(f) != 3 {
+        return raise_badarg(ctx);
+    }
+    term_to_charlist(ctx, f)
+}
+
+/// The runtime has no ports, so every argument is wrong.
+#[no_mangle]
+pub extern "C" fn mana_rt_port_to_list(ctx: *mut ProcCtx, _port: u64) -> u64 {
+    raise_badarg(unsafe { &mut *ctx })
+}
+
+fn term_to_charlist(ctx: &mut ProcCtx, t: u64) -> u64 {
+    utf8_to_codepoint_list(ctx, term_text(t).as_bytes())
+}
+
 pub(crate) fn parse_int_term(ctx: &mut ProcCtx, bytes: &[u8], base: u32) -> Option<u64> {
     let s = std::str::from_utf8(bytes).ok()?;
     if let Ok(v) = i64::from_str_radix(s, base) {
@@ -163,18 +191,46 @@ pub extern "C" fn mana_rt_atom_to_list(ctx: *mut ProcCtx, t: u64) -> u64 {
     if t & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
-    let bytes: Vec<u8> = atom_bytes(t).to_vec();
-    bytes_to_charlist(ctx, &bytes)
+    utf8_to_codepoint_list(ctx, atom_bytes(t))
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_atom_to_binary(ctx: *mut ProcCtx, t: u64) -> u64 {
+pub extern "C" fn mana_rt_atom_to_binary(ctx: *mut ProcCtx, t: u64, encoding: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if t & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
-    let bytes: Vec<u8> = atom_bytes(t).to_vec();
-    bytes_to_new_bin(ctx, &bytes)
+    let name = atom_bytes(t);
+    match atom_encoding(encoding) {
+        Some(AtomEncoding::Utf8) => bytes_to_new_bin(ctx, name),
+        Some(AtomEncoding::Latin1) => {
+            let latin1: Option<Vec<u8>> = String::from_utf8_lossy(name)
+                .chars()
+                .map(|c| u8::try_from(c as u32).ok())
+                .collect();
+            match latin1 {
+                Some(b) => bytes_to_new_bin(ctx, &b),
+                None => raise_badarg(ctx),
+            }
+        }
+        None => raise_badarg(ctx),
+    }
+}
+
+enum AtomEncoding {
+    Utf8,
+    Latin1,
+}
+
+fn atom_encoding(t: u64) -> Option<AtomEncoding> {
+    if t & TAG_MASK != TAG_ATOM {
+        return None;
+    }
+    match atom_bytes(t) {
+        b"utf8" | b"unicode" => Some(AtomEncoding::Utf8),
+        b"latin1" => Some(AtomEncoding::Latin1),
+        _ => None,
+    }
 }
 
 #[no_mangle]
@@ -210,12 +266,26 @@ pub extern "C" fn mana_rt_list_to_atom(ctx: *mut ProcCtx, l: u64, existing: u64)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_binary_to_atom(ctx: *mut ProcCtx, bin: u64, existing: u64) -> u64 {
+pub extern "C" fn mana_rt_binary_to_atom(
+    ctx: *mut ProcCtx,
+    bin: u64,
+    encoding: u64,
+    existing: u64,
+) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let Some((p, n)) = bin_parts(bin) else {
         return raise_badarg(ctx);
     };
     let bytes = unsafe { std::slice::from_raw_parts(p, n) };
+    let name = match atom_encoding(encoding) {
+        Some(AtomEncoding::Utf8) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        Some(AtomEncoding::Latin1) => Some(bytes.iter().map(|&b| b as char).collect()),
+        None => None,
+    };
+    let Some(name) = name else {
+        return raise_badarg(ctx);
+    };
+    let bytes = name.as_bytes();
     if existing != 0 {
         match atom_lookup(bytes) {
             Some(a) => a,

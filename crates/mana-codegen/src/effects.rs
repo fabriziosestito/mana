@@ -98,6 +98,7 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("list_to_tuple", 1)
             | ("tuple_to_list", 1)
             | ("binary_to_list", 1)
+            | ("binary_to_list", 3)
             | ("list_to_binary", 1)
             | ("list_to_bitstring", 1)
             | ("iolist_to_binary", 1)
@@ -106,6 +107,12 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("integer_to_list", 1)
             | ("integer_to_list", 2)
             | ("pid_to_list", 1)
+            | ("phash2", 1)
+            | ("phash2", 2)
+            | ("module_loaded", 1)
+            | ("ref_to_list", 1)
+            | ("fun_to_list", 1)
+            | ("port_to_list", 1)
             | ("binary_to_integer", 1)
             | ("binary_to_integer", 2)
             | ("list_to_integer", 1)
@@ -127,41 +134,84 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
     )
 }
 
-pub(crate) fn erlang_may_gc(name: &str, arity: usize) -> bool {
+/// A BIF may collect unless this list names it, so a missing entry costs a
+/// frame and not a dangling term. An entry must not reach `alloc_nursery`
+/// or a yield in the runtime. Floats and bignums do not collect: they fall back
+/// to old space.
+pub(crate) fn bif_may_gc(module: &str, name: &str, arity: usize) -> bool {
+    match module {
+        "erlang" => !erlang_never_gc(name, arity),
+        "math" | "logger" => false,
+        "maps" => !matches!((name, arity), ("get", 2 | 3) | ("is_key", 2) | ("size", 1)),
+        "ets" => !matches!(
+            (name, arity),
+            ("new", 2)
+                | ("insert", 2)
+                | ("insert_new", 2)
+                | ("delete", 2)
+                | ("delete_object", 2)
+                | ("match_delete", 2)
+                | ("member", 2)
+        ),
+        "persistent_term" => !matches!((name, arity), ("get", 1 | 2) | ("put", 2)),
+        _ => is_bif_module(module),
+    }
+}
+
+fn erlang_never_gc(name: &str, arity: usize) -> bool {
     matches!(
         (name, arity),
-        ("setelement", 3)
-            | ("memory", 0)
-            | ("decode_packet", 3)
-            | ("hibernate", 3)
-            | ("get_keys", 0)
-            | ("term_to_binary", 1)
-            | ("term_to_binary", 2)
-            | ("binary_to_term", 1)
-            | ("binary_to_term", 2)
-            | ("++", 2)
-            | ("--", 2)
-            | ("binary_part", 3)
-            | ("split_binary", 2)
-            | ("list_to_tuple", 1)
-            | ("tuple_to_list", 1)
-            | ("binary_to_list", 1)
-            | ("list_to_binary", 1)
-            | ("list_to_bitstring", 1)
-            | ("iolist_to_binary", 1)
-            | ("integer_to_binary", 1)
-            | ("atom_to_binary", 1)
-            | ("atom_to_binary", 2)
-            | ("atom_to_list", 1)
-            | ("float_to_binary", 1)
-            | ("float_to_binary", 2)
-            | ("float_to_list", 1)
-            | ("float_to_list", 2)
-            | ("apply", 2)
-            | ("apply", 3)
-            | ("raise", 3)
-            | ("nif_error", 1)
-            | ("nif_error", 2)
+        ("+" | "-" | "*" | "/" | "div" | "rem", 2)
+            | ("+" | "-", 1)
+            | ("band" | "bor" | "bxor" | "bsl" | "bsr", 2)
+            | (
+                "bnot" | "abs" | "float" | "trunc" | "round" | "floor" | "ceil",
+                1
+            )
+            | ("min" | "max" | "and" | "or" | "xor", 2)
+            | ("not", 1)
+            | ("<" | "=<" | ">" | ">=" | "==" | "/=" | "=:=" | "=/=", 2)
+            | (
+                "is_integer"
+                    | "is_atom"
+                    | "is_pid"
+                    | "is_port"
+                    | "is_reference"
+                    | "is_list"
+                    | "is_boolean"
+                    | "is_tuple"
+                    | "is_float"
+                    | "is_number"
+                    | "is_binary"
+                    | "is_bitstring"
+                    | "is_map",
+                1
+            )
+            | ("is_function", 1 | 2)
+            | ("is_record", 2 | 3)
+            | ("is_map_key" | "map_get" | "element", 2)
+            | (
+                "map_size" | "tuple_size" | "byte_size" | "bit_size" | "length" | "hd" | "tl",
+                1
+            )
+            | ("binary_to_float" | "list_to_float" | "iolist_size", 1)
+            | ("binary_to_integer" | "list_to_integer" | "phash2", 1 | 2)
+            | ("list_to_atom" | "list_to_existing_atom", 1)
+            | ("binary_to_atom" | "binary_to_existing_atom", 1 | 2)
+            | ("self" | "make_ref" | "node", 0)
+            | ("!", 2)
+            | ("send", 2 | 3)
+            | ("link" | "unlink", 1)
+            | ("monitor" | "exit" | "process_flag" | "register", 2)
+            | ("demonitor", 1 | 2)
+            | ("whereis" | "unregister" | "is_process_alive", 1)
+            | ("put", 2)
+            | ("get" | "erase", 1)
+            | ("send_after" | "start_timer", 3 | 4)
+            | ("cancel_timer", 1 | 2)
+            | ("monotonic_time" | "system_time" | "unique_integer", 0 | 1)
+            | ("convert_time_unit" | "function_exported", 3)
+            | ("module_loaded", 1)
     )
 }
 
@@ -445,34 +495,7 @@ pub(crate) fn expr_may_raise(
                         .iter()
                         .any(|a| expr_may_raise(a, cur_mod, raise_set, letrec_bound));
             }
-            if matches!(
-                module.as_str(),
-                "maps"
-                    | "io"
-                    | "unicode"
-                    | "persistent_term"
-                    | "code"
-                    | "io_lib"
-                    | "logger"
-                    | "ets"
-                    | "application"
-                    | "file"
-                    | "prim_file"
-                    | "erts_internal"
-                    | "elixir_erl"
-                    | "erl_eval"
-                    | "beam_lib"
-                    | "global"
-                    | "global_group"
-                    | "net_kernel"
-                    | "math"
-                    | "re"
-                    | "timer"
-                    | "gen_tcp"
-                    | "inet"
-                    | "zlib"
-                    | "crypto"
-            ) {
+            if module != "erlang" && is_bif_module(module) {
                 return true;
             }
             let callee = if module == "erlang" {
@@ -573,46 +596,7 @@ pub(crate) fn expr_may_gc(
                         .iter()
                         .any(|a| expr_may_gc(a, cur_mod, gc_set, letrec_bound));
             }
-            if module == "erlang" && erlang_may_gc(name, args.len()) {
-                return true;
-            }
-            if module == "maps"
-                && matches!(
-                    name.as_str(),
-                    "put"
-                        | "remove"
-                        | "merge"
-                        | "from_list"
-                        | "to_list"
-                        | "find"
-                        | "fold"
-                        | "keys"
-                        | "values"
-                        | "iterator"
-                        | "next"
-                        | "merge_with"
-                        | "take"
-                        | "update"
-                        | "update_with"
-                        | "foreach"
-                        | "with"
-                        | "without"
-                )
-            {
-                return true;
-            }
-            if matches!(
-                module.as_str(),
-                "io" | "unicode"
-                    | "re"
-                    | "timer"
-                    | "file"
-                    | "prim_file"
-                    | "gen_tcp"
-                    | "inet"
-                    | "crypto"
-                    | "zlib"
-            ) {
+            if bif_may_gc(module, name, args.len()) {
                 return true;
             }
             let callee_gc = module != "erlang"
@@ -735,34 +719,7 @@ pub(crate) fn cond_may_raise(
                 .for_each(|a| cond_may_raise(a, cur_mod, letrec_bound, base, deps));
         }
         Expr::Call { module, name, args } => {
-            if matches!(
-                module.as_str(),
-                "maps"
-                    | "io"
-                    | "unicode"
-                    | "persistent_term"
-                    | "code"
-                    | "io_lib"
-                    | "logger"
-                    | "ets"
-                    | "application"
-                    | "file"
-                    | "prim_file"
-                    | "erts_internal"
-                    | "elixir_erl"
-                    | "erl_eval"
-                    | "beam_lib"
-                    | "global"
-                    | "global_group"
-                    | "net_kernel"
-                    | "math"
-                    | "re"
-                    | "timer"
-                    | "gen_tcp"
-                    | "inet"
-                    | "zlib"
-                    | "crypto"
-            ) {
+            if module != "erlang" && is_bif_module(module) {
                 *base = true;
                 return;
             }
@@ -873,48 +830,7 @@ pub(crate) fn cond_may_gc(
                     .for_each(|a| cond_raise_arg_may_gc(a, cur_mod, letrec_bound, base, deps));
                 return;
             }
-            if module == "erlang" && erlang_may_gc(name, args.len()) {
-                *base = true;
-                return;
-            }
-            if module == "maps"
-                && matches!(
-                    name.as_str(),
-                    "put"
-                        | "remove"
-                        | "merge"
-                        | "from_list"
-                        | "to_list"
-                        | "find"
-                        | "fold"
-                        | "keys"
-                        | "values"
-                        | "iterator"
-                        | "next"
-                        | "merge_with"
-                        | "take"
-                        | "update"
-                        | "update_with"
-                        | "foreach"
-                        | "with"
-                        | "without"
-                )
-            {
-                *base = true;
-                return;
-            }
-            if matches!(
-                module.as_str(),
-                "io" | "unicode"
-                    | "re"
-                    | "timer"
-                    | "file"
-                    | "prim_file"
-                    | "gen_tcp"
-                    | "inet"
-                    | "crypto"
-                    | "zlib"
-            ) {
+            if bif_may_gc(module, name, args.len()) {
                 *base = true;
                 return;
             }

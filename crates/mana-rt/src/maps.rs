@@ -1,9 +1,6 @@
 use super::*;
 
 pub(crate) fn map_key_cmp(a: u64, b: u64) -> std::cmp::Ordering {
-    if a == b {
-        return std::cmp::Ordering::Equal;
-    }
     if let (Some((pa, la)), Some((pb, lb))) = (bin_parts(a), bin_parts(b)) {
         let (x, y) = unsafe {
             (
@@ -13,26 +10,7 @@ pub(crate) fn map_key_cmp(a: u64, b: u64) -> std::cmp::Ordering {
         };
         return x.cmp(y);
     }
-    let c = mana_rt_compare(a, b);
-    if c != 0 {
-        return c.cmp(&0);
-    }
-    if a == b {
-        return std::cmp::Ordering::Equal;
-    }
-    if a & TAG_MASK == TAG_BOXED
-        && matches!(unsafe { *(a as *const u64) } & 0xff, KIND_BIN | KIND_SUBBIN)
-    {
-        return std::cmp::Ordering::Equal;
-    }
-    if mana_rt_eq_exact(a, b) == 1 {
-        return std::cmp::Ordering::Equal;
-    }
-    if a & TAG_MASK == TAG_SMALL {
-        std::cmp::Ordering::Less
-    } else {
-        std::cmp::Ordering::Greater
-    }
+    compare_terms(a, b, true)
 }
 
 pub(crate) fn map_parts(m: u64) -> Option<(*mut u64, usize)> {
@@ -97,11 +75,16 @@ pub extern "C" fn mana_rt_map_pat_get(m: u64, key: u64) -> u64 {
 
 pub(crate) fn raise_map_err(ctx: &mut ProcCtx, tag_is_badmap: bool, culprit: u64) -> u64 {
     let tag = if tag_is_badmap { "badmap" } else { "badkey" };
+    raise_pair(ctx, atom_by_name(tag), culprit)
+}
+
+/// Raises the error `{Tag, Culprit}`.
+pub(crate) fn raise_pair(ctx: &mut ProcCtx, tag: u64, culprit: u64) -> u64 {
     let p = alloc_space(3);
     ctx.global.eternal.lock().push((p as usize, false));
     unsafe {
         *p = (2 << 8) | KIND_TUPLE;
-        *p.add(1) = atom_by_name(tag);
+        *p.add(1) = tag;
         *p.add(2) = culprit;
     }
     ctx.exc_class = atom_error();
@@ -373,10 +356,16 @@ pub extern "C" fn mana_rt_map_merge(ctx: *mut ProcCtx, m1: u64, m2: u64) -> u64 
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_map_iterator(ctx: *mut ProcCtx, m: u64) -> u64 {
+pub extern "C" fn mana_rt_map_iterator(ctx: *mut ProcCtx, m: u64, order: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if map_parts(m).is_none() {
         return raise_map_err(ctx, true, m);
+    }
+    // Maps keep their keys in term order, so both of these are the plain walk.
+    let forward =
+        order & TAG_MASK == TAG_ATOM && matches!(atom_bytes(order), b"undefined" | b"ordered");
+    if !forward {
+        return raise_pair(ctx, atom_intern(b"unsupported_iterator_order"), order);
     }
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, m];

@@ -372,6 +372,17 @@ pub extern "C" fn mana_rt_f2i(ctx: *mut ProcCtx, mode: u64, t: u64) -> u64 {
     make_int_mag(ctx, r < 0.0 && !mag.is_empty(), &mag)
 }
 
+/// io_lib_format:signbit/1: `"-"` or `[]`.
+#[no_mangle]
+pub extern "C" fn mana_rt_float_signbit(ctx: *mut ProcCtx, t: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    match num_of(t) {
+        Some((x, false)) if x.is_sign_negative() => bytes_to_charlist(ctx, b"-"),
+        Some((_, false)) => NIL,
+        _ => raise_badarg(ctx),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_float_prec(ctx: *mut ProcCtx, t: u64, prec: u64, mode: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -385,25 +396,56 @@ pub extern "C" fn mana_rt_float_prec(ctx: *mut ProcCtx, t: u64, prec: u64, mode:
     if !(0..=15).contains(&p) {
         return raise_badarg(ctx);
     }
-    let r = match mode {
-        0 => {
-            let s = format!("{:.*}", p as usize, x);
-            s.parse::<f64>().unwrap_or(x)
-        }
-        1 => {
-            let shift = 10f64.powi(p as i32);
-            (x * shift).ceil() / shift
-        }
-        _ => {
-            let shift = 10f64.powi(p as i32);
-            (x * shift).floor() / shift
-        }
+    let mode = match mode {
+        FLOAT_PREC_ROUND => Rounding::HalfAwayFromZero,
+        FLOAT_PREC_CEIL => Rounding::Up,
+        _ => Rounding::Down,
     };
-    box_float(ctx, r)
+    box_float(ctx, round_decimal(x, p as usize, mode))
 }
 
-pub(crate) fn display_float(f: f64) -> String {
-    let s = format!("{:.6e}", f);
+#[derive(Clone, Copy)]
+enum Rounding {
+    HalfAwayFromZero,
+    Up,
+    Down,
+}
+
+/// Rounds the exact decimal expansion of `x` to `places` fractional digits.
+fn round_decimal(x: f64, places: usize, mode: Rounding) -> f64 {
+    // No f64 has more than 1074 fractional digits, so nothing rounds here.
+    let exact = format!("{:.1074}", x.abs());
+    let point = exact.find('.').unwrap();
+    let (kept, rest) = exact.split_at(point + 1 + places);
+    let away = match mode {
+        Rounding::HalfAwayFromZero => rest.as_bytes()[0] >= b'5',
+        Rounding::Up => x > 0.0 && rest.bytes().any(|d| d != b'0'),
+        Rounding::Down => x < 0.0 && rest.bytes().any(|d| d != b'0'),
+    };
+    let mut digits: Vec<u8> = kept.bytes().filter(|&b| b != b'.').collect();
+    if away {
+        let mut i = digits.len();
+        loop {
+            if i == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if digits[i] < b'9' {
+                digits[i] += 1;
+                break;
+            }
+            digits[i] = b'0';
+        }
+    }
+    let digits = String::from_utf8(digits).unwrap();
+    let r: f64 = format!("{digits}e-{places}").parse().unwrap();
+    r.copysign(x)
+}
+
+/// C's `%.{digits}e`.
+pub(crate) fn scientific(f: f64, digits: usize) -> String {
+    let s = format!("{:.*e}", digits, f);
     match s.split_once('e') {
         Some((mant, exp)) => {
             let (sign, digits) = match exp.strip_prefix('-') {
@@ -416,24 +458,28 @@ pub(crate) fn display_float(f: f64) -> String {
     }
 }
 
+/// The `short` format: the fewest digits that read back as `f`, in the shorter
+/// of the decimal and the scientific form. From 2^53 it is always scientific.
 pub(crate) fn fmt_float(f: f64) -> String {
-    if f == f64::INFINITY || f == f64::NEG_INFINITY || f.is_nan() {
-        return "nan_or_inf".into();
+    let sci = format!("{:e}", f);
+    let (mant, exp) = sci.split_once('e').unwrap();
+    let sci = if mant.contains('.') {
+        format!("{mant}e{exp}")
+    } else {
+        format!("{mant}.0e{exp}")
+    };
+    if f.abs() >= 9007199254740992.0 {
+        return sci;
     }
-    let s = format!("{:?}", f);
-    if let Some(epos) = s.find(['e', 'E']) {
-        let (m, e) = s.split_at(epos);
-        let mant = if m.contains('.') {
-            m.to_string()
-        } else {
-            format!("{}.0", m)
-        };
-        return format!("{}{}", mant, e);
+    let mut dec = format!("{}", f);
+    if !dec.contains('.') {
+        dec.push_str(".0");
     }
-    if !s.contains('.') {
-        return format!("{}.0", s);
+    if sci.len() < dec.len() {
+        sci
+    } else {
+        dec
     }
-    s
 }
 
 #[no_mangle]
@@ -490,7 +536,7 @@ pub extern "C" fn mana_rt_float_to_binary(
         }
         s
     } else {
-        display_float(x)
+        scientific(x, 20)
     };
     if as_list != 0 {
         utf8_to_codepoint_list(ctx, s.as_bytes())

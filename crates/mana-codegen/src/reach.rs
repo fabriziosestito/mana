@@ -11,7 +11,6 @@ pub const BIF_MODULES: &[&str] = &[
     "unicode",
     "persistent_term",
     "code",
-    "io_lib",
     "logger",
     "ets",
     "application",
@@ -31,6 +30,7 @@ pub const BIF_MODULES: &[&str] = &[
     "global",
     "global_group",
     "net_kernel",
+    "init",
 ];
 
 pub(crate) fn is_bif_module(m: &str) -> bool {
@@ -637,6 +637,18 @@ pub(crate) fn static_list_len(e: &Expr) -> Option<usize> {
     }
 }
 
+/// Codegen lowers these calls to `io:put_chars(io_lib:format(Format, Args))`.
+pub(crate) fn is_io_format(module: &str, name: &str, arity: usize) -> bool {
+    module == "io" && matches!(name, "format" | "fwrite") && matches!(arity, 1..=3)
+}
+
+pub(crate) fn io_lib_format() -> FunName {
+    FunName {
+        name: "format".into(),
+        arity: 2,
+    }
+}
+
 pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut HashSet<FunName>) {
     match e {
         Expr::Var(_) | Expr::Lit(_) => {}
@@ -690,6 +702,9 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
                     arity: args.len(),
                 },
             ));
+            if is_io_format(module, name, args.len()) {
+                out.push(Edge::Remote("io_lib".into(), io_lib_format()));
+            }
             let mfa_args = match (module.as_str(), name.as_str(), args.len()) {
                 ("erlang", "spawn", 3)
                 | ("erlang", "spawn_link", 3)

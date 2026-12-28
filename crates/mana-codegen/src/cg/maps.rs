@@ -275,12 +275,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("size", 1) => self.map_size_of(f, argv[0]),
-            ("iterator", 1) => {
+            ("iterator", 1 | 2) => {
+                let order = match argv.get(1) {
+                    Some(&o) => o,
+                    None => self.atom_term("undefined")?,
+                };
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_map_iterator"),
-                        &[self.ctx_val().into(), argv[0].into()],
+                        self.rt_ptt_i64("mana_rt_map_iterator"),
+                        &[self.ctx_val().into(), argv[0].into(), order.into()],
                         "miter",
                     )
                     .map_err(be)?;

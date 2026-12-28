@@ -502,7 +502,6 @@ pub extern "C" fn mana_rt_system_cmd(ctx: *mut ProcCtx, cmd: u64, args: u64, _op
 
 #[no_mangle]
 pub extern "C" fn mana_rt_timer_tc(ctx: *mut ProcCtx, fun: u64, args: u64) -> u64 {
-    let ctxr = unsafe { &mut *ctx };
     let t0 = monotonic_epoch().elapsed();
     let v = mana_rt_apply_fun(ctx, fun, args);
     if v == EXC_SENTINEL {

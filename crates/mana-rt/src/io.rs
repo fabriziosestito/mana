@@ -2,35 +2,39 @@ use super::*;
 
 #[no_mangle]
 pub extern "C" fn mana_rt_display(term: u64) {
-    let mut out = String::new();
+    let mut out = Vec::new();
     write_term(term, &mut out);
-    out.push('\n');
-    let _ = std::io::stdout().write_all(out.as_bytes());
+    out.push(b'\n');
+    let _ = std::io::stdout().write_all(&out);
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_uncaught(ctx: *mut ProcCtx) -> ! {
     let ctx = unsafe { &*ctx };
-    let mut class = String::new();
-    let mut reason = String::new();
-    write_term(ctx.exc_class, &mut class);
-    write_term(ctx.exc_reason, &mut reason);
-    eprintln!("** exception {}: {}", class, reason);
+    eprintln!(
+        "** exception {}: {}",
+        term_text(ctx.exc_class),
+        term_text(ctx.exc_reason)
+    );
     std::process::exit(1);
 }
 
-/// TODO(unicode): code points beyond latin-1.
 #[no_mangle]
-pub extern "C" fn mana_rt_io_put_chars(ctx: *mut ProcCtx, data: u64) -> u64 {
+pub extern "C" fn mana_rt_io_put_chars(ctx: *mut ProcCtx, device: u64, data: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let mut out = Vec::new();
-    if iolist_flatten(data, &mut out).is_err() {
+    if chardata_flatten(data, &mut out).is_err() {
         return raise_badarg(ctx);
     }
     use std::io::Write;
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    if lock.write_all(&out).and_then(|_| lock.flush()).is_err() {
+    // TODO(io): a file device. Anything but standard_error is stdout.
+    let written = if device & TAG_MASK == TAG_ATOM && atom_bytes(device) == b"standard_error" {
+        std::io::stderr().write_all(&out)
+    } else {
+        let mut lock = std::io::stdout().lock();
+        lock.write_all(&out).and_then(|_| lock.flush())
+    };
+    if written.is_err() {
         return raise_badarg(ctx);
     }
     known().ok
@@ -118,165 +122,6 @@ pub extern "C" fn mana_rt_unicode_to_list(ctx: *mut ProcCtx, t: u64) -> u64 {
     fr[2]
 }
 
-pub(crate) fn format_engine(fmt: u64, args: u64) -> Result<Vec<u8>, ()> {
-    let mut fbytes = Vec::new();
-    chardata_flatten(fmt, &mut fbytes)?;
-    let mut argv = Vec::new();
-    let mut cur = args;
-    while cur != NIL {
-        if cur & TAG_MASK != TAG_CONS {
-            return Err(());
-        }
-        let p = (cur & !TAG_MASK) as *const u64;
-        unsafe {
-            argv.push(*p);
-            cur = *p.add(1);
-        }
-    }
-    let mut out = Vec::new();
-    let mut ai = 0;
-    let mut i = 0;
-    let mut next_arg = |ai: &mut usize| -> u64 {
-        let v = argv.get(*ai).copied().unwrap_or(NIL);
-        *ai += 1;
-        v
-    };
-    while i < fbytes.len() {
-        let b = fbytes[i];
-        if b != b'~' || i + 1 >= fbytes.len() {
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        let mut j = i + 1;
-        let mut width: Option<i64> = None;
-        let mut neg = false;
-        if fbytes.get(j) == Some(&b'-') {
-            neg = true;
-            j += 1;
-        }
-        if fbytes.get(j) == Some(&b'*') {
-            let w = next_arg(&mut ai);
-            if w & TAG_MASK == TAG_SMALL {
-                width = Some(w as i64 >> 3);
-            }
-            j += 1;
-        } else {
-            let mut digits = 0i64;
-            let mut any = false;
-            while let Some(&d) = fbytes.get(j) {
-                if d.is_ascii_digit() {
-                    digits = digits * 10 + (d - b'0') as i64;
-                    any = true;
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            if any {
-                width = Some(if neg { -digits } else { digits });
-            }
-        }
-        let mut prec: Option<usize> = None;
-        if fbytes.get(j) == Some(&b'.') {
-            j += 1;
-            if fbytes.get(j) == Some(&b'*') {
-                let p = next_arg(&mut ai);
-                if p & TAG_MASK == TAG_SMALL {
-                    prec = Some((p as i64 >> 3).max(0) as usize);
-                }
-                j += 1;
-            } else {
-                let mut digits = 0usize;
-                while let Some(&d) = fbytes.get(j) {
-                    if d.is_ascii_digit() {
-                        digits = digits * 10 + (d - b'0') as usize;
-                        j += 1;
-                    } else {
-                        break;
-                    }
-                }
-                prec = Some(digits);
-            }
-        }
-        while matches!(fbytes.get(j), Some(b't') | Some(b'l')) {
-            j += 1;
-        }
-        let pad = |out: &mut Vec<u8>, piece: Vec<u8>, width: Option<i64>| match width {
-            Some(w) => {
-                let w_abs = w.unsigned_abs() as usize;
-                let fill = w_abs.saturating_sub(piece.len());
-                if w < 0 {
-                    out.extend_from_slice(&piece);
-                    out.extend(std::iter::repeat(b' ').take(fill));
-                } else {
-                    out.extend(std::iter::repeat(b' ').take(fill));
-                    out.extend_from_slice(&piece);
-                }
-            }
-            None => out.extend_from_slice(&piece),
-        };
-        match fbytes.get(j) {
-            Some(b'n') => out.push(b'\n'),
-            Some(b'~') => out.push(b'~'),
-            Some(b's') => {
-                let a = next_arg(&mut ai);
-                let mut piece = Vec::new();
-                if a & TAG_MASK == TAG_ATOM {
-                    piece.extend_from_slice(atom_bytes(a));
-                } else {
-                    chardata_flatten(a, &mut piece)?;
-                }
-                pad(&mut out, piece, width);
-            }
-            Some(b'f') => {
-                let a = next_arg(&mut ai);
-                let Some((x, _)) = num_of(a) else {
-                    return Err(());
-                };
-                let piece = format!("{:.*}", prec.unwrap_or(6), x).into_bytes();
-                pad(&mut out, piece, width);
-            }
-            Some(b'e') => {
-                let a = next_arg(&mut ai);
-                let Some((x, _)) = num_of(a) else {
-                    return Err(());
-                };
-                let piece = display_float(x).into_bytes();
-                pad(&mut out, piece, width);
-            }
-            Some(b'p') | Some(b'w') => {
-                let a = next_arg(&mut ai);
-                let mut s = String::new();
-                write_term(a, &mut s);
-                pad(&mut out, s.into_bytes(), width);
-            }
-            Some(&other) => {
-                out.push(b'~');
-                out.push(other);
-            }
-            None => out.push(b'~'),
-        }
-        i = j + 1;
-    }
-    Ok(out)
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_io_format(ctx: *mut ProcCtx, fmt: u64, args: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Ok(out) = format_engine(fmt, args) else {
-        return raise_badarg(ctx);
-    };
-    use std::io::Write;
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    if lock.write_all(&out).and_then(|_| lock.flush()).is_err() {
-        return raise_badarg(ctx);
-    }
-    known().ok
-}
-
 pub(crate) fn bytes_to_charlist(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, NIL];
@@ -313,27 +158,17 @@ pub(crate) fn utf8_to_codepoint_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     fr[2]
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_io_lib_format(ctx: *mut ProcCtx, fmt: u64, args: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Ok(out) = format_engine(fmt, args) else {
-        return raise_badarg(ctx);
-    };
-    utf8_to_codepoint_list(ctx, &out)
+/// `write_term` for a log line. Latin-1 string bytes become U+FFFD.
+pub(crate) fn term_text(t: u64) -> String {
+    let mut out = Vec::new();
+    write_term(t, &mut out);
+    String::from_utf8_lossy(&out).into_owned()
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_io_lib_write(ctx: *mut ProcCtx, t: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let mut s = String::new();
-    write_term(t, &mut s);
-    utf8_to_codepoint_list(ctx, s.as_bytes())
-}
-
-pub(crate) fn write_term(t: u64, out: &mut String) {
+pub(crate) fn write_term(t: u64, out: &mut Vec<u8>) {
     match t & TAG_MASK {
         TAG_SMALL => {
-            out.push_str(&((t as i64) >> 3).to_string());
+            out.extend_from_slice(((t as i64) >> 3).to_string().as_bytes());
         }
         TAG_ATOM => unsafe {
             let p = (t & !TAG_MASK) as *const u64;
@@ -341,22 +176,22 @@ pub(crate) fn write_term(t: u64, out: &mut String) {
             let bytes = std::slice::from_raw_parts(p.add(1) as *const u8, len);
             write_atom(&String::from_utf8_lossy(bytes), out);
         },
-        _ if t == NIL => out.push_str("[]"),
+        _ if t == NIL => out.extend_from_slice(b"[]"),
         TAG_PID => {
             if t & 0xF == PID_TAG4 {
-                out.push_str(&format!("<0.{}.0>", t >> 4));
+                out.extend_from_slice(format!("<0.{}.0>", t >> 4).as_bytes());
             } else {
-                out.push_str(&format!("#Ref<0.{}>", t >> 4));
+                out.extend_from_slice(format!("#Ref<0.{}>", t >> 4).as_bytes());
             }
         }
         TAG_CONS => {
             if let Some(s) = printable_list(t) {
-                out.push('"');
-                out.push_str(&s);
-                out.push('"');
+                out.push(b'"');
+                out.extend_from_slice(&s);
+                out.push(b'"');
                 return;
             }
-            out.push('[');
+            out.push(b'[');
             let mut cur = t;
             loop {
                 unsafe {
@@ -366,16 +201,16 @@ pub(crate) fn write_term(t: u64, out: &mut String) {
                     if tail == NIL {
                         break;
                     } else if tail & TAG_MASK == TAG_CONS {
-                        out.push(',');
+                        out.push(b',');
                         cur = tail;
                     } else {
-                        out.push('|');
+                        out.push(b'|');
                         write_term(tail, out);
                         break;
                     }
                 }
             }
-            out.push(']');
+            out.push(b']');
         }
         TAG_BOXED => unsafe {
             let p = t as *const u64;
@@ -383,106 +218,112 @@ pub(crate) fn write_term(t: u64, out: &mut String) {
             match header & 0xff {
                 KIND_TUPLE => {
                     let arity = (header >> 8) as usize;
-                    out.push('{');
+                    out.push(b'{');
                     for i in 0..arity {
                         if i > 0 {
-                            out.push(',');
+                            out.push(b',');
                         }
                         write_term(*p.add(1 + i), out);
                     }
-                    out.push('}');
+                    out.push(b'}');
                 }
                 KIND_FLOAT => {
                     let f = f64::from_bits(*p.add(1));
-                    out.push_str(&display_float(f));
+                    out.extend_from_slice(scientific(f, 6).as_bytes());
                 }
-                KIND_FUN => out.push_str("#Fun<mana>"),
+                KIND_FUN => out.extend_from_slice(b"#Fun<mana>"),
                 KIND_MAP => {
                     let n = (header >> 8) as usize;
-                    out.push_str("#{");
+                    out.extend_from_slice(b"#{");
                     for i in 0..n {
                         if i > 0 {
-                            out.push(',');
+                            out.push(b',');
                         }
                         write_term(*p.add(1 + i), out);
-                        out.push_str("=>");
+                        out.extend_from_slice(b"=>");
                         write_term(*p.add(1 + n + i), out);
                     }
-                    out.push('}');
+                    out.push(b'}');
                 }
                 KIND_BIGNUM => {
                     let (neg, mag) = bignum_parts(t).unwrap();
                     if neg {
-                        out.push('-');
+                        out.push(b'-');
                     }
-                    out.push_str(&bigint::mag_to_decimal(mag));
+                    out.extend_from_slice(bigint::mag_to_decimal(mag).as_bytes());
                 }
                 KIND_BIN | KIND_SUBBIN => {
                     let bytes = bin_bytes(t);
-                    out.push_str("<<");
+                    out.extend_from_slice(b"<<");
                     // A binary of printable ASCII bytes prints as a string.
                     // Control characters do not qualify here. This differs
                     // from the rule for charlists.
                     if !bytes.is_empty() && bytes.iter().all(|&b| (0x20..=0x7e).contains(&b)) {
-                        out.push('"');
+                        out.push(b'"');
                         for &b in bytes {
                             // Only the quote gets an escape. A backslash prints raw.
                             if b == b'"' {
-                                out.push('\\');
+                                out.push(b'\\');
                             }
-                            out.push(b as char);
+                            out.push(b);
                         }
-                        out.push('"');
+                        out.push(b'"');
                     } else {
                         for (i, b) in bytes.iter().enumerate() {
                             if i > 0 {
-                                out.push(',');
+                                out.push(b',');
                             }
-                            out.push_str(&b.to_string());
+                            out.extend_from_slice(b.to_string().as_bytes());
                         }
                     }
-                    out.push_str(">>");
+                    out.extend_from_slice(b">>");
                 }
-                _ => out.push_str("#<unknown-boxed>"),
+                _ => out.extend_from_slice(b"#<unknown-boxed>"),
             }
         },
-        _ => out.push_str("#<unknown>"),
+        _ => out.extend_from_slice(b"#<unknown>"),
     }
 }
 
-pub(crate) fn write_atom(name: &str, out: &mut String) {
-    const RESERVED: &[&str] = &[
-        "after", "and", "andalso", "band", "begin", "bnot", "bor", "bsl", "bsr", "bxor", "case",
-        "catch", "cond", "div", "end", "fun", "if", "let", "maybe", "not", "of", "or", "orelse",
-        "receive", "rem", "try", "when", "xor",
-    ];
-    let plain = !name.is_empty()
-        && name.as_bytes()[0].is_ascii_lowercase()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'@')
-        && !RESERVED.contains(&name);
-    if plain {
-        out.push_str(name);
+/// Quotes as `erlang:display/1` does: reserved words stay bare, and Latin-1
+/// letters count as letters.
+pub(crate) fn write_atom(name: &str, out: &mut Vec<u8>) {
+    let lower = |c: char| matches!(c, 'a'..='z' | '\u{df}'..='\u{f6}' | '\u{f8}'..='\u{ff}');
+    let word = |c: char| {
+        c.is_ascii_alphanumeric()
+            || c == '_'
+            || matches!(c, '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{ff}')
+    };
+    if name.starts_with(lower) && name.chars().all(word) {
+        out.extend_from_slice(name.as_bytes());
         return;
     }
-    out.push('\'');
+    out.push(b'\'');
     for c in name.chars() {
-        if c == '\'' || c == '\\' {
-            out.push('\\');
+        match c {
+            '\'' => out.extend_from_slice(b"\\'"),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\u{8}' => out.extend_from_slice(b"\\b"),
+            '\u{b}' => out.extend_from_slice(b"\\v"),
+            '\u{c}' => out.extend_from_slice(b"\\f"),
+            '\0'..='\u{1f}' | '\u{80}'..='\u{9f}' => {
+                out.extend_from_slice(format!("\\{:03o}", c as u32).as_bytes())
+            }
+            _ => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
         }
-        out.push(c);
     }
-    out.push('\'');
+    out.push(b'\'');
 }
 
-pub(crate) fn printable_list(t: u64) -> Option<String> {
-    let mut s = String::new();
+/// The Latin-1 bytes of a list that `erlang:display/1` prints as a string.
+/// Only the quote and the newline get an escape.
+pub(crate) fn printable_list(t: u64) -> Option<Vec<u8>> {
+    let mut s = Vec::new();
     let mut cur = t;
-    loop {
-        if cur == NIL {
-            return if s.is_empty() { None } else { Some(s) };
-        }
+    while cur != NIL {
         if cur & TAG_MASK != TAG_CONS {
             return None;
         }
@@ -491,18 +332,17 @@ pub(crate) fn printable_list(t: u64) -> Option<String> {
         if h & TAG_MASK != TAG_SMALL {
             return None;
         }
-        let c = (h as i64) >> 3;
-        match c {
-            32..=126 => {
-                let ch = c as u8 as char;
-                if ch == '"' || ch == '\\' {
-                    s.push('\\');
+        match h as i64 >> 3 {
+            10 => s.extend_from_slice(b"\\n"),
+            c @ (9 | 13 | 32..=126 | 160..=255) => {
+                if c == b'"' as i64 {
+                    s.push(b'\\');
                 }
-                s.push(ch);
+                s.push(c as u8);
             }
-            8..=13 | 27 => s.push(c as u8 as char),
             _ => return None,
         }
         cur = unsafe { *p.add(1) };
     }
+    (!s.is_empty()).then_some(s)
 }

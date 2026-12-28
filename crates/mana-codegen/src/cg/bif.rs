@@ -18,6 +18,31 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if module == "crypto" {
             return self.compile_crypto_bif(f, name, args, scope);
         }
+        if is_io_format(module, name, args.len()) {
+            // The device decides nothing but the target of put_chars, so it can
+            // be evaluated with the text.
+            let (device, format, fargs) = match args {
+                [format] => (None, format, Expr::Lit(Literal::Nil)),
+                [format, fargs] => (None, format, fargs.clone()),
+                [device, format, fargs] => (Some(device), format, fargs.clone()),
+                _ => unreachable!("is_io_format checks the arity"),
+            };
+            let text = Expr::Call {
+                module: "io_lib".into(),
+                name: io_lib_format().name,
+                args: vec![format.clone(), fargs],
+            };
+            let put_args: Vec<Expr> = device.cloned().into_iter().chain([text]).collect();
+            return self.compile_io_bif(f, "put_chars", &put_args, scope);
+        }
+        if module == "init" {
+            // A native binary has no emulator flags.
+            return match (name, args.len()) {
+                ("get_arguments", 0) => Ok(self.nil()),
+                ("get_argument", 1) => self.atom_term("error"),
+                _ => self.emit_missing_call_abort(f, module, name, args.len()),
+            };
+        }
         if module == "io" {
             return self.compile_io_bif(f, name, args, scope);
         }
@@ -29,9 +54,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if module == "code" {
             return self.compile_code_bif(f, name, args, scope);
-        }
-        if module == "io_lib" {
-            return self.compile_io_lib_bif(f, name, args, scope);
         }
         if module == "math" {
             return self.compile_math_bif(f, name, args, scope);

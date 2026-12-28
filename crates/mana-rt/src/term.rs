@@ -212,9 +212,11 @@ pub(crate) fn num_val(t: u64) -> f64 {
 pub extern "C" fn mana_rt_note_raise(msg: *const u8, len: u64, reason: u64) {
     if std::env::var_os("MANA_DEBUG_RAISE").is_some() {
         let m = unsafe { std::slice::from_raw_parts(msg, len as usize) };
-        let mut r = String::new();
-        write_term(reason, &mut r);
-        eprintln!("mana: raise in {}: {}", String::from_utf8_lossy(m), r);
+        eprintln!(
+            "mana: raise in {}: {}",
+            String::from_utf8_lossy(m),
+            term_text(reason)
+        );
     }
 }
 
@@ -261,6 +263,74 @@ pub(crate) fn alloc_nursery(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
         } else {
             mana_rt_alloc_slow(ctx, words as u64)
         }
+    }
+}
+
+/// A growable GC root frame. A term that is pushed stays valid across
+/// allocations when it is read back with `get`.
+pub(crate) struct Roots<'a> {
+    pub(crate) ctx: &'a mut ProcCtx,
+    words: Vec<u64>,
+}
+
+impl<'a> Roots<'a> {
+    pub(crate) fn new(ctx: &'a mut ProcCtx) -> Self {
+        let words = vec![ctx.roots_head, 0];
+        let mut r = Roots { ctx, words };
+        r.install();
+        r
+    }
+
+    fn install(&mut self) {
+        self.words[1] = self.words.len() as u64 - 2;
+        self.ctx.roots_head = self.words.as_ptr() as u64;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.words.len() - 2
+    }
+
+    pub(crate) fn push(&mut self, t: u64) -> usize {
+        self.words.push(t);
+        self.install();
+        self.len() - 1
+    }
+
+    pub(crate) fn get(&self, i: usize) -> u64 {
+        self.words[2 + i]
+    }
+
+    pub(crate) fn set(&mut self, i: usize, t: u64) {
+        self.words[2 + i] = t;
+    }
+
+    pub(crate) fn truncate(&mut self, n: usize) {
+        self.words.truncate(2 + n);
+        self.install();
+    }
+
+    /// A cons cell from two rooted terms. The result is not rooted.
+    pub(crate) fn cons(&mut self, head: usize, tail: usize) -> u64 {
+        let cell = alloc_nursery(self.ctx, 2);
+        unsafe {
+            *cell = self.get(head);
+            *cell.add(1) = self.get(tail);
+        }
+        cell as u64 | TAG_CONS
+    }
+
+    /// Replaces the rooted list `list` with `[head | list]`.
+    pub(crate) fn prepend(&mut self, list: usize, head: u64) {
+        let h = self.push(head);
+        let cell = self.cons(h, list);
+        self.truncate(h);
+        self.set(list, cell);
+    }
+}
+
+impl Drop for Roots<'_> {
+    fn drop(&mut self) {
+        self.ctx.roots_head = self.words[0];
     }
 }
 

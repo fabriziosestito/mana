@@ -1,37 +1,6 @@
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    pub(crate) fn compile_io_lib_bif(
-        &self,
-        f: FunctionValue<'ctx>,
-        name: &str,
-        args: &[Expr],
-        scope: &mut Scope<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let call = match (name, argv.len()) {
-            ("format", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_io_lib_format"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ilf",
-                )
-                .map_err(be)?,
-            ("write", 1) | ("write", 2) => self
-                .builder
-                .build_call(
-                    self.rt_pt_i64("mana_rt_io_lib_write"),
-                    &[self.ctx_val().into(), argv[0].into()],
-                    "ilw",
-                )
-                .map_err(be)?,
-            _ => return Err(format!("unsupported BIF io_lib:{}/{}", name, argv.len())),
-        };
-        let v = call_result(call)?.into_int_value();
-        self.check_exc(f, v)
-    }
-
     pub(crate) fn compile_re_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -585,6 +554,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
+            ("ensure_modules_loaded", 1) => {
+                let call = self
+                    .builder
+                    .build_call(
+                        self.rt_pt_i64("mana_rt_code_ensure_modules_loaded"),
+                        &[self.ctx_val().into(), argv[0].into()],
+                        "cemsl",
+                    )
+                    .map_err(be)?;
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
+            }
             ("ensure_loaded", 1) => {
                 let call = self
                     .builder
@@ -860,42 +841,34 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
         match (name, argv.len()) {
             ("put_chars", 1) | ("put_chars", 2) => {
-                let data = *argv.last().unwrap();
+                let (device, data) = match argv[..] {
+                    [device, data] => (device, data),
+                    _ => (self.atom_term("standard_io")?, argv[0]),
+                };
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_io_put_chars"),
-                        &[self.ctx_val().into(), data.into()],
+                        self.rt_ptt_i64("mana_rt_io_put_chars"),
+                        &[self.ctx_val().into(), device.into(), data.into()],
                         "ioput",
                     )
                     .map_err(be)?;
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("format", 2) | ("format", 3) => {
-                let (fmt, fargs) = if argv.len() == 3 {
-                    (argv[1], argv[2])
-                } else {
-                    (argv[0], argv[1])
+            // The BEAM default, without the +pc flag.
+            ("printable_range", 0) => self.atom_term("latin1"),
+            ("nl", 0 | 1) => {
+                let nl = self.compile_binary_const_term(f, b"\n", scope)?;
+                let device = match argv.first() {
+                    Some(&d) => d,
+                    None => self.atom_term("standard_io")?,
                 };
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_ptt_i64("mana_rt_io_format"),
-                        &[self.ctx_val().into(), fmt.into(), fargs.into()],
-                        "iofmt",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("nl", 0) => {
-                let nl = self.compile_binary_const_term(f, b"\n", scope)?;
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_pt_i64("mana_rt_io_put_chars"),
-                        &[self.ctx_val().into(), nl.into()],
+                        self.rt_ptt_i64("mana_rt_io_put_chars"),
+                        &[self.ctx_val().into(), device.into(), nl.into()],
                         "ionl",
                     )
                     .map_err(be)?;

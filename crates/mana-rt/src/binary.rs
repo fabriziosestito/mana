@@ -429,6 +429,27 @@ pub extern "C" fn mana_rt_split_binary(ctx: *mut ProcCtx, bin: u64, pos: u64) ->
     t as u64
 }
 
+/// `first` and `last` are 1-based and inclusive.
+#[no_mangle]
+pub extern "C" fn mana_rt_binary_to_list3(
+    ctx: *mut ProcCtx,
+    bin: u64,
+    first: u64,
+    last: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if bin_parts(bin).is_none() || first & TAG_MASK != TAG_SMALL || last & TAG_MASK != TAG_SMALL {
+        return raise_badarg(ctx);
+    }
+    let (first, last) = (first as i64 >> 3, last as i64 >> 3);
+    let bytes = bin_bytes(bin);
+    if first < 1 || last < first || last > bytes.len() as i64 {
+        return raise_badarg(ctx);
+    }
+    let bytes = bytes[first as usize - 1..last as usize].to_vec();
+    bytes_to_charlist(ctx, &bytes)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_to_list(ctx: *mut ProcCtx, bin: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };

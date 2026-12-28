@@ -734,11 +734,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("pid_to_list", 1) => {
+            ("pid_to_list" | "ref_to_list" | "fun_to_list" | "port_to_list", 1) => {
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_pid_to_list"),
+                        self.rt_pt_i64(&format!("mana_rt_{name}")),
                         &[self.ctx_val().into(), argv[0].into()],
                         "p2l",
                     )
@@ -805,6 +805,35 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
+            ("binary_to_list", 3) => {
+                let i64p = BasicMetadataTypeEnum::IntType(self.i64t);
+                let callee = self.rt_fn("mana_rt_binary_to_list3", || {
+                    self.i64t.fn_type(
+                        &[
+                            BasicMetadataTypeEnum::PointerType(self.ptrt),
+                            i64p,
+                            i64p,
+                            i64p,
+                        ],
+                        false,
+                    )
+                });
+                let call = self
+                    .builder
+                    .build_call(
+                        callee,
+                        &[
+                            self.ctx_val().into(),
+                            argv[0].into(),
+                            argv[1].into(),
+                            argv[2].into(),
+                        ],
+                        "b2l3",
+                    )
+                    .map_err(be)?;
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
+            }
             ("binary_to_list", 1)
             | ("list_to_binary", 1)
             | ("list_to_bitstring", 1)
@@ -815,14 +844,47 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             | ("binary_to_atom", 2)
             | ("binary_to_existing_atom", 1)
             | ("binary_to_existing_atom", 2) => {
-                if name == "binary_to_atom" || name == "binary_to_existing_atom" {
+                if name == "atom_to_binary" {
+                    let encoding = match argv.get(1) {
+                        Some(&e) => e,
+                        None => self.atom_term("utf8")?,
+                    };
                     let call = self
                         .builder
                         .build_call(
-                            self.rt_ptt_i64("mana_rt_binary_to_atom"),
+                            self.rt_ptt_i64("mana_rt_atom_to_binary"),
+                            &[self.ctx_val().into(), argv[0].into(), encoding.into()],
+                            "a2b",
+                        )
+                        .map_err(be)?;
+                    let v = call_result(call)?.into_int_value();
+                    return self.check_exc(f, v).map(Some);
+                }
+                if name == "binary_to_atom" || name == "binary_to_existing_atom" {
+                    let encoding = match argv.get(1) {
+                        Some(&e) => e,
+                        None => self.atom_term("utf8")?,
+                    };
+                    let i64p = BasicMetadataTypeEnum::IntType(self.i64t);
+                    let callee = self.rt_fn("mana_rt_binary_to_atom", || {
+                        self.i64t.fn_type(
+                            &[
+                                BasicMetadataTypeEnum::PointerType(self.ptrt),
+                                i64p,
+                                i64p,
+                                i64p,
+                            ],
+                            false,
+                        )
+                    });
+                    let call = self
+                        .builder
+                        .build_call(
+                            callee,
                             &[
                                 self.ctx_val().into(),
                                 argv[0].into(),
+                                encoding.into(),
                                 self.i64t
                                     .const_int((name == "binary_to_existing_atom") as u64, false)
                                     .into(),
@@ -836,8 +898,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let helper = match name {
                     "binary_to_list" => "mana_rt_binary_to_list",
                     "list_to_binary" | "list_to_bitstring" => "mana_rt_list_to_binary",
-                    "iolist_to_binary" => "mana_rt_iolist_to_binary",
-                    _ => "mana_rt_atom_to_binary",
+                    _ => "mana_rt_iolist_to_binary",
                 };
                 let call = self
                     .builder

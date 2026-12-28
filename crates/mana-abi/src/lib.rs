@@ -109,6 +109,11 @@ pub const M_PI: u64 = 14;
 pub const M_FLOOR: u64 = 15;
 pub const M_CEIL: u64 = 16;
 
+/// `mana_rt_float_prec(ctx, x, places, mode)`.
+pub const FLOAT_PREC_ROUND: u64 = 0;
+pub const FLOAT_PREC_CEIL: u64 = 1;
+pub const FLOAT_PREC_FLOOR: u64 = 2;
+
 /// `mana_rt_crypto(ctx, op, ...)`.
 pub const C_RAND: u64 = 0;
 pub const C_HASH: u64 = 1;
