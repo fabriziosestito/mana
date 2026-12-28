@@ -104,12 +104,14 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: u64) {
         );
         push_and_wake(ctx, watcher, msg);
     }
+    // Signal first, then unlink. The supervisor of OTP treats a missing link as
+    // proof that the 'EXIT' message is already in its mailbox.
     for linked in ls.links {
+        exit_signal(ctx, pid, linked, reason, false);
         if let Some(other) = proc_ref(g, linked) {
             let o = unsafe { proc_mut(other) };
             o.lstate.lock().links.retain(|&x| x != pid);
         }
-        exit_signal(ctx, pid, linked, reason, false);
     }
     for (ref_id, target) in ls.monitoring {
         if let Some(t) = proc_ref(g, target) {

@@ -508,15 +508,15 @@ pub extern "C" fn mana_rt_maps_update_with(ctx: *mut ProcCtx, key: u64, fun: u64
     }
     let old = mana_rt_map_pat_get(m, key);
     let saved = ctxr.roots_head;
-    let mut fr = [0u64, 2, key, m];
+    let mut fr = [0u64, 4, key, m, fun, old];
     fr[0] = saved;
     ctxr.roots_head = fr.as_ptr() as u64;
     let c1 = alloc_nursery(ctxr, 2);
     unsafe {
-        *c1 = old;
+        *c1 = fr[5];
         *c1.add(1) = NIL;
     }
-    let newv = mana_rt_apply_fun(ctx, fun, c1 as u64 | TAG_CONS);
+    let newv = mana_rt_apply_fun(ctx, fr[4], c1 as u64 | TAG_CONS);
     if newv == EXC_SENTINEL {
         ctxr.roots_head = saved;
         return EXC_SENTINEL;
@@ -551,15 +551,8 @@ pub extern "C" fn mana_rt_maps_with(ctx: *mut ProcCtx, keys: u64, m: u64, keep: 
     let Some((_, _)) = map_parts(m) else {
         return raise_map_err(ctxr, true, m);
     };
-    let mut want: Vec<u64> = Vec::new();
-    let mut cur = keys;
-    while cur & TAG_MASK == TAG_CONS {
-        let p = (cur & !TAG_MASK) as *const u64;
-        want.push(unsafe { *p });
-        cur = unsafe { *p.add(1) };
-    }
     let saved = ctxr.roots_head;
-    let mut fr = [0u64, 2, m, NIL];
+    let mut fr = [0u64, 3, m, NIL, keys];
     fr[0] = saved;
     ctxr.roots_head = fr.as_ptr() as u64;
     let mut acc = {
@@ -572,7 +565,13 @@ pub extern "C" fn mana_rt_maps_with(ctx: *mut ProcCtx, keys: u64, m: u64, keep: 
     for i in 0..n {
         let (p, _) = map_parts(fr[2]).unwrap();
         let (k, v) = unsafe { (*p.add(1 + i), *p.add(1 + n + i)) };
-        let matched = want.iter().any(|&w| mana_rt_eq_exact(w, k) == 1);
+        let mut matched = false;
+        let mut cur = fr[4];
+        while !matched && cur & TAG_MASK == TAG_CONS {
+            let p = (cur & !TAG_MASK) as *const u64;
+            matched = mana_rt_eq_exact(unsafe { *p }, k) == 1;
+            cur = unsafe { *p.add(1) };
+        }
         let include = if keep != 0 { matched } else { !matched };
         if include {
             let r = mana_rt_map_put(ctx, k, v, fr[3]);
@@ -697,29 +696,19 @@ pub extern "C" fn mana_rt_maps_fold(ctx: *mut ProcCtx, fun: u64, acc0: u64, m: u
     fr[0] = saved;
     ctx.roots_head = fr.as_ptr() as u64;
     for i in 0..n {
+        // One block for all three cells: a second allocation can collect while
+        // the first cell is not rooted.
+        let c = alloc_nursery(ctx, 6);
         let (p, _) = map_parts(fr[4]).unwrap();
-        let (k, v) = unsafe { (*p.add(1 + i), *p.add(1 + n + i)) };
-        let c3 = alloc_nursery(ctx, 2);
         unsafe {
-            *c3 = fr[3];
-            *c3.add(1) = NIL;
+            *c = *p.add(1 + i);
+            *c.add(1) = c.add(2) as u64 | TAG_CONS;
+            *c.add(2) = *p.add(1 + n + i);
+            *c.add(3) = c.add(4) as u64 | TAG_CONS;
+            *c.add(4) = fr[3];
+            *c.add(5) = NIL;
         }
-        let (p, _) = map_parts(fr[4]).unwrap();
-        let v2 = unsafe { *p.add(1 + n + i) };
-        let c2 = alloc_nursery(ctx, 2);
-        unsafe {
-            *c2 = v2;
-            *c2.add(1) = c3 as u64 | TAG_CONS;
-        }
-        let (p, _) = map_parts(fr[4]).unwrap();
-        let k2 = unsafe { *p.add(1 + i) };
-        let c1 = alloc_nursery(ctx, 2);
-        unsafe {
-            *c1 = k2;
-            *c1.add(1) = c2 as u64 | TAG_CONS;
-        }
-        let _ = (k, v);
-        let args = c1 as u64 | TAG_CONS;
+        let args = c as u64 | TAG_CONS;
         let r = mana_rt_apply_fun(ctx, fr[2], args);
         if r == EXC_SENTINEL {
             ctx.roots_head = saved;
