@@ -71,6 +71,19 @@ defmodule Conf.Regex do
       :erlang.display(result)
     end
 
+    # a capture list that is young when the matches allocate
+    ids = Enum.map([2, 1], &String.to_integer(Integer.to_string(&1)))
+    subject = String.duplicate("k1=v1;", 2000)
+
+    ok =
+      Enum.all?(1..10, fn _ ->
+        ids = Enum.map(ids, &(&1 + 0))
+        {:match, all} = :re.run(subject, "(\\w+)=(\\w+)", [:global, {:capture, ids, :binary}])
+        length(all) == 2000 and Enum.all?(all, &(&1 == ["v1", "k1"]))
+      end)
+
+    :erlang.display(ok)
+
     # under load (interning and GC)
     :erlang.display(churn(200, 0))
   end

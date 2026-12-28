@@ -317,27 +317,24 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
         .capture_names()
         .map(|n| n.map(|s| s.to_string()))
         .collect();
-    let select = |groups: &Vec<Option<(usize, usize)>>| -> Vec<Option<(usize, usize)>> {
+    // Resolved before the first allocation, because the spec is not rooted.
+    // `None` captures every group.
+    let wanted: Option<Vec<Option<usize>>> = {
         let spec = run.capture_spec;
         if spec & TAG_MASK == TAG_ATOM {
             match atom_bytes(spec) {
-                b"first" => vec![groups[0]],
-                b"all_but_first" => groups[1..].to_vec(),
+                b"first" => Some(vec![Some(0)]),
+                b"all_but_first" => Some((1..names.len()).map(Some).collect()),
                 b"all_names" => {
-                    let mut named: Vec<(String, Option<(usize, usize)>)> = names
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, n)| {
-                            n.clone().map(|n| (n, groups.get(i).copied().flatten()))
-                        })
-                        .collect();
-                    named.sort_by(|a, b| a.0.cmp(&b.0));
-                    named.into_iter().map(|(_, g)| g).collect()
+                    let mut named: Vec<usize> =
+                        (0..names.len()).filter(|&i| names[i].is_some()).collect();
+                    named.sort_by(|&a, &b| names[a].cmp(&names[b]));
+                    Some(named.into_iter().map(Some).collect())
                 }
-                _ => groups.clone(),
+                _ => None,
             }
         } else if spec == 0 {
-            groups.clone()
+            None
         } else {
             let mut out = Vec::new();
             let mut cur = spec;
@@ -345,7 +342,7 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
                 let p = (cur & !TAG_MASK) as *const u64;
                 let item = unsafe { *p };
                 let g = if item & TAG_MASK == TAG_SMALL {
-                    groups.get((item as i64 >> 3) as usize).copied().flatten()
+                    usize::try_from(item as i64 >> 3).ok()
                 } else {
                     let want: Vec<u8> = if item & TAG_MASK == TAG_ATOM {
                         atom_bytes(item).to_vec()
@@ -355,13 +352,19 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
                     names
                         .iter()
                         .position(|n| n.as_deref().map(|s| s.as_bytes()) == Some(&want[..]))
-                        .and_then(|i| groups.get(i).copied().flatten())
                 };
                 out.push(g);
                 cur = unsafe { *p.add(1) };
             }
-            out
+            Some(out)
         }
+    };
+    let select = |groups: &Vec<Option<(usize, usize)>>| match &wanted {
+        None => groups.clone(),
+        Some(ids) => ids
+            .iter()
+            .map(|id| id.and_then(|i| groups.get(i).copied().flatten()))
+            .collect(),
     };
     let build_caps = |ctx: &mut ProcCtx, groups: &Vec<Option<(usize, usize)>>| -> u64 {
         let sel = select(groups);
