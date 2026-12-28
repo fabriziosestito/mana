@@ -42,9 +42,26 @@ extern "C" {
     static __stop_mana_exports: u64;
 }
 
+/// The `ccc` wrapper of an export. It takes `ctx` and then the arguments.
+#[derive(Clone, Copy)]
+pub(crate) struct CCode(usize);
+
+/// The `tailcc` body of a fun. Only `mana_call_fun` can call it.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct FunCode(usize);
+
+impl FunCode {
+    /// # Safety
+    /// `fun` must be a fun term.
+    pub(crate) unsafe fn of_fun(fun: u64) -> FunCode {
+        FunCode(unsafe { *(fun as *const u64).add(1) } as usize)
+    }
+}
+
 pub(crate) struct Export {
-    pub(crate) c_code: usize,
-    pub(crate) fun_code: usize,
+    c_code: CCode,
+    fun_code: FunCode,
 }
 
 pub(crate) fn exports() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), Export> {
@@ -63,8 +80,8 @@ pub(crate) fn exports() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), Expor
                     map.insert(
                         (m | TAG_ATOM, f | TAG_ATOM, a),
                         Export {
-                            c_code: c_code as usize,
-                            fun_code: fun_code as usize,
+                            c_code: CCode(c_code as usize),
+                            fun_code: FunCode(fun_code as usize),
                         },
                     );
                 }
@@ -74,8 +91,8 @@ pub(crate) fn exports() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), Expor
     })
 }
 
-pub(crate) fn export_table() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), usize> {
-    static TABLE: std::sync::OnceLock<rustc_hash::FxHashMap<(u64, u64, u64), usize>> =
+pub(crate) fn export_table() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), CCode> {
+    static TABLE: std::sync::OnceLock<rustc_hash::FxHashMap<(u64, u64, u64), CCode>> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| exports().iter().map(|(k, v)| (*k, v.c_code)).collect())
 }
@@ -90,13 +107,13 @@ extern "C" {
         x2: u64,
         x3: u64,
         x4: u64,
-        code: usize,
+        code: FunCode,
     ) -> u64;
 }
 
 pub(crate) unsafe fn call_fun_code(
     ctx: *mut ProcCtx,
-    code: usize,
+    code: FunCode,
     argv: &[u64],
     fun_term: u64,
 ) -> u64 {
@@ -124,81 +141,34 @@ pub(crate) unsafe fn call_fun_code(
     unsafe { mana_call_fun(ctx, x[0], x[1], x[2], x[3], x[4], code) }
 }
 
-pub(crate) unsafe fn call_dynamic(
-    ctx: *mut ProcCtx,
-    code: usize,
-    argv: &[u64],
-    fun_term: u64,
-) -> Option<u64> {
-    if fun_term != 0 {
-        return Some(unsafe { call_fun_code(ctx, code, argv, fun_term) });
-    }
+pub(crate) unsafe fn call_export(ctx: *mut ProcCtx, code: CCode, a: &[u64]) -> Option<u64> {
     type C = *mut ProcCtx;
-    let a = argv;
-    let r = match (a.len(), fun_term != 0) {
-        (0, false) => std::mem::transmute::<usize, extern "C" fn(C) -> u64>(code)(ctx),
-        (1, false) => std::mem::transmute::<usize, extern "C" fn(C, u64) -> u64>(code)(ctx, a[0]),
-        (2, false) => {
-            std::mem::transmute::<usize, extern "C" fn(C, u64, u64) -> u64>(code)(ctx, a[0], a[1])
-        }
-        (3, false) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64) -> u64>(code)(
+    let code = code.0;
+    let r = match a.len() {
+        0 => std::mem::transmute::<usize, extern "C" fn(C) -> u64>(code)(ctx),
+        1 => std::mem::transmute::<usize, extern "C" fn(C, u64) -> u64>(code)(ctx, a[0]),
+        2 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64) -> u64>(code)(ctx, a[0], a[1]),
+        3 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64) -> u64>(code)(
             ctx, a[0], a[1], a[2],
         ),
-        (4, false) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64) -> u64>(
+        4 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64) -> u64>(code)(
+            ctx, a[0], a[1], a[2], a[3],
+        ),
+        5 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64) -> u64>(code)(
+            ctx, a[0], a[1], a[2], a[3], a[4],
+        ),
+        6 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64, u64) -> u64>(
             code,
-        )(ctx, a[0], a[1], a[2], a[3]),
-        (5, false) => {
-            std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64) -> u64>(code)(
-                ctx, a[0], a[1], a[2], a[3], a[4],
-            )
+        )(ctx, a[0], a[1], a[2], a[3], a[4], a[5]),
+        7 => {
+            std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64) -> u64>(
+                code,
+            )(ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6])
         }
-        (6, false) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5]),
-        (7, false) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
-        (8, false) => std::mem::transmute::<
+        8 => std::mem::transmute::<
             usize,
             extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64, u64) -> u64,
         >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
-        (0, true) => {
-            std::mem::transmute::<usize, extern "C" fn(C, u64) -> u64>(code)(ctx, fun_term)
-        }
-        (1, true) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64) -> u64>(code)(
-            ctx, a[0], fun_term,
-        ),
-        (2, true) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64) -> u64>(code)(
-            ctx, a[0], a[1], fun_term,
-        ),
-        (3, true) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64) -> u64>(
-            code,
-        )(ctx, a[0], a[1], a[2], fun_term),
-        (4, true) => {
-            std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64) -> u64>(code)(
-                ctx, a[0], a[1], a[2], a[3], fun_term,
-            )
-        }
-        (5, true) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], fun_term),
-        (6, true) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5], fun_term),
-        (7, true) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6], fun_term),
-        (8, true) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(
-            ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], fun_term,
-        ),
         _ => return None,
     };
     Some(r)
@@ -287,7 +257,7 @@ pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -
         }
         return raise_undef(ctx);
     };
-    unsafe { call_dynamic(ctx, code, &argv[..n], 0).unwrap_or_else(|| raise_undef(ctx)) }
+    unsafe { call_export(ctx, code, &argv[..n]).unwrap_or_else(|| raise_undef(ctx)) }
 }
 
 pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
@@ -375,8 +345,7 @@ pub extern "C" fn mana_rt_apply_fun(ctx: *mut ProcCtx, fun: u64, args: u64) -> u
         // build. TODO(stacktraces) tracks this.
         return raise_badarg(ctx);
     }
-    let code = unsafe { *(fun as *const u64).add(1) } as usize;
-    unsafe { call_dynamic(ctx, code, &argv[..n], fun).unwrap_or_else(|| raise_badarg(ctx)) }
+    unsafe { call_fun_code(ctx, FunCode::of_fun(fun), &argv[..n], fun) }
 }
 
 pub(crate) fn module_is_compiled(m: u64) -> bool {
@@ -539,8 +508,8 @@ extern "C" {
     static mana_fun_undef: u8;
 }
 
-pub(crate) fn make_fun_undef_code() -> usize {
-    &raw const mana_fun_undef as usize
+pub(crate) fn make_fun_undef_code() -> FunCode {
+    FunCode(&raw const mana_fun_undef as usize)
 }
 
 #[no_mangle]
@@ -567,7 +536,7 @@ pub extern "C" fn mana_rt_make_fun(ctx: *mut ProcCtx, m: u64, f: u64, arity: u64
     let p = alloc_nursery(ctx, 2);
     unsafe {
         *p = (a << 8) | KIND_FUN;
-        *p.add(1) = code as u64;
+        *p.add(1) = code.0 as u64;
     }
     p as u64
 }
