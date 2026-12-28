@@ -550,6 +550,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                     Done(Vec<u8>, bool),
                     Closed,
                     Park(Armed),
+                    Retry,
                     Err(std::io::Error),
                 }
                 let step = {
@@ -586,15 +587,15 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                                     let data = std::mem::replace(&mut entry.rbuf, rest);
                                     Step::Done(data, binary)
                                 } else {
-                                    Step::Park(entry.arm(idx, ctx.current, true))
+                                    // Readiness is edge-triggered: only
+                                    // WouldBlock promises another edge.
+                                    Step::Retry
                                 }
                             }
-                            Err(e)
-                                if e.kind() == std::io::ErrorKind::WouldBlock
-                                    || e.kind() == std::io::ErrorKind::Interrupted =>
-                            {
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 Step::Park(entry.arm(idx, ctx.current, true))
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Step::Retry,
                             Err(e) => Step::Err(e),
                         }
                     }
@@ -617,6 +618,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                         clear_waiter(idx, ctx.current, true);
                         return err_tuple(ctx, &e);
                     }
+                    Step::Retry => {}
                     Step::Park(armed) => {
                         if !park_on_socket(ctx, armed, deadline) {
                             return pair_term(ctx, b"error", atom_intern(b"timeout"));
