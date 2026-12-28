@@ -32,6 +32,44 @@ pub(crate) struct SockEntry {
     pub(crate) send_oct: u64,
 }
 
+impl SockEntry {
+    pub(crate) fn waiter(&mut self, want_read: bool) -> &mut Option<usize> {
+        if want_read {
+            &mut self.read_waiter
+        } else {
+            &mut self.write_waiter
+        }
+    }
+
+    /// Call this under the same `SOCKETS` lock as the syscall that returned
+    /// WouldBlock. The reactor drops an edge that finds no waiter.
+    pub(crate) fn arm(&mut self, idx: usize, pid: usize, want_read: bool) -> Armed {
+        *self.waiter(want_read) = Some(pid);
+        if !self.registered {
+            self.registered = true;
+            REACTOR_CMDS.push(idx);
+        }
+        Armed {
+            idx,
+            pid,
+            want_read,
+        }
+    }
+}
+
+/// Proof that `SockEntry::arm` set a waiter. `park_on_socket` consumes it.
+pub(crate) struct Armed {
+    idx: usize,
+    pid: usize,
+    want_read: bool,
+}
+
+impl Armed {
+    pub(crate) fn parts(self) -> (usize, usize, bool) {
+        (self.idx, self.pid, self.want_read)
+    }
+}
+
 pub(crate) struct SocketTable {
     pub(crate) slots: Vec<Option<SockEntry>>,
     pub(crate) free: Vec<usize>,
@@ -52,6 +90,7 @@ impl SocketTable {
     }
 }
 
+/// Lock order: the state of a process, then `SOCKETS`.
 pub(crate) static SOCKETS: std::sync::Mutex<SocketTable> = std::sync::Mutex::new(SocketTable {
     slots: Vec::new(),
     free: Vec::new(),

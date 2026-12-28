@@ -152,48 +152,38 @@ pub(crate) fn closed_err(ctx: &mut ProcCtx) -> u64 {
     pair_term(ctx, b"error", atom_intern(b"closed"))
 }
 
+/// Parks until the socket is ready. The caller then retries its syscall, or
+/// sees the close. Returns false on timeout.
 pub(crate) fn park_on_socket(
     ctx: &mut ProcCtx,
-    idx: usize,
-    want_read: bool,
+    armed: Armed,
     deadline: Option<std::time::Instant>,
 ) -> bool {
-    let pid = ctx.current;
-    {
-        let mut tab = SOCKETS.lock().unwrap();
-        let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
-            return true;
-        };
-        if want_read {
-            entry.read_waiter = Some(pid);
-        } else {
-            entry.write_waiter = Some(pid);
-        }
-        if !entry.registered {
-            entry.registered = true;
-            REACTOR_CMDS.push(idx);
-        }
-    }
+    let (idx, pid, want_read) = armed.parts();
     ensure_reactor(ctx.global);
     reactor_wake();
-    if let Some(dl) = deadline {
-        if std::time::Instant::now() >= dl {
-            clear_waiter(idx, pid, want_read);
-            return false;
-        }
+    let expired = || deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
+    if expired() {
+        clear_waiter(idx, pid, want_read);
+        return false;
     }
     // Only a message that arrives after this drain skips the park. An
     // undrained message makes every retry skip it, and the caller spins.
     drain_ingress(cur_proc(ctx));
-    if !park(ctx, deadline) {
+    // A close before the park frees the entry, and its wake is lost on a
+    // process that still runs.
+    let waiter_present = || {
+        let mut tab = SOCKETS.lock().unwrap();
+        let entry = tab.slots.get_mut(idx).and_then(|s| s.as_mut());
+        entry.is_some_and(|e| e.waiter(want_read).is_some())
+    };
+    if !park(ctx, deadline, waiter_present) {
         clear_waiter(idx, pid, want_read);
         return true;
     }
-    if let Some(dl) = deadline {
-        if std::time::Instant::now() >= dl {
-            clear_waiter(idx, pid, want_read);
-            return false;
-        }
+    if expired() {
+        clear_waiter(idx, pid, want_read);
+        return false;
     }
     true
 }
@@ -201,11 +191,59 @@ pub(crate) fn park_on_socket(
 pub(crate) fn clear_waiter(idx: usize, pid: usize, want_read: bool) {
     let mut tab = SOCKETS.lock().unwrap();
     if let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) {
-        if want_read && entry.read_waiter == Some(pid) {
-            entry.read_waiter = None;
+        let waiter = entry.waiter(want_read);
+        if *waiter == Some(pid) {
+            *waiter = None;
         }
-        if !want_read && entry.write_waiter == Some(pid) {
-            entry.write_waiter = None;
+    }
+}
+
+/// Sends all of `data`. `Err` holds the result of the BIF.
+fn send_all(ctx: &mut ProcCtx, idx: usize, data: &[u8]) -> Result<(), u64> {
+    let mut off = 0usize;
+    loop {
+        let step: Result<Result<usize, Armed>, std::io::Error> = {
+            let mut tab = SOCKETS.lock().unwrap();
+            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+                drop(tab);
+                return Err(closed_err(ctx));
+            };
+            let SockSource::Stream(s) = &mut entry.source else {
+                drop(tab);
+                return Err(raise_badarg(ctx));
+            };
+            match s.write(&data[off..]) {
+                Ok(k) => {
+                    entry.send_oct += k as u64;
+                    Ok(Ok(k))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Ok(Err(entry.arm(idx, ctx.current, false)))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => Err(e),
+            }
+        };
+        match step {
+            Ok(Ok(k)) => {
+                off += k;
+                if off == data.len() {
+                    clear_waiter(idx, ctx.current, false);
+                    return Ok(());
+                }
+            }
+            Ok(Err(armed)) => {
+                park_on_socket(ctx, armed, None);
+            }
+            Err(e) => {
+                clear_waiter(idx, ctx.current, false);
+                if e.kind() == std::io::ErrorKind::BrokenPipe
+                    || e.kind() == std::io::ErrorKind::ConnectionReset
+                {
+                    return Err(closed_err(ctx));
+                }
+                return Err(err_tuple(ctx, &e));
+            }
         }
     }
 }
@@ -263,49 +301,9 @@ pub extern "C" fn mana_rt_sendfile(
         if n == 0 {
             break; // EOF: return {ok, Sent} with the real count, like BEAM.
         }
-        let mut off = 0usize;
-        while off < n {
-            let step: Result<Option<usize>, std::io::Error> = {
-                let mut tab = SOCKETS.lock().unwrap();
-                let Some(entry) = tab.slots.get_mut(sidx).and_then(|s| s.as_mut()) else {
-                    drop(tab);
-                    return closed_err(ctx);
-                };
-                let SockSource::Stream(st) = &mut entry.source else {
-                    drop(tab);
-                    return raise_badarg(ctx);
-                };
-                match st.write(&buf[off..n]) {
-                    Ok(k) => {
-                        entry.send_oct += k as u64;
-                        Ok(Some(k))
-                    }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::Interrupted =>
-                    {
-                        Ok(None)
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            match step {
-                Ok(Some(k)) => off += k,
-                Ok(None) => {
-                    park_on_socket(ctx, sidx, false, None);
-                }
-                Err(e) => {
-                    clear_waiter(sidx, ctx.current, false);
-                    if e.kind() == std::io::ErrorKind::BrokenPipe
-                        || e.kind() == std::io::ErrorKind::ConnectionReset
-                    {
-                        return closed_err(ctx);
-                    }
-                    return err_tuple(ctx, &e);
-                }
-            }
+        if let Err(r) = send_all(ctx, sidx, &buf[..n]) {
+            return r;
         }
-        clear_waiter(sidx, ctx.current, false);
         sent += n as u64;
     }
     let t = alloc_nursery(ctx, 3);
@@ -347,7 +345,7 @@ pub(crate) fn addr_tuple(ctx: &mut ProcCtx, addr: std::net::SocketAddr) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
-    use std::io::{Read, Write};
+    use std::io::Read;
     let ctx = unsafe { &mut *ctx };
     match op {
         T_CONNECT => {
@@ -384,7 +382,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 send_oct: 0,
             });
             loop {
-                {
+                let armed = {
                     let mut tab = SOCKETS.lock().unwrap();
                     let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
                         drop(tab);
@@ -417,6 +415,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                                 drop(tab);
                                 return err_tuple(ctx, &err);
                             }
+                            entry.arm(idx, ctx.current, false)
                         }
                         Err(_) => {
                             let e =
@@ -429,8 +428,8 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                             return err_tuple(ctx, &e);
                         }
                     }
-                }
-                if !park_on_socket(ctx, idx, false, deadline) {
+                };
+                if !park_on_socket(ctx, armed, deadline) {
                     let mut tab = SOCKETS.lock().unwrap();
                     tab.slots[idx] = None;
                     tab.free.push(idx);
@@ -479,7 +478,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 return raise_badarg(ctx);
             };
             loop {
-                let accepted = {
+                let accepted: Result<Result<usize, Armed>, std::io::Error> = {
                     let mut tab = SOCKETS.lock().unwrap();
                     let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
                         drop(tab);
@@ -508,25 +507,27 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                                 recv_oct: 0,
                                 send_oct: 0,
                             });
-                            Some(Ok(i))
+                            Ok(Ok(i))
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
-                        Err(e) => Some(Err(e)),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            Ok(Err(entry.arm(idx, ctx.current, true)))
+                        }
+                        Err(e) => Err(e),
                     }
                 };
                 match accepted {
-                    Some(Ok(i)) => {
+                    Ok(Ok(i)) => {
                         clear_waiter(idx, ctx.current, true);
                         ensure_registered_active(ctx, i);
                         let h = sock_handle(ctx, i);
                         return pair_term(ctx, b"ok", h);
                     }
-                    Some(Err(e)) => {
+                    Err(e) => {
                         clear_waiter(idx, ctx.current, true);
                         return err_tuple(ctx, &e);
                     }
-                    None => {
-                        if !park_on_socket(ctx, idx, true, deadline) {
+                    Ok(Err(armed)) => {
+                        if !park_on_socket(ctx, armed, deadline) {
                             return pair_term(ctx, b"error", atom_intern(b"timeout"));
                         }
                     }
@@ -548,7 +549,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 enum Step {
                     Done(Vec<u8>, bool),
                     Closed,
-                    Park,
+                    Park(Armed),
                     Err(std::io::Error),
                 }
                 let step = {
@@ -585,14 +586,14 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                                     let data = std::mem::replace(&mut entry.rbuf, rest);
                                     Step::Done(data, binary)
                                 } else {
-                                    Step::Park
+                                    Step::Park(entry.arm(idx, ctx.current, true))
                                 }
                             }
                             Err(e)
                                 if e.kind() == std::io::ErrorKind::WouldBlock
                                     || e.kind() == std::io::ErrorKind::Interrupted =>
                             {
-                                Step::Park
+                                Step::Park(entry.arm(idx, ctx.current, true))
                             }
                             Err(e) => Step::Err(e),
                         }
@@ -616,8 +617,8 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                         clear_waiter(idx, ctx.current, true);
                         return err_tuple(ctx, &e);
                     }
-                    Step::Park => {
-                        if !park_on_socket(ctx, idx, true, deadline) {
+                    Step::Park(armed) => {
+                        if !park_on_socket(ctx, armed, deadline) {
                             return pair_term(ctx, b"error", atom_intern(b"timeout"));
                         }
                     }
@@ -632,53 +633,9 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             if iolist_flatten(b, &mut data).is_err() {
                 return raise_badarg(ctx);
             }
-            let mut off = 0usize;
-            loop {
-                let step: Result<Option<usize>, std::io::Error> = {
-                    let mut tab = SOCKETS.lock().unwrap();
-                    let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
-                        drop(tab);
-                        return closed_err(ctx);
-                    };
-                    let SockSource::Stream(s) = &mut entry.source else {
-                        drop(tab);
-                        return raise_badarg(ctx);
-                    };
-                    match s.write(&data[off..]) {
-                        Ok(k) => {
-                            entry.send_oct += k as u64;
-                            Ok(Some(k))
-                        }
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::WouldBlock
-                                || e.kind() == std::io::ErrorKind::Interrupted =>
-                        {
-                            Ok(None)
-                        }
-                        Err(e) => Err(e),
-                    }
-                };
-                match step {
-                    Ok(Some(k)) => {
-                        off += k;
-                        if off == data.len() {
-                            clear_waiter(idx, ctx.current, false);
-                            return atom_intern(b"ok");
-                        }
-                    }
-                    Ok(None) => {
-                        park_on_socket(ctx, idx, false, None);
-                    }
-                    Err(e) => {
-                        clear_waiter(idx, ctx.current, false);
-                        if e.kind() == std::io::ErrorKind::BrokenPipe
-                            || e.kind() == std::io::ErrorKind::ConnectionReset
-                        {
-                            return closed_err(ctx);
-                        }
-                        return err_tuple(ctx, &e);
-                    }
-                }
+            match send_all(ctx, idx, &data) {
+                Ok(()) => atom_intern(b"ok"),
+                Err(r) => r,
             }
         }
         T_CLOSE => {

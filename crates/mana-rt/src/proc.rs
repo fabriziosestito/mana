@@ -604,6 +604,6 @@ pub extern "C" fn mana_rt_recv_wait(ctx: *mut ProcCtx, timeout: u64) -> u64 {
                 }
             }
         }
-        park(ctx, deadline);
+        park(ctx, deadline, || true);
     }
 }

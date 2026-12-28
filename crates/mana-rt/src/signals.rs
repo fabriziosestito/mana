@@ -366,7 +366,7 @@ pub extern "C" fn mana_rt_hibernate(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -
         if !p.private.is_empty() {
             break;
         }
-        park(ctxr, None);
+        park(ctxr, None, || true);
     }
     let a = fr[2];
     ctxr.roots_head = saved;
