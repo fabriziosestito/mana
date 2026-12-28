@@ -3,8 +3,8 @@
 //!
 //! # Term representation (contract with mana-codegen)
 //!
-//! The numbers below live in the `mana-abi` crate, which this crate and the
-//! compiler both re-export. This table is the explanation, not the source.
+//! The `mana-abi` crate defines these numbers. This crate and the compiler
+//! both re-export it.
 //!
 //! A term is one 64-bit word. The low 3 bits are the primary tag:
 //!
@@ -12,18 +12,18 @@
 //! |-------|----------------------------------------------------------------|
 //! | 0b000 | boxed pointer (8-aligned). First word is a header (see below)  |
 //! | 0b001 | small integer, value = word >> 3 (arithmetic)                  |
-//! | 0b010 | atom: pointer to `{ len: u64, bytes: [u8; len] }` (static)     |
+//! | 0b010 | atom: pointer to `{ len: u64, bytes: [u8; len] }`, never freed |
 //! | 0b011 | nil `[]` (the whole word is 3)                                 |
 //! | 0b100 | cons cell: pointer to `[head, tail]`                           |
 //! | 0b101 | exception sentinel (never a term; see codegen)                 |
-//! | 0b110 | pid (process id << 3)                                          |
+//! | 0b110 | pid `id << 4 \| 0b0110`, or reference `id << 4 \| 0b1110`       |
 //! | 0b111 | GC forwarding marker (never visible to compiled code)          |
 //!
 //! The boxed header word holds the kind in its low 8 bits (0 tuple, 1 float,
 //! 2 fun). A tuple keeps its arity in bits 8 and up. A fun keeps its arity
 //! in bits 8-15 and its capture count in bits 16 and up. The fun payload is
-//! the code pointer, then the captures. `term.rs` defines the full list of
-//! kinds and their layouts.
+//! the code pointer, then the captures. The `KIND_*` constants in `mana-abi`
+//! document the other kinds and their layouts.
 //!
 //! # Process context (ABI contract with mana-codegen)
 //!
@@ -49,13 +49,11 @@
 //! * Terms are immutable and reference only older terms. There are no
 //!   old-to-young pointers. As a result, **a minor collection is local to
 //!   one scheduler**.
-//! * The sender **promotes every term that crosses processes to the shared
-//!   old space at send time**. This covers message payloads and spawn
-//!   closures. The runtime copies the young parts once. A long-lived payload
-//!   becomes old at the next minor collection of the sender. After that, it
-//!   transfers by pointer forever. Old parts always pass by pointer. As a
-//!   result, no scheduler holds a reference into the nursery of another
-//!   scheduler.
+//! * The sender **promotes a message to the shared old space if the receiver
+//!   lives on another scheduler**. A spawn always promotes the closure or the
+//!   arguments. A promotion copies only the young parts. A message to a
+//!   process on the same scheduler passes by pointer. As a result, no
+//!   scheduler holds a reference into the nursery of another scheduler.
 //! * A major collection (old space over its limit) stops the world. The
 //!   schedulers park at safepoints (the scheduler loop, the allocation slow
 //!   path). The requester evacuates all nurseries, then compacts the old

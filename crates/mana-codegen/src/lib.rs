@@ -1,9 +1,7 @@
-//! LLVM codegen for the sequential Core Erlang subset.
+//! LLVM codegen for Core Erlang.
 //!
-//! The term representation matches mana-rt (see its crate docs). A term is
-//! an i64 word with a 3-bit tag: 001 small int, 010 atom ptr, 011 nil,
-//! 100 cons ptr, 000 boxed ptr (kinds: 0 tuple, 1 float, 2 fun). Tag 111 is
-//! the GC forwarding marker. It is never visible here.
+//! The mana-rt crate docs explain the term representation. The `mana-abi`
+//! crate defines its tags and kinds. A term is an i64 word here.
 //!
 //! # Modules
 //!
@@ -23,21 +21,23 @@
 //! Every compiled function takes `ctx: ptr` (the mana-rt `ProcCtx`) as its
 //! first argument. Codegen touches ctx at words 0 and 1 (the nursery bump),
 //! 2 (`roots_head`), 3 and 4 (the pending exception), 5 (reductions), and 6
-//! (`argv_spill`). Allocation goes through `mana_rt_alloc(ctx, n)`.
-//! This call can run a moving collection.
+//! (`argv_spill`). An allocation bumps the nursery pointer inline. If the
+//! nursery is full, it calls `mana_rt_alloc_slow(ctx, n)`, which runs a moving
+//! collection.
 //!
 //! # GC roots: effect analysis, frames, and spills
 //!
 //! A term held in an SSA register is invalid after any *GC point*. A GC
-//! point is a call into compiled code that can allocate, or an allocation.
-//! Three layers keep this sound and cost nothing where it does not matter:
+//! point is an allocation, a yield, or a call that can reach one of them.
+//! Three layers keep this sound:
 //!
 //! 1. A whole-program **may-GC analysis** (a fixpoint over the call graph).
-//!    Functions whose bodies cannot reach an allocation get **no frame and
-//!    no spills**. They are pure register code (fib stays fast).
+//!    Functions whose bodies cannot reach a GC point get **no frame and no
+//!    spills**. A BIF counts as a GC point unless `bif_may_gc` or
+//!    `erlang_never_gc` in `effects.rs` lists it as safe.
 //! 2. Framed functions alloca a root frame `[prev, len, slots...]`. They
 //!    link it into `ctx.roots_head` on entry. They unlink it before every
-//!    return, also before tail calls. Slots are NIL-initialized. All named
+//!    return, also before tail calls. A zero slot is empty. All named
 //!    variables live in slots. A read loads the slot. A bind stores to it.
 //! 3. Codegen spills intermediates **structurally**. It roots a sibling
 //!    value only if the evaluation of a later sibling contains a GC point.
@@ -48,8 +48,8 @@
 //!    TODO(liveness): per-variable liveness to shrink frames further.
 //!
 //! A program is one or more Core Erlang modules. Codegen compiles them to
-//! one object file per module. Atoms are `linkonce_odr` globals. The linker
-//! deduplicates them. They are static and never collected. Closures are
+//! one object file per module. Atoms in the source are `linkonce_odr`
+//! globals. The linker deduplicates them. Closures are
 //! lambda-lifted in closure-passing style. The lifted signature is
 //! `(ctx, args..., closure)`.
 //!

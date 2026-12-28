@@ -10,5 +10,5 @@ MANA_BIN=../../../target/debug/manac mix mana.compile --entry Fib.main/0
 ```
 
 `mix mana.compile` compiles the project, extracts Core Erlang from the
-entry module's `.beam`, and hands it to `manac`. The `.core` file is kept
-in `_mana/` for inspection.
+`.beam` files of the project and the modules that it needs, and runs
+`manac` on them. The `.core` files of the project stay in `_mana/`.
