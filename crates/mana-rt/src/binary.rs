@@ -189,6 +189,10 @@ pub extern "C" fn mana_rt_bin_write_utf8(bin: u64, off: u64, cp: u64) -> u64 {
     s.len() as u64
 }
 
+/// The length that means "to the end of the binary". Compiled code passes it
+/// too, as `u64::MAX`.
+const WHOLE_BINARY: i64 = u64::MAX as i64;
+
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_slice(ctx: *mut ProcCtx, bin: u64, off: u64, len: i64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -199,7 +203,11 @@ pub extern "C" fn mana_rt_bin_slice(ctx: *mut ProcCtx, bin: u64, off: u64, len: 
     if off > total {
         return EXC_SENTINEL;
     }
-    let len = if len < 0 { total - off } else { len as usize };
+    let len = if len == WHOLE_BINARY {
+        total - off
+    } else {
+        len as usize
+    };
     if off + len > total {
         return EXC_SENTINEL;
     }
@@ -306,7 +314,7 @@ pub extern "C" fn mana_rt_bin_write_bin(
     let Some((sp, sn)) = bin_parts(src) else {
         return raise_badarg(ctx);
     };
-    let n = if len < 0 {
+    let n = if len == WHOLE_BINARY {
         sn
     } else if (len as usize) <= sn {
         len as usize
@@ -428,7 +436,7 @@ pub extern "C" fn mana_rt_split_binary(ctx: *mut ProcCtx, bin: u64, pos: u64) ->
     fr[0] = saved;
     ctx.roots_head = fr.as_ptr() as u64;
     fr[3] = mana_rt_bin_slice(ctx, fr[2], 0, at);
-    fr[4] = mana_rt_bin_slice(ctx, fr[2], at as u64, -1);
+    fr[4] = mana_rt_bin_slice(ctx, fr[2], at as u64, WHOLE_BINARY);
     let t = alloc_nursery(ctx, 3);
     unsafe {
         *t = (2 << 8) | KIND_TUPLE;

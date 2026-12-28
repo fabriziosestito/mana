@@ -185,6 +185,13 @@ pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     !c
 }
 
+/// The gzip magic and the deflate method.
+const GZIP_DEFLATE: [u8; 3] = [0x1f, 0x8b, 8];
+const GZIP_FHCRC: u8 = 1 << 1;
+const GZIP_FEXTRA: u8 = 1 << 2;
+const GZIP_FNAME: u8 = 1 << 3;
+const GZIP_FCOMMENT: u8 = 1 << 4;
+
 #[no_mangle]
 pub extern "C" fn mana_rt_zlib_gzip(ctx: *mut ProcCtx, data: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -194,7 +201,9 @@ pub extern "C" fn mana_rt_zlib_gzip(ctx: *mut ProcCtx, data: u64) -> u64 {
     }
     let body = miniz_oxide::deflate::compress_to_vec(&input, 6);
     let mut out = Vec::with_capacity(body.len() + 18);
-    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+    out.extend_from_slice(&GZIP_DEFLATE);
+    // No flags, no mtime, no extra flags, unknown OS.
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0xff]);
     out.extend_from_slice(&body);
     out.extend_from_slice(&crc32(&input).to_le_bytes());
     out.extend_from_slice(&(input.len() as u32).to_le_bytes());
@@ -215,25 +224,25 @@ pub extern "C" fn mana_rt_zlib_gunzip(ctx: *mut ProcCtx, data: u64) -> u64 {
 }
 
 pub(crate) fn gunzip_bytes(input: &[u8]) -> Option<Vec<u8>> {
-    if input.len() < 18 || input[0] != 0x1f || input[1] != 0x8b || input[2] != 0x08 {
+    if input.len() < 18 || !input.starts_with(&GZIP_DEFLATE) {
         return None;
     }
     let flg = input[3];
     let mut off = 10usize;
-    if flg & 0x04 != 0 {
+    if flg & GZIP_FEXTRA != 0 {
         if off + 2 > input.len() {
             return None;
         }
         let xlen = u16::from_le_bytes([input[off], input[off + 1]]) as usize;
         off += 2 + xlen;
     }
-    if flg & 0x08 != 0 {
+    if flg & GZIP_FNAME != 0 {
         off = skip_cstr(input, off)?;
     }
-    if flg & 0x10 != 0 {
+    if flg & GZIP_FCOMMENT != 0 {
         off = skip_cstr(input, off)?;
     }
-    if flg & 0x02 != 0 {
+    if flg & GZIP_FHCRC != 0 {
         off += 2;
     }
     if off + 8 > input.len() {

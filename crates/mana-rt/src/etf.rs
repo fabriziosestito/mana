@@ -2,15 +2,34 @@
 
 use super::*;
 
+// Names from the "External Term Format" chapter of the ERTS manual.
+const VERSION_MAGIC: u8 = 131;
+const NEW_FLOAT_EXT: u8 = 70;
+const SMALL_INTEGER_EXT: u8 = 97;
+const INTEGER_EXT: u8 = 98;
+const ATOM_EXT: u8 = 100;
+const SMALL_TUPLE_EXT: u8 = 104;
+const LARGE_TUPLE_EXT: u8 = 105;
+const NIL_EXT: u8 = 106;
+const STRING_EXT: u8 = 107;
+const LIST_EXT: u8 = 108;
+const BINARY_EXT: u8 = 109;
+const SMALL_BIG_EXT: u8 = 110;
+const LARGE_BIG_EXT: u8 = 111;
+const SMALL_ATOM_EXT: u8 = 115;
+const MAP_EXT: u8 = 116;
+const ATOM_UTF8_EXT: u8 = 118;
+const SMALL_ATOM_UTF8_EXT: u8 = 119;
+
 pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
     match t & TAG_MASK {
         TAG_SMALL => {
             let v = t as i64 >> 3;
             if (0..=255).contains(&v) {
-                out.push(97);
+                out.push(SMALL_INTEGER_EXT);
                 out.push(v as u8);
             } else if (i32::MIN as i64..=i32::MAX as i64).contains(&v) {
-                out.push(98);
+                out.push(INTEGER_EXT);
                 out.extend_from_slice(&(v as i32).to_be_bytes());
             } else {
                 let (sign, mag) = if v < 0 {
@@ -20,7 +39,7 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                 };
                 let bytes = mag.to_le_bytes();
                 let n = bytes.iter().rposition(|&b| b != 0).map_or(1, |i| i + 1);
-                out.push(110);
+                out.push(SMALL_BIG_EXT);
                 out.push(n as u8);
                 out.push(sign);
                 out.extend_from_slice(&bytes[..n]);
@@ -29,15 +48,15 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
         TAG_ATOM => {
             let b = atom_bytes(t);
             if b.len() <= 255 {
-                out.push(119);
+                out.push(SMALL_ATOM_UTF8_EXT);
                 out.push(b.len() as u8);
             } else {
-                out.push(118);
+                out.push(ATOM_UTF8_EXT);
                 out.extend_from_slice(&(b.len() as u16).to_be_bytes());
             }
             out.extend_from_slice(b);
         }
-        _ if t == NIL => out.push(106),
+        _ if t == NIL => out.push(NIL_EXT),
         TAG_CONS => {
             // A proper byte list of length ≤ 65535 encodes as STRING_EXT, as on
             // the BEAM.
@@ -57,12 +76,12 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                 cur = unsafe { *p.add(1) };
             }
             if is_string && cur == NIL && len <= 65535 {
-                out.push(107);
+                out.push(STRING_EXT);
                 out.extend_from_slice(&(len as u16).to_be_bytes());
                 out.extend_from_slice(&bytes);
                 return Ok(());
             }
-            out.push(108);
+            out.push(LIST_EXT);
             out.extend_from_slice(&(len as u32).to_be_bytes());
             let mut cur = t;
             while cur & TAG_MASK == TAG_CONS {
@@ -78,10 +97,10 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                 KIND_TUPLE => {
                     let n = (*p >> 8) as usize;
                     if n <= 255 {
-                        out.push(104);
+                        out.push(SMALL_TUPLE_EXT);
                         out.push(n as u8);
                     } else {
-                        out.push(105);
+                        out.push(LARGE_TUPLE_EXT);
                         out.extend_from_slice(&(n as u32).to_be_bytes());
                     }
                     for i in 1..=n {
@@ -90,7 +109,7 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                 }
                 KIND_MAP => {
                     let n = (*p >> 8) as usize;
-                    out.push(116);
+                    out.push(MAP_EXT);
                     out.extend_from_slice(&(n as u32).to_be_bytes());
                     for i in 0..n {
                         etf_encode(ctx, *p.add(1 + i), out)?;
@@ -98,7 +117,7 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                     }
                 }
                 KIND_FLOAT => {
-                    out.push(70);
+                    out.push(NEW_FLOAT_EXT);
                     let bits = *p.add(1);
                     out.extend_from_slice(&bits.to_be_bytes());
                 }
@@ -106,10 +125,10 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                     let (neg, mag) = bignum_parts(t).unwrap();
                     let bytes = bigint::mag_to_bytes_le(mag);
                     if bytes.len() <= 255 {
-                        out.push(110);
+                        out.push(SMALL_BIG_EXT);
                         out.push(bytes.len() as u8);
                     } else {
-                        out.push(111);
+                        out.push(LARGE_BIG_EXT);
                         out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                     }
                     out.push(neg as u8);
@@ -117,7 +136,7 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                 }
                 KIND_BIN | KIND_SUBBIN => {
                     let bytes = bin_bytes(ctx, t);
-                    out.push(109);
+                    out.push(BINARY_EXT);
                     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                     out.extend_from_slice(bytes);
                 }
@@ -157,13 +176,13 @@ impl<'a> EtfDec<'a> {
 pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()> {
     let tag = d.u8()?;
     match tag {
-        97 => Ok(((d.u8()? as i64) << 3) as u64 | TAG_SMALL),
-        98 => {
+        SMALL_INTEGER_EXT => Ok(((d.u8()? as i64) << 3) as u64 | TAG_SMALL),
+        INTEGER_EXT => {
             let v = i32::from_be_bytes(d.take(4)?.try_into().unwrap()) as i64;
             Ok(((v << 3) as u64) | TAG_SMALL)
         }
-        110 | 111 => {
-            let n = if tag == 110 {
+        SMALL_BIG_EXT | LARGE_BIG_EXT => {
+            let n = if tag == SMALL_BIG_EXT {
                 d.u8()? as usize
             } else {
                 u32::from_be_bytes(d.take(4)?.try_into().unwrap()) as usize
@@ -173,8 +192,8 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             let mag = bigint::mag_from_bytes_le(&mag_bytes);
             Ok(make_int_mag(ctx, sign == 1 && !mag.is_empty(), &mag))
         }
-        118 | 119 | 100 | 115 => {
-            let n = if tag == 119 || tag == 115 {
+        ATOM_UTF8_EXT | SMALL_ATOM_UTF8_EXT | ATOM_EXT | SMALL_ATOM_EXT => {
+            let n = if tag == SMALL_ATOM_UTF8_EXT || tag == SMALL_ATOM_EXT {
                 d.u8()? as usize
             } else {
                 d.u16()? as usize
@@ -185,13 +204,13 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             }
             Ok(atom_intern(name))
         }
-        106 => Ok(NIL),
-        107 => {
+        NIL_EXT => Ok(NIL),
+        STRING_EXT => {
             let n = d.u16()? as usize;
             let bytes = d.take(n)?.to_vec();
             Ok(bytes_to_byte_list(ctx, &bytes))
         }
-        108 => {
+        LIST_EXT => {
             let n = d.u32()? as usize;
             let saved = ctx.roots_head;
             let mut fr: Vec<u64> = Vec::with_capacity(3 + n);
@@ -231,8 +250,8 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             ctx.roots_head = saved;
             Ok(list)
         }
-        104 | 105 => {
-            let n = if tag == 104 {
+        SMALL_TUPLE_EXT | LARGE_TUPLE_EXT => {
+            let n = if tag == SMALL_TUPLE_EXT {
                 d.u8()? as usize
             } else {
                 d.u32()? as usize
@@ -263,7 +282,7 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             ctx.roots_head = saved;
             Ok(t as u64)
         }
-        116 => {
+        MAP_EXT => {
             let n = d.u32()? as usize;
             let saved = ctx.roots_head;
             let mut fr: Vec<u64> = Vec::with_capacity(2 + 2 * n);
@@ -292,13 +311,13 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             ctx.roots_head = saved;
             Ok(mana_rt_map_norm(m as u64))
         }
-        70 => {
+        NEW_FLOAT_EXT => {
             let bits = u64::from_be_bytes(d.take(8)?.try_into().unwrap());
             let f = f64::from_bits(bits);
             let ctxp = ctx as *mut ProcCtx;
             Ok(box_float(unsafe { &mut *ctxp }, f))
         }
-        109 => {
+        BINARY_EXT => {
             let n = d.u32()? as usize;
             let bytes = d.take(n)?.to_vec();
             Ok(bytes_to_new_bin(ctx, &bytes))
@@ -310,7 +329,7 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
 #[no_mangle]
 pub extern "C" fn mana_rt_term_to_binary(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let mut out = vec![131u8];
+    let mut out = vec![VERSION_MAGIC];
     if etf_encode(ctx, t, &mut out).is_err() {
         return raise_badarg(ctx);
     }
@@ -339,7 +358,7 @@ pub extern "C" fn mana_rt_binary_to_term(ctx: *mut ProcCtx, bin: u64, opts: u64)
         }
         cur = unsafe { *p.add(1) };
     }
-    if bytes.first() != Some(&131) {
+    if bytes.first() != Some(&VERSION_MAGIC) {
         return raise_badarg(ctx);
     }
     let mut d = EtfDec {
