@@ -462,7 +462,7 @@ pub extern "C" fn mana_rt_code_app_dir(ctx: *mut ProcCtx, app: u64, is_priv: u64
         return t as u64;
     }
     let dir = unsafe { *((hit & !TAG_MASK) as *const u64).add(2) };
-    let mut bytes = bin_bytes(dir).to_vec();
+    let mut bytes = bin_bytes(ctxr, dir).to_vec();
     if is_priv != 0 {
         bytes.extend_from_slice(b"/priv");
     }

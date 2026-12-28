@@ -26,7 +26,7 @@ pub extern "C" fn mana_rt_iolist_size(ctx: *mut ProcCtx, t: u64) -> u64 {
     ((out.len() as i64) << 3) as u64 | TAG_SMALL
 }
 
-pub(crate) fn phash2_term(t: u64, h: &mut u64) {
+pub(crate) fn phash2_term(ctx: &ProcCtx, t: u64, h: &mut u64) {
     fn mix(h: &mut u64, v: u64) {
         *h = (*h ^ v).wrapping_mul(0x100000001b3);
     }
@@ -43,12 +43,12 @@ pub(crate) fn phash2_term(t: u64, h: &mut u64) {
             let mut cur = t;
             while cur & TAG_MASK == TAG_CONS {
                 let p = (cur & !TAG_MASK) as *const u64;
-                phash2_term(unsafe { *p }, h);
+                phash2_term(ctx, unsafe { *p }, h);
                 cur = unsafe { *p.add(1) };
             }
             mix(h, 4);
             if cur != NIL {
-                phash2_term(cur, h);
+                phash2_term(ctx, cur, h);
             }
         }
         TAG_BOXED if t != 0 => unsafe {
@@ -59,12 +59,12 @@ pub(crate) fn phash2_term(t: u64, h: &mut u64) {
                 KIND_TUPLE | KIND_MAP => {
                     let words = payload_words(*p);
                     for i in 1..=words {
-                        phash2_term(*p.add(i), h);
+                        phash2_term(ctx, *p.add(i), h);
                     }
                 }
                 KIND_FLOAT => mix(h, *p.add(1)),
                 KIND_BIN | KIND_SUBBIN => {
-                    for &b in bin_bytes(t) {
+                    for &b in bin_bytes(ctx, t) {
                         mix(h, b as u64);
                     }
                 }
@@ -94,7 +94,7 @@ pub extern "C" fn mana_rt_phash2(ctx: *mut ProcCtx, t: u64, range: u64) -> u64 {
         (range as i64 >> 3) as u64
     };
     let mut h: u64 = 0xcbf29ce484222325;
-    phash2_term(t, &mut h);
+    phash2_term(ctx, t, &mut h);
     (((h % modulus) as i64) << 3) as u64 | TAG_SMALL
 }
 
@@ -459,7 +459,7 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_system_cmd(ctx: *mut ProcCtx, cmd: u64, args: u64, _opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(cmd_b) = term_to_source(cmd) else {
+    let Some(cmd_b) = term_to_source(ctx, cmd) else {
         return raise_badarg(ctx);
     };
     let Ok(cmd_s) = String::from_utf8(cmd_b) else {
@@ -473,7 +473,7 @@ pub extern "C" fn mana_rt_system_cmd(ctx: *mut ProcCtx, cmd: u64, args: u64, _op
         }
         let p = (cur & !TAG_MASK) as *const u64;
         let h = unsafe { *p };
-        let Some(b) = term_to_source(h) else {
+        let Some(b) = term_to_source(ctx, h) else {
             return raise_badarg(ctx);
         };
         let Ok(s) = String::from_utf8(b) else {

@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
+pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
     match t & TAG_MASK {
         TAG_SMALL => {
             let v = t as i64 >> 3;
@@ -67,10 +67,10 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
             let mut cur = t;
             while cur & TAG_MASK == TAG_CONS {
                 let p = (cur & !TAG_MASK) as *const u64;
-                etf_encode(unsafe { *p }, out)?;
+                etf_encode(ctx, unsafe { *p }, out)?;
                 cur = unsafe { *p.add(1) };
             }
-            etf_encode(cur, out)?;
+            etf_encode(ctx, cur, out)?;
         }
         TAG_BOXED if t != 0 => unsafe {
             let p = t as *const u64;
@@ -85,7 +85,7 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                         out.extend_from_slice(&(n as u32).to_be_bytes());
                     }
                     for i in 1..=n {
-                        etf_encode(*p.add(i), out)?;
+                        etf_encode(ctx, *p.add(i), out)?;
                     }
                 }
                 KIND_MAP => {
@@ -93,8 +93,8 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                     out.push(116);
                     out.extend_from_slice(&(n as u32).to_be_bytes());
                     for i in 0..n {
-                        etf_encode(*p.add(1 + i), out)?;
-                        etf_encode(*p.add(1 + n + i), out)?;
+                        etf_encode(ctx, *p.add(1 + i), out)?;
+                        etf_encode(ctx, *p.add(1 + n + i), out)?;
                     }
                 }
                 KIND_FLOAT => {
@@ -116,7 +116,7 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                     out.extend_from_slice(&bytes);
                 }
                 KIND_BIN | KIND_SUBBIN => {
-                    let bytes = bin_bytes(t);
+                    let bytes = bin_bytes(ctx, t);
                     out.push(109);
                     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                     out.extend_from_slice(bytes);
@@ -311,7 +311,7 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
 pub extern "C" fn mana_rt_term_to_binary(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let mut out = vec![131u8];
-    if etf_encode(t, &mut out).is_err() {
+    if etf_encode(ctx, t, &mut out).is_err() {
         return raise_badarg(ctx);
     }
     bytes_to_new_bin(ctx, &out)

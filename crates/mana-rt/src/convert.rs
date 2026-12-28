@@ -148,7 +148,7 @@ pub extern "C" fn mana_rt_binary_to_integer(ctx: *mut ProcCtx, bin: u64, base: u
     if !(2..=36).contains(&b) {
         return raise_badarg(ctx);
     }
-    let bytes = bin_bytes(bin).to_vec();
+    let bytes = bin_bytes(ctx, bin).to_vec();
     match parse_int_term(ctx, &bytes, b as u32) {
         Some(t) => t,
         None => raise_badarg(ctx),

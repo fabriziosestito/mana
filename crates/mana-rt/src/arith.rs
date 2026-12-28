@@ -549,7 +549,7 @@ pub extern "C" fn mana_rt_float_to_binary(
 pub extern "C" fn mana_rt_parse_float(ctx: *mut ProcCtx, t: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let bytes: Vec<u8> = if bin_parts(t).is_some() {
-        bin_bytes(t).to_vec()
+        bin_bytes(ctx, t).to_vec()
     } else {
         let mut out = Vec::new();
         let mut cur = t;

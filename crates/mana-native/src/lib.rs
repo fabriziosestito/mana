@@ -125,10 +125,10 @@ impl Term {
 
     /// The bytes of a binary or sub-binary. The runtime recomputes the data
     /// pointer of a view after GC. Returns `None` if the term is not a
-    /// binary. The slice borrows the process heap. Copy the bytes out before
-    /// any allocation.
+    /// binary. The slice borrows the [`Env`], because an allocation through it
+    /// can move the bytes.
     #[inline]
-    pub fn binary_bytes(self) -> Option<&'static [u8]> {
+    pub fn binary_bytes(self, _env: &Env) -> Option<&[u8]> {
         let mut ptr: *const u8 = std::ptr::null();
         let mut len: usize = 0;
         if unsafe { mana_rt_native_bin_parts(self.0, &mut ptr, &mut len) } == 1 {

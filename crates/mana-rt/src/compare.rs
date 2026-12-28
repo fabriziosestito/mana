@@ -66,7 +66,7 @@ pub(crate) fn compare_terms(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
                 }
             }
         },
-        9 => bin_bytes(a).cmp(bin_bytes(b)),
+        9 => unsafe { bin_bytes_unguarded(a).cmp(bin_bytes_unguarded(b)) },
         _ => Equal,
     }
 }
@@ -137,7 +137,10 @@ pub extern "C" fn mana_rt_eq_exact(a: u64, b: u64) -> i64 {
             let (ha, hb) = (*pa, *pb);
             let bin_kind = |h: u64| matches!(h & 0xff, KIND_BIN | KIND_SUBBIN);
             if bin_kind(ha) || bin_kind(hb) {
-                return (bin_kind(ha) && bin_kind(hb) && bin_bytes(a) == bin_bytes(b)) as i64;
+                return (bin_kind(ha)
+                    && bin_kind(hb)
+                    && bin_bytes_unguarded(a) == bin_bytes_unguarded(b))
+                    as i64;
             }
             if ha != hb {
                 return 0;

@@ -253,7 +253,7 @@ pub(crate) fn write_term(t: u64, out: &mut Vec<u8>) {
                     out.extend_from_slice(bigint::mag_to_decimal(mag).as_bytes());
                 }
                 KIND_BIN | KIND_SUBBIN => {
-                    let bytes = bin_bytes(t);
+                    let bytes = bin_bytes_unguarded(t);
                     out.extend_from_slice(b"<<");
                     // A binary of printable ASCII bytes prints as a string.
                     // Control characters do not qualify here. This differs

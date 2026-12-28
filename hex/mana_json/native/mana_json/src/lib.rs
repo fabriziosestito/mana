@@ -19,11 +19,11 @@ use serde_json::Value;
 
 #[no_mangle]
 pub extern "C" fn mana_json_native_encode_1(ctx: *mut ProcCtx, term: u64) -> u64 {
-    let mut out = Vec::new();
-    if let Err(reason) = encode_term(Term(term), &mut out) {
-        return build_error(ctx, reason);
-    }
     let mut env = unsafe { Env::new(ctx) };
+    let mut out = Vec::new();
+    if let Err(reason) = encode_term(&env, Term(term), &mut out) {
+        return build_error(&mut env, reason);
+    }
     let bin = env.binary(&out);
     let ok = env.atom(b"ok");
     let t = env.tuple(&[ok, bin]);
@@ -32,33 +32,30 @@ pub extern "C" fn mana_json_native_encode_1(ctx: *mut ProcCtx, term: u64) -> u64
 
 #[no_mangle]
 pub extern "C" fn mana_json_native_decode_1(ctx: *mut ProcCtx, input: u64) -> u64 {
-    let bytes = match Term(input).binary_bytes() {
-        Some(b) => b,
-        None => return build_error(ctx, b"badarg"),
+    let mut env = unsafe { Env::new(ctx) };
+    let Some(bytes) = Term(input).binary_bytes(&env) else {
+        return build_error(&mut env, b"badarg");
     };
     let value: Value = match serde_json::from_slice(bytes) {
         Ok(v) => v,
-        Err(_) => return build_error(ctx, b"decode_error"),
+        Err(_) => return build_error(&mut env, b"decode_error"),
     };
-    let mut env = unsafe { Env::new(ctx) };
     let Some(h) = value_to_term(&mut env, &value) else {
-        drop(env);
-        return build_error(ctx, b"decode_error");
+        return build_error(&mut env, b"decode_error");
     };
     let ok = env.atom(b"ok");
     let t = env.tuple(&[ok, h]);
     env.get(t)
 }
 
-fn build_error(ctx: *mut ProcCtx, reason: &[u8]) -> u64 {
-    let mut env = unsafe { Env::new(ctx) };
+fn build_error(env: &mut Env, reason: &[u8]) -> u64 {
     let err = env.atom(b"error");
     let r = env.atom(reason);
     let t = env.tuple(&[err, r]);
     env.get(t)
 }
 
-fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
+fn encode_term(env: &Env, t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     if t.is_nil() {
         out.extend_from_slice(b"[]");
         return Ok(());
@@ -88,7 +85,7 @@ fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
         }
         return Ok(());
     }
-    if let Some(bytes) = t.binary_bytes() {
+    if let Some(bytes) = t.binary_bytes(env) {
         write_json_string(bytes, out);
         return Ok(());
     }
@@ -107,7 +104,7 @@ fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
                 out.push(b',');
             }
             first = false;
-            encode_term(cur.cons_head(), out)?;
+            encode_term(env, cur.cons_head(), out)?;
             cur = cur.cons_tail();
         }
         out.push(b']');
@@ -120,9 +117,9 @@ fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
             if i > 0 {
                 out.push(b',');
             }
-            write_key(t.map_key(i), out)?;
+            write_key(env, t.map_key(i), out)?;
             out.push(b':');
-            encode_term(t.map_val(i), out)?;
+            encode_term(env, t.map_val(i), out)?;
         }
         out.push(b'}');
         return Ok(());
@@ -142,10 +139,10 @@ fn write_int(t: Term, out: &mut Vec<u8>) {
     }
 }
 
-fn write_key(k: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
+fn write_key(env: &Env, k: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     if k.is_atom() {
         write_json_string(k.atom_name(), out);
-    } else if let Some(kb) = k.binary_bytes() {
+    } else if let Some(kb) = k.binary_bytes(env) {
         write_json_string(kb, out);
     } else if k.is_small() || k.is_bignum() {
         out.push(b'"');

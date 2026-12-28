@@ -59,9 +59,9 @@ fn raise_re_opt(ctx: &mut ProcCtx, e: ReOptError) -> u64 {
     }
 }
 
-pub(crate) fn term_to_source(t: u64) -> Option<Vec<u8>> {
+pub(crate) fn term_to_source(ctx: &ProcCtx, t: u64) -> Option<Vec<u8>> {
     if bin_parts(t).is_some() {
-        return Some(bin_bytes(t).to_vec());
+        return Some(bin_bytes(ctx, t).to_vec());
     }
     let mut out = Vec::new();
     let mut cur = t;
@@ -207,7 +207,7 @@ fn check_capture_spec(spec: u64) -> Result<u64, ReOptError> {
     }
 }
 
-pub(crate) fn re_resolve(pat: u64, fl: ReFlags) -> Result<usize, String> {
+pub(crate) fn re_resolve(ctx: &ProcCtx, pat: u64, fl: ReFlags) -> Result<usize, String> {
     if pat & TAG_MASK == TAG_BOXED && pat != 0 {
         let hp = pat as *const u64;
         let h = unsafe { *hp };
@@ -219,7 +219,7 @@ pub(crate) fn re_resolve(pat: u64, fl: ReFlags) -> Result<usize, String> {
             }
         }
     }
-    let src = term_to_source(pat).ok_or_else(|| "bad pattern".to_string())?;
+    let src = term_to_source(ctx, pat).ok_or_else(|| "bad pattern".to_string())?;
     let s = String::from_utf8(src).map_err(|e| e.to_string())?;
     re_intern(&s, fl)
 }
@@ -258,14 +258,14 @@ pub(crate) fn cap_term(
 #[no_mangle]
 pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(hay) = term_to_source(subject) else {
+    let Some(hay) = term_to_source(ctx, subject) else {
         return raise_badarg(ctx);
     };
     let (fl, run) = match parse_re_opts(opts, ReCall::Run) {
         Ok(o) => o,
         Err(e) => return raise_re_opt(ctx, e),
     };
-    let idx = match re_resolve(pat, fl) {
+    let idx = match re_resolve(ctx, pat, fl) {
         Ok(i) => i,
         Err(_) => return raise_badarg(ctx),
     };
@@ -347,7 +347,7 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
                     let want: Vec<u8> = if item & TAG_MASK == TAG_ATOM {
                         atom_bytes(item).to_vec()
                     } else {
-                        bin_bytes(item).to_vec()
+                        bin_bytes(ctx, item).to_vec()
                     };
                     names
                         .iter()
@@ -441,7 +441,7 @@ pub extern "C" fn mana_rt_re_import(ctx: *mut ProcCtx, exported: u64) -> u64 {
         Ok(o) => o,
         Err(e) => return raise_re_opt(ctx, e),
     };
-    let Ok(idx) = re_resolve(source, fl) else {
+    let Ok(idx) = re_resolve(ctx, source, fl) else {
         return raise_badarg(ctx);
     };
     let mp = alloc_nursery(ctx, 3);
@@ -460,7 +460,7 @@ pub extern "C" fn mana_rt_re_compile(ctx: *mut ProcCtx, pat: u64, opts: u64) -> 
         Ok(o) => o,
         Err(e) => return raise_re_opt(ctx, e),
     };
-    let Some(srcb) = term_to_source(pat) else {
+    let Some(srcb) = term_to_source(ctx, pat) else {
         return raise_badarg(ctx);
     };
     let Ok(srcs) = String::from_utf8(srcb) else {
@@ -515,7 +515,7 @@ pub extern "C" fn mana_rt_re_compile(ctx: *mut ProcCtx, pat: u64, opts: u64) -> 
 #[no_mangle]
 pub extern "C" fn mana_rt_re_inspect(ctx: *mut ProcCtx, pat: u64, _what: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let idx = match re_resolve(pat, ReFlags::default()) {
+    let idx = match re_resolve(ctx, pat, ReFlags::default()) {
         Ok(i) => i,
         Err(_) => return raise_badarg(ctx),
     };

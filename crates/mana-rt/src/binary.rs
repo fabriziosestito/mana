@@ -28,7 +28,17 @@ pub(crate) fn bin_parts(t: u64) -> Option<(*const u8, usize)> {
     }
 }
 
-pub(crate) fn bin_bytes(t: u64) -> &'static [u8] {
+/// The bytes of a binary, or an empty slice for another term. The borrow of
+/// `ctx` makes an allocation, which can move the bytes, a compile error.
+pub(crate) fn bin_bytes(_ctx: &ProcCtx, t: u64) -> &[u8] {
+    unsafe { bin_bytes_unguarded(t) }
+}
+
+/// `bin_bytes` for the functions that walk a term without a `ProcCtx`.
+///
+/// # Safety
+/// The caller must not allocate while the slice is live.
+pub(crate) unsafe fn bin_bytes_unguarded<'a>(t: u64) -> &'a [u8] {
     match bin_parts(t) {
         Some((p, n)) => unsafe { std::slice::from_raw_parts(p, n) },
         None => &[],
@@ -442,7 +452,7 @@ pub extern "C" fn mana_rt_binary_to_list3(
         return raise_badarg(ctx);
     }
     let (first, last) = (first as i64 >> 3, last as i64 >> 3);
-    let bytes = bin_bytes(bin);
+    let bytes = bin_bytes(ctx, bin);
     if first < 1 || last < first || last > bytes.len() as i64 {
         return raise_badarg(ctx);
     }
@@ -535,9 +545,9 @@ pub extern "C" fn mana_rt_iolist_to_binary(ctx: *mut ProcCtx, t: u64) -> u64 {
     }
 }
 
-pub(crate) fn pattern_bins(pat: u64) -> Result<Vec<&'static [u8]>, ()> {
+pub(crate) fn pattern_bins(ctx: &ProcCtx, pat: u64) -> Result<Vec<&[u8]>, ()> {
     if bin_parts(pat).is_some() {
-        return Ok(vec![bin_bytes(pat)]);
+        return Ok(vec![bin_bytes(ctx, pat)]);
     }
     let mut out = Vec::new();
     let mut cur = pat;
@@ -550,7 +560,7 @@ pub(crate) fn pattern_bins(pat: u64) -> Result<Vec<&'static [u8]>, ()> {
         if bin_parts(h).is_none() {
             return Err(());
         }
-        out.push(bin_bytes(h));
+        out.push(bin_bytes(ctx, h));
         cur = unsafe { *p.add(1) };
     }
     if out.is_empty() || out.iter().any(|b| b.is_empty()) {
@@ -597,11 +607,9 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
     if bin_parts(bin).is_none() {
         return raise_badarg(ctx);
     }
-    let Ok(pats) = pattern_bins(pat) else {
-        return raise_badarg(ctx);
-    };
     let (mut global, mut trim, mut trim_all) = (false, false, false);
-    let mut scope = 0..bin_bytes(bin).len();
+    let size = bin_parts(bin).unwrap().1;
+    let mut scope = 0..size;
     let mut cur = opts;
     while cur != NIL {
         if cur & TAG_MASK != TAG_CONS {
@@ -611,7 +619,7 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
         let opt = unsafe { *p };
         cur = unsafe { *p.add(1) };
         if opt & TAG_MASK != TAG_ATOM {
-            match scope_option(opt, bin_bytes(bin).len()) {
+            match scope_option(opt, size) {
                 Some(s) => scope = s,
                 None => return raise_badarg(ctx),
             }
@@ -624,7 +632,10 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
             _ => return raise_badarg(ctx),
         }
     }
-    let hay: &[u8] = bin_bytes(bin);
+    let Ok(pats) = pattern_bins(ctx, pat) else {
+        return raise_badarg(ctx);
+    };
+    let hay = bin_bytes(ctx, bin);
     let mut parts: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     loop {
@@ -697,26 +708,24 @@ pub extern "C" fn mana_rt_binary_match(
     if bin_parts(bin).is_none() {
         return raise_badarg(ctx);
     }
-    let Ok(pats) = pattern_bins(pat) else {
-        return raise_badarg(ctx);
-    };
-    let mut hay: Vec<u8> = bin_bytes(bin).to_vec();
-    let mut start = 0;
+    let size = bin_parts(bin).unwrap().1;
+    let mut scope = 0..size;
     let mut cur = opts;
     while cur != NIL {
         if cur & TAG_MASK != TAG_CONS {
             return raise_badarg(ctx);
         }
         let p = (cur & !TAG_MASK) as *const u64;
-        let Some(scope) = scope_option(unsafe { *p }, bin_bytes(bin).len()) else {
+        let Some(s) = scope_option(unsafe { *p }, size) else {
             return raise_badarg(ctx);
         };
         cur = unsafe { *p.add(1) };
-        hay = bin_bytes(bin)[..scope.end].to_vec();
-        start = scope.start;
+        scope = s;
     }
-    let pats: Vec<Vec<u8>> = pats.iter().map(|p| p.to_vec()).collect();
-    let pref: Vec<&[u8]> = pats.iter().map(|p| p.as_slice()).collect();
+    let Ok(pats) = pattern_bins(ctx, pat) else {
+        return raise_badarg(ctx);
+    };
+    let hay = &bin_bytes(ctx, bin)[..scope.end];
     fn mk_pair(ctx: &mut ProcCtx, at: usize, len: usize) -> u64 {
         let t = alloc_nursery(ctx, 3);
         unsafe {
@@ -727,13 +736,14 @@ pub extern "C" fn mana_rt_binary_match(
         t as u64
     }
     if mode == BIN_MATCH_FIRST {
-        return match bin_search(&hay, &pref, start) {
+        return match bin_search(hay, &pats, scope.start) {
             Some((at, len)) => mk_pair(ctx, at, len),
             None => find_atom("nomatch").expect("nomatch atom compiled in"),
         };
     }
     let mut hits = Vec::new();
-    while let Some((at, len)) = bin_search(&hay, &pref, start) {
+    let mut start = scope.start;
+    while let Some((at, len)) = bin_search(hay, &pats, start) {
         hits.push((at, len));
         start = at + len;
     }
@@ -762,7 +772,7 @@ pub extern "C" fn mana_rt_binary_copy(ctx: *mut ProcCtx, bin: u64, n: u64) -> u6
         return raise_badarg(ctx);
     }
     let count = (n as i64 >> 3) as usize;
-    let bytes: Vec<u8> = bin_bytes(bin).repeat(count);
+    let bytes: Vec<u8> = bin_bytes(ctx, bin).repeat(count);
     bytes_to_new_bin(ctx, &bytes)
 }
 
@@ -819,7 +829,7 @@ pub extern "C" fn mana_rt_binary_decode_unsigned(ctx: *mut ProcCtx, bin: u64, li
         return raise_badarg(ctx);
     }
     let is_little = little & TAG_MASK == TAG_ATOM && atom_bytes(little) == b"little";
-    let bytes = bin_bytes(bin).to_vec();
+    let bytes = bin_bytes(ctx, bin).to_vec();
     let le: Vec<u8> = if is_little {
         bytes
     } else {
@@ -835,7 +845,7 @@ pub extern "C" fn mana_rt_binary_lcp(ctx: *mut ProcCtx, list: u64, suffix: u64) 
     if list & TAG_MASK != TAG_CONS {
         return raise_badarg(ctx);
     }
-    let Ok(bins) = pattern_bins(list) else {
+    let Ok(bins) = pattern_bins(ctx, list) else {
         return raise_badarg(ctx);
     };
     let mut common = usize::MAX;
