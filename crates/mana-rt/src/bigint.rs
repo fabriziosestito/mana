@@ -5,10 +5,6 @@ pub fn normalize(mut v: Vec<u64>) -> Vec<u64> {
     v
 }
 
-pub fn mag_is_zero(a: &[u64]) -> bool {
-    a.is_empty()
-}
-
 pub fn mag_cmp(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
     if a.len() != b.len() {
         return a.len().cmp(&b.len());
@@ -89,13 +85,6 @@ pub fn mag_divrem_limb(a: &[u64], d: u64) -> (Vec<u64>, u64) {
         rem = cur % d as u128;
     }
     (normalize(q), rem as u64)
-}
-
-pub fn mag_bits(a: &[u64]) -> u64 {
-    match a.last() {
-        None => 0,
-        Some(&top) => (a.len() as u64 - 1) * 64 + (64 - top.leading_zeros() as u64),
-    }
 }
 
 pub fn mag_shl(a: &[u64], n: u64) -> Vec<u64> {
@@ -496,7 +485,7 @@ mod tests {
         );
         let (q, r) = mag_divrem(&p, &b);
         assert_eq!(mag_cmp(&q, &a), Ordering::Equal);
-        assert!(mag_is_zero(&r));
+        assert!(r.is_empty());
         let p1 = mag_add(&p, &[5]);
         let (q1, r1) = mag_divrem(&p1, &b);
         assert_eq!(mag_cmp(&q1, &a), Ordering::Equal);
@@ -506,7 +495,7 @@ mod tests {
     #[test]
     fn shifts() {
         let one = vec![1u64];
-        assert_eq!(mag_bits(&mag_shl(&one, 127)), 128);
+        assert_eq!(to_u128(&mag_shl(&one, 127)), 1 << 127);
         assert_eq!(
             mag_cmp(&mag_shr(&mag_shl(&one, 127), 127), &one),
             Ordering::Equal

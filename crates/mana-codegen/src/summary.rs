@@ -26,7 +26,7 @@ pub struct FunSummary {
     pub dyn_any_names: Vec<String>,
     pub fun_dyn: bool,
     pub tuple_heads: Vec<String>,
-    pub edges: Vec<Edge>,
+    pub(crate) edges: Vec<Edge>,
     pub gc_base: bool,
     pub gc_deps: Vec<(String, FunName)>,
     pub raise_base: bool,

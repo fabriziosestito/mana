@@ -513,7 +513,7 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
                 b"read_write"
             };
             let small = |v: i64| ((v << 3) as u64) | TAG_SMALL;
-            let mut time_term = |ctx: &mut ProcCtx, secs: i64| -> u64 {
+            let time_term = |ctx: &mut ProcCtx, secs: i64| -> u64 {
                 if posix_time {
                     small(secs)
                 } else {

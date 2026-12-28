@@ -555,7 +555,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             loop {
                 enum Step {
                     Done(Vec<u8>, bool),
-                    Closed(bool),
+                    Closed,
                     Park,
                     Err(std::io::Error),
                 }
@@ -585,7 +585,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                                 k
                             })
                         }) {
-                            Ok(0) => Step::Closed(binary),
+                            Ok(0) => Step::Closed,
                             Ok(_) => {
                                 if want == 0 || entry.rbuf.len() >= want {
                                     let take = if want == 0 { entry.rbuf.len() } else { want };
@@ -616,7 +616,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                         };
                         return pair_term(ctx, b"ok", term);
                     }
-                    Step::Closed(_) => {
+                    Step::Closed => {
                         clear_waiter(idx, ctx.current, true);
                         return closed_err(ctx);
                     }
