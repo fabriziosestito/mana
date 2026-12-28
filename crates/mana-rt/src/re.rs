@@ -339,6 +339,39 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
     t as u64
 }
 
+/// re:import/1. The PCRE2 bytecode in the exported pattern means nothing to
+/// the `regex` crate, so this compiles the source that the tuple carries.
+#[no_mangle]
+pub extern "C" fn mana_rt_re_import(ctx: *mut ProcCtx, exported: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if exported & TAG_MASK != TAG_BOXED || exported == 0 {
+        return raise_badarg(ctx);
+    }
+    let t = exported as *const u64;
+    let (tag, source, opts) = unsafe {
+        if *t != (5 << 8) | KIND_TUPLE {
+            return raise_badarg(ctx);
+        }
+        (*t.add(1), *t.add(3), *t.add(4))
+    };
+    if tag & TAG_MASK != TAG_ATOM || atom_bytes(tag) != b"re_exported_pattern" {
+        return raise_badarg(ctx);
+    }
+    let Ok((fl, _)) = parse_re_opts(opts) else {
+        return raise_badarg(ctx);
+    };
+    let Ok(idx) = re_resolve(source, fl) else {
+        return raise_badarg(ctx);
+    };
+    let mp = alloc_nursery(ctx, 3);
+    unsafe {
+        *mp = (2 << 8) | KIND_TUPLE;
+        *mp.add(1) = atom_intern(b"mana_re");
+        *mp.add(2) = ((idx as u64) << 3) | TAG_SMALL;
+    }
+    mp as u64
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_re_compile(ctx: *mut ProcCtx, pat: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };

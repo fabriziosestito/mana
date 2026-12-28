@@ -97,6 +97,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     "rec",
                 )
                 .map_err(be)?,
+            ("import", 1) => self
+                .builder
+                .build_call(
+                    self.rt_pt_i64("mana_rt_re_import"),
+                    &[self.ctx_val().into(), argv[0].into()],
+                    "reimp",
+                )
+                .map_err(be)?,
             ("inspect", 2) => self
                 .builder
                 .build_call(
@@ -993,7 +1001,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         // prim_file shares the table because Plug.Static stats files through it
         // directly.
         let op: Option<u64> = match (name, args.len()) {
-            ("read_file", 1) => Some(F_READ_FILE),
+            ("read_file", 1 | 2) => Some(F_READ_FILE),
             ("write_file", 2) => Some(F_WRITE_FILE),
             ("write_file", 3) => Some(F_WRITE_FILE3),
             ("open", 2) => Some(F_OPEN),

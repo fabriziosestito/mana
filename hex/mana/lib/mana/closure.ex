@@ -39,7 +39,7 @@ defmodule Mana.Closure do
     {beams, found} =
       Enum.reduce(new, {[], found}, fn {m, ms}, {bs, fd} ->
         case :code.which(m) do
-          path when is_list(path) ->
+          [_ | _] = path ->
             b = List.to_string(path)
             if b =~ @build_tool_re do
               {bs, fd}

@@ -447,11 +447,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("send_after", 3) | ("start_timer", 3) => {
+            ("send_after", 3 | 4) | ("start_timer", 3 | 4) => {
+                let opts = argv.get(3).copied().unwrap_or_else(|| self.nil());
                 let callee = self.rt_fn("mana_rt_send_after", || {
                     self.i64t.fn_type(
                         &[
                             BasicMetadataTypeEnum::PointerType(self.ptrt),
+                            BasicMetadataTypeEnum::IntType(self.i64t),
                             BasicMetadataTypeEnum::IntType(self.i64t),
                             BasicMetadataTypeEnum::IntType(self.i64t),
                             BasicMetadataTypeEnum::IntType(self.i64t),
@@ -469,6 +471,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             argv[0].into(),
                             argv[1].into(),
                             argv[2].into(),
+                            opts.into(),
                             self.i64t
                                 .const_int((name == "start_timer") as u64, false)
                                 .into(),
@@ -479,12 +482,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("cancel_timer", 1) | ("cancel_timer", 2) => {
+            ("cancel_timer", 1 | 2) => {
+                let opts = argv.get(1).copied().unwrap_or_else(|| self.nil());
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_cancel_timer"),
-                        &[self.ctx_val().into(), argv[0].into()],
+                        self.rt_ptt_i64("mana_rt_cancel_timer"),
+                        &[self.ctx_val().into(), argv[0].into(), opts.into()],
                         "canceltimer",
                     )
                     .map_err(be)?;

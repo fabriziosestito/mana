@@ -602,19 +602,66 @@ pub(crate) fn timer_thread() {
     }
 }
 
+/// Reads a `[{Name, boolean()}]` option list of a timer BIF. `spec` holds the
+/// names and their defaults. The last occurrence of a name wins.
+fn timer_bool_opts<const N: usize>(opts: u64, spec: [(&[u8], bool); N]) -> Result<[bool; N], ()> {
+    let mut out = spec.map(|(_, default)| default);
+    let mut cur = opts;
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return Err(());
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        let opt = unsafe { *p };
+        cur = unsafe { *p.add(1) };
+        if opt & TAG_MASK != TAG_BOXED || opt == 0 {
+            return Err(());
+        }
+        let t = opt as *const u64;
+        let (k, v) = unsafe {
+            if *t != (2 << 8) | KIND_TUPLE {
+                return Err(());
+            }
+            (*t.add(1), *t.add(2))
+        };
+        if k & TAG_MASK != TAG_ATOM || v & TAG_MASK != TAG_ATOM {
+            return Err(());
+        }
+        let i = spec
+            .iter()
+            .position(|(name, _)| *name == atom_bytes(k))
+            .ok_or(())?;
+        out[i] = match atom_bytes(v) {
+            b"true" => true,
+            b"false" => false,
+            _ => return Err(()),
+        };
+    }
+    Ok(out)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_send_after(
     ctx: *mut ProcCtx,
     ms: u64,
     dest: u64,
     msg: u64,
+    opts: u64,
     wrap: u64,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    if ms & TAG_MASK != TAG_SMALL || (ms as i64 >> 3) < 0 {
+    let Ok([abs]) = timer_bool_opts(opts, [(b"abs", false)]) else {
+        return raise_badarg(ctx);
+    };
+    if ms & TAG_MASK != TAG_SMALL || (!abs && (ms as i64 >> 3) < 0) {
         return raise_badarg(ctx);
     }
-    let millis = (ms as i64 >> 3) as u64;
+    let start = if abs {
+        monotonic_epoch()
+    } else {
+        std::time::Instant::now()
+    };
+    let millis = (ms as i64 >> 3).max(0) as u64;
     let (dest_pid, dest_name) = if dest & 0xF == PID_TAG4 {
         (Some((dest >> 4) as usize), None)
     } else if dest & TAG_MASK == TAG_ATOM {
@@ -650,7 +697,7 @@ pub extern "C" fn mana_rt_send_after(
             .expect("timer thread");
     }
     t.entries.push(TimerEntry {
-        deadline: std::time::Instant::now() + std::time::Duration::from_millis(millis),
+        deadline: start + std::time::Duration::from_millis(millis),
         ref_id: r >> 4,
         dest_pid,
         dest_name,
@@ -662,12 +709,29 @@ pub extern "C" fn mana_rt_send_after(
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_cancel_timer(ctx: *mut ProcCtx, r: u64) -> u64 {
+pub extern "C" fn mana_rt_cancel_timer(ctx: *mut ProcCtx, r: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if r & 0xF != REF_TAG4 {
         return raise_badarg(ctx);
     }
-    let ref_id = r >> 4;
+    let Ok([is_async, info]) = timer_bool_opts(opts, [(b"async", false), (b"info", true)]) else {
+        return raise_badarg(ctx);
+    };
+    let left = cancel_timer_entry(r >> 4);
+    if !info {
+        return known().ok;
+    }
+    if is_async {
+        let msg = shared_tuple(ctx, &[atom_intern(b"cancel_timer"), r, left]);
+        push_and_wake(ctx, ctx.current, msg);
+        return known().ok;
+    }
+    left
+}
+
+/// Removes the timer. Returns the milliseconds left, or `false` if the timer
+/// is gone.
+fn cancel_timer_entry(ref_id: u64) -> u64 {
     let mut guard = TIMERS.lock().unwrap();
     let Some(t) = guard.as_mut() else {
         return known().false_a;

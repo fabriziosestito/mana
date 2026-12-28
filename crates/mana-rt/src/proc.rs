@@ -324,6 +324,30 @@ pub extern "C" fn mana_rt_process_info2(ctx: *mut ProcCtx, pid: u64, item: u64) 
             }
             t as u64
         }
+        b"links" => {
+            let cell = proc_ref(ctx.global, id).unwrap();
+            let p = unsafe { proc_mut(cell) };
+            let links = p.lstate.lock().links.clone();
+            let saved = ctx.roots_head;
+            let mut fr = [saved, 1, NIL];
+            ctx.roots_head = fr.as_ptr() as u64;
+            for linked in links {
+                let cell = alloc_nursery(ctx, 2);
+                unsafe {
+                    *cell = make_pid(linked);
+                    *cell.add(1) = fr[2];
+                }
+                fr[2] = cell as u64 | TAG_CONS;
+            }
+            let t = alloc_nursery(ctx, 3);
+            unsafe {
+                *t = (2 << 8) | KIND_TUPLE;
+                *t.add(1) = item;
+                *t.add(2) = fr[2];
+            }
+            ctx.roots_head = saved;
+            t as u64
+        }
         b"current_stacktrace" => {
             // TODO(stacktraces): the runtime does not build stacktraces.
             let t = alloc_nursery(ctx, 3);

@@ -44,9 +44,9 @@ defmodule Mix.Tasks.Mana.Compile do
     stamp = "plug_init_mode=compile scrub=v1"
 
     if File.read(marker) == {:ok, stamp} and marker_fresh?(marker) do
-      Mix.Task.run("compile")
+      Mix.Task.run("compile", ["--no-validate-compile-env"])
     else
-      Mix.Task.run("compile", ["--force"])
+      Mix.Task.run("compile", ["--force", "--no-validate-compile-env"])
       File.write!(marker, stamp)
     end
 
@@ -386,7 +386,8 @@ defmodule Mix.Tasks.Mana.Compile do
 
   defp locate_beam(module) do
     case :code.which(String.to_atom(module)) do
-      beam_path when is_list(beam_path) ->
+      # An in-memory module has an empty path.
+      [_ | _] = beam_path ->
         beam = List.to_string(beam_path)
 
         if beam =~ ~r{/(mix|ex_unit|iex)(-[\d.]+)?/ebin/} do

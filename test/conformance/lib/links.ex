@@ -81,7 +81,11 @@ defmodule Conf.Links do
     # unlink: the death of the child no longer affects us. We stopped trapping.
     :erlang.process_flag(:trap_exit, false)
     safe = :erlang.spawn_link(fn -> receive do: (:die -> exit(:whatever)) end)
+    {:links, links} = :erlang.process_info(self(), :links)
+    :erlang.display(safe in links)
     :erlang.unlink(safe)
+    {:links, links} = :erlang.process_info(self(), :links)
+    :erlang.display(safe in links)
     send(safe, :die)
 
     receive do

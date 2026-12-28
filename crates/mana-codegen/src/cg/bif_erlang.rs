@@ -807,6 +807,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             ("binary_to_list", 1)
             | ("list_to_binary", 1)
+            | ("list_to_bitstring", 1)
             | ("iolist_to_binary", 1)
             | ("atom_to_binary", 1)
             | ("atom_to_binary", 2)
@@ -834,7 +835,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 }
                 let helper = match name {
                     "binary_to_list" => "mana_rt_binary_to_list",
-                    "list_to_binary" => "mana_rt_list_to_binary",
+                    "list_to_binary" | "list_to_bitstring" => "mana_rt_list_to_binary",
                     "iolist_to_binary" => "mana_rt_iolist_to_binary",
                     _ => "mana_rt_atom_to_binary",
                 };
