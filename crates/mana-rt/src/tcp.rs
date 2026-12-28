@@ -184,6 +184,9 @@ pub(crate) fn park_on_socket(
     }
     {
         let p = cur_proc(ctx);
+        // Only a message that arrives after this drain skips the park. An
+        // undrained message makes every retry skip it, and the caller spins.
+        drain_ingress(p);
         let mut st = p.state.lock();
         *st = PState::Waiting(deadline);
         if !p.ingress.is_empty() {
@@ -380,7 +383,9 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 write_waiter: None,
                 registered: false,
                 owner: ctx.current,
-                active: opts.active,
+                // Passive until the connect completes. The active pump reads
+                // the socket, and that read consumes SO_ERROR.
+                active: ActiveMode::Passive,
                 binary: opts.binary,
                 rbuf: Vec::new(),
                 recv_oct: 0,
@@ -399,14 +404,18 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                     };
                     match s.peer_addr() {
                         Ok(_) => {
+                            entry.active = opts.active;
                             drop(tab);
                             ensure_registered_active(ctx, idx);
+                            if opts.active != ActiveMode::Passive {
+                                IO_ACTIVE.push(idx);
+                            }
                             let h = sock_handle(ctx, idx);
                             return pair_term(ctx, b"ok", h);
                         }
                         Err(e)
                             if e.kind() == std::io::ErrorKind::NotConnected
-                                || e.raw_os_error() == Some(libc_einprogress()) =>
+                                || e.raw_os_error() == Some(libc::EINPROGRESS) =>
                         {
                             // A refused connect also reports NotConnected
                             // from peer_addr. The verdict lives in SO_ERROR.
@@ -414,15 +423,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                                 tab.slots[idx] = None;
                                 tab.free.push(idx);
                                 drop(tab);
-                                return pair_term(
-                                    ctx,
-                                    b"error",
-                                    if err.raw_os_error() == Some(111) {
-                                        atom_intern(b"econnrefused")
-                                    } else {
-                                        posix_atom(&err)
-                                    },
-                                );
+                                return err_tuple(ctx, &err);
                             }
                         }
                         Err(_) => {
@@ -433,15 +434,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                             tab.slots[idx] = None;
                             tab.free.push(idx);
                             drop(tab);
-                            return pair_term(
-                                ctx,
-                                b"error",
-                                if e.raw_os_error() == Some(111) {
-                                    atom_intern(b"econnrefused")
-                                } else {
-                                    posix_atom(&e)
-                                },
-                            );
+                            return err_tuple(ctx, &e);
                         }
                     }
                 }
@@ -974,10 +967,6 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
         }
         _ => raise_badarg(ctx),
     }
-}
-
-pub(crate) fn libc_einprogress() -> i32 {
-    115 // Linux EINPROGRESS.
 }
 
 pub(crate) static IO_ACTIVE: SegQueue<usize> = SegQueue::new();
