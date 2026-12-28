@@ -85,6 +85,7 @@ pub(crate) fn reachable_funs(
     entry: &FunName,
     poisoned: &HashMap<String, String>,
     seed_exports: &[String],
+    missing_report: Option<&Path>,
 ) -> CgResult<(HashSet<(String, FunName)>, HashSet<String>)> {
     let defs: HashMap<(&str, &FunName), &summary::FunSummary> = units
         .iter()
@@ -322,22 +323,37 @@ pub(crate) fn reachable_funs(
             }
         }
     }
-    for (m, (rm, rf)) in &missing_modules {
-        eprintln!(
-            "manac: module '{}' (required by {}:{}/{}) is not among the compiled modules",
-            m, rm, rf.name, rf.arity
-        );
-    }
     for h in &tuple_heads {
         if !module_names.contains(h.as_str()) {
             missing_dyn.insert(h.clone());
         }
     }
-    for m in &missing_dyn {
-        eprintln!(
-            "manac: note: dynamic module candidate '{}' is not compiled",
-            m
-        );
+    match missing_report {
+        Some(path) => {
+            let mut report = String::new();
+            for (m, (rm, rf)) in &missing_modules {
+                report += &format!("called\t{}\t{}:{}/{}\n", m, rm, rf.name, rf.arity);
+            }
+            for m in &missing_dyn {
+                report += &format!("dynamic\t{}\n", m);
+            }
+            std::fs::write(path, report)
+                .map_err(|e| format!("writing {}: {}", path.display(), e))?;
+        }
+        None => {
+            for (m, (rm, rf)) in &missing_modules {
+                eprintln!(
+                    "manac: module '{}' (required by {}:{}/{}) is not among the compiled modules",
+                    m, rm, rf.name, rf.arity
+                );
+            }
+            for m in &missing_dyn {
+                eprintln!(
+                    "manac: note: dynamic module candidate '{}' is not compiled",
+                    m
+                );
+            }
+        }
     }
     let missing_set: HashSet<String> = missing_modules.keys().cloned().collect();
     if std::env::var("MANA_DEBUG_SEED").is_ok() {

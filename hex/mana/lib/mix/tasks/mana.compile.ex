@@ -230,9 +230,19 @@ defmodule Mix.Tasks.Mana.Compile do
   end
 
   defp compile_loop(manac, mod, fun, arity, app, cores, out, tried, fuel, seed_args, cut, have, native_args) do
-    args = ["--entry", "#{mod}:#{fun}/#{arity}", "-o", app] ++ native_args ++ seed_args ++ cores
+    report = Path.join(out, "missing")
+    # A manac run that fails early writes no report.
+    File.rm(report)
+
+    args =
+      ["--entry", "#{mod}:#{fun}/#{arity}", "-o", app, "--missing-report", report] ++
+        native_args ++ seed_args ++ cores
+
     t0 = System.monotonic_time(:millisecond)
     {output, status} = System.cmd(manac, args, stderr_to_stdout: true)
+    {called, dynamic} = read_missing_report(report)
+    known? = &(MapSet.member?(tried, &1) or MapSet.member?(have, &1))
+    missing = called |> Enum.map(&elem(&1, 0)) |> Enum.reject(known?)
 
     if System.get_env("MANA_DEBUG_LOOP") do
       ms = System.monotonic_time(:millisecond) - t0
@@ -246,37 +256,27 @@ defmodule Mix.Tasks.Mana.Compile do
 
     cond do
       status == 0 ->
-        candidates =
-          (Regex.scan(~r/dynamic module candidate '([^']+)'/, output) ++
-             Regex.scan(~r/module '([^']+)' \(required by .*\) is not among/, output))
-          |> Enum.map(fn [_, m] -> m end)
-          |> Enum.uniq()
-          |> Enum.reject(&(MapSet.member?(tried, &1) or MapSet.member?(have, &1)))
+        candidates = Enum.uniq(Enum.reject(dynamic, known?) ++ missing)
 
         {pulled, tried, have} = pull_all(candidates, out, cut, tried, have, " (dynamic)")
 
         if pulled == [] or fuel == 0 do
-          {missing_lines, rest} =
-            output
-            |> String.split("\n")
-            |> Enum.reject(&String.starts_with?(&1, "manac: note: dynamic module candidate"))
-            |> Enum.split_with(&String.starts_with?(&1, "manac: module '"))
+          IO.write(output)
 
-          rest |> Enum.join("\n") |> IO.write()
-
-          case missing_lines do
-            [] ->
+          cond do
+            called == [] ->
               :ok
 
-            lines ->
-              if System.get_env("MANA_DEBUG_LOOP") do
-                Enum.each(lines, &IO.puts/1)
-              else
-                IO.puts(
-                  "mana: #{length(lines)} referenced modules are not compiled " <>
-                    "(dead call sites — abort if ever reached; MANA_DEBUG_LOOP=1 lists them)"
-                )
+            System.get_env("MANA_DEBUG_LOOP") ->
+              for {m, caller} <- called do
+                IO.puts("mana: #{m} (called by #{caller}) is not compiled")
               end
+
+            true ->
+              IO.puts(
+                "mana: #{length(called)} referenced modules are not compiled " <>
+                  "(dead call sites — abort if ever reached; MANA_DEBUG_LOOP=1 lists them)"
+              )
           end
 
           write_manifest(out, cores)
@@ -303,9 +303,7 @@ defmodule Mix.Tasks.Mana.Compile do
         IO.write(output)
         Mix.raise("manac failed (exit #{status}). The dependency chase gave up.")
 
-      (missing =
-         missing_modules(output)
-         |> Enum.reject(&(MapSet.member?(tried, &1) or MapSet.member?(have, &1)))) != [] ->
+      missing != [] ->
         {pulled, tried, have} = pull_all(missing, out, cut, tried, have, "")
 
         if pulled == [] do
@@ -358,10 +356,14 @@ defmodule Mix.Tasks.Mana.Compile do
     {Enum.map(pulled, &elem(&1, 1)), tried, have}
   end
 
-  defp missing_modules(output) do
-    Regex.scan(~r/module '([^']+)' \(required by .*\) is not among the compiled/, output)
-    |> Enum.map(fn [_, m] -> m end)
-    |> Enum.uniq()
+  defp read_missing_report(path) do
+    lines =
+      case File.read(path) do
+        {:ok, text} -> text |> String.split("\n", trim: true) |> Enum.map(&String.split(&1, "\t"))
+        {:error, :enoent} -> []
+      end
+
+    {for(["called", m, caller] <- lines, do: {m, caller}), for(["dynamic", m] <- lines, do: m)}
   end
 
   defp locate_and_dump(module, out) do

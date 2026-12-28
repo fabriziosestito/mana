@@ -11,6 +11,10 @@
 //!
 //! If a file does not parse, the driver skips it and prints a warning. The
 //! skip becomes an error only if the program needs that module.
+//!
+//! `--missing-report FILE` writes the modules that the program names but the
+//! inputs do not hold to FILE instead of stderr. `compile_program` documents
+//! the format.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,6 +42,7 @@ fn run() -> Result<(), String> {
     let mut seed_exports: Vec<String> = Vec::new();
     let mut native_manifest: Option<PathBuf> = None;
     let mut native_objs: Vec<PathBuf> = Vec::new();
+    let mut missing_report: Option<PathBuf> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -55,6 +60,11 @@ fn run() -> Result<(), String> {
             "--native-obj" => native_objs.push(PathBuf::from(
                 args.next().ok_or("--native-obj requires a path")?,
             )),
+            "--missing-report" => {
+                missing_report = Some(PathBuf::from(
+                    args.next().ok_or("--missing-report requires a path")?,
+                ))
+            }
             "--print-bif-modules" => {
                 for m in mana_codegen::BIF_MODULES {
                     println!("{}", m);
@@ -178,6 +188,7 @@ fn run() -> Result<(), String> {
         &poisoned,
         cache.as_ref(),
         &seed_exports,
+        missing_report.as_deref(),
     )?;
 
     let t_link = std::time::Instant::now();

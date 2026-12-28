@@ -101,6 +101,11 @@ pub struct CompileStats {
 /// lands in the object of the entry module. `poisoned` maps the names of
 /// unparseable modules to their errors. These errors surface if reachability
 /// needs them.
+///
+/// Modules that the program names but `units` does not hold go to stderr, or
+/// to the file `missing_report`, one tab-separated line per module:
+/// `called MODULE CALLER` for a direct call, `dynamic MODULE` for a module
+/// that only an atom names.
 pub fn compile_program(
     units: &[ModuleUnit],
     entry_mod: &str,
@@ -110,6 +115,7 @@ pub fn compile_program(
     poisoned: &HashMap<String, String>,
     cache: Option<&ObjCache>,
     seed_exports: &[String],
+    missing_report: Option<&Path>,
 ) -> CgResult<(Vec<PathBuf>, CompileStats)> {
     if entry.arity != 0 {
         return Err(format!(
@@ -129,8 +135,14 @@ pub fn compile_program(
         }
     }
     let t = std::time::Instant::now();
-    let (reachable, missing_mods) =
-        reachable_funs(units, entry_mod, entry, poisoned, seed_exports)?;
+    let (reachable, missing_mods) = reachable_funs(
+        units,
+        entry_mod,
+        entry,
+        poisoned,
+        seed_exports,
+        missing_report,
+    )?;
     let reach_s = t.elapsed().as_secs_f64();
     if std::env::var_os("MANA_DEBUG_REACH").is_some() {
         let mut v: Vec<String> = reachable
