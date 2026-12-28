@@ -2,8 +2,9 @@
 //!
 //! Every constant that both sides must agree on lives here, once: term
 //! tags, boxed-object kinds, the `ProcCtx` word offsets, the register count
-//! of the uniform calling convention, the exception sentinel, and the
-//! opcode tables of the runtime entry points that take an operation code.
+//! of the uniform calling convention, the exception sentinel, the opcode
+//! tables of the runtime entry points that take an operation code, and the
+//! list of native modules.
 //! `mana-rt`, `mana-codegen`, and `mana-native` re-export this crate.
 //!
 //! A change here changes the emitted code AND the runtime in one commit.
@@ -156,6 +157,39 @@ pub const T_PORT: u64 = 10;
 pub const T_CONTROLLING: u64 = 11;
 pub const T_GETSTAT: u64 = 12;
 pub const T_GETOPTS: u64 = 13;
+
+/// Modules that the runtime implements natively. The compiler never
+/// compiles them from beams and never follows them as dependencies. The
+/// runtime reports them as loaded although the export table has no entry for
+/// them. The mix driver reads this list with `manac --print-bif-modules`.
+pub const BIF_MODULES: &[&str] = &[
+    "erlang",
+    "maps",
+    "io",
+    "unicode",
+    "persistent_term",
+    "code",
+    "logger",
+    "ets",
+    "application",
+    "file",
+    "prim_file",
+    "math",
+    "re",
+    "timer",
+    "gen_tcp",
+    "inet",
+    "crypto",
+    "erts_internal",
+    "zlib",
+    "elixir_erl",
+    "erl_eval",
+    "beam_lib",
+    "global",
+    "global_group",
+    "net_kernel",
+    "init",
+];
 
 /// Words in one export-table entry: `{module, function, arity, c_code,
 /// fun_code}`.

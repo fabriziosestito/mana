@@ -1,38 +1,5 @@
 use crate::*;
 
-/// Modules that the runtime implements natively. The compiler never
-/// compiles them from beams and never follows them as dependencies. The mix
-/// driver reads this list with `manac --print-bif-modules`. The list is the
-/// single source of truth for the closure BFS of the driver.
-pub const BIF_MODULES: &[&str] = &[
-    "erlang",
-    "maps",
-    "io",
-    "unicode",
-    "persistent_term",
-    "code",
-    "logger",
-    "ets",
-    "application",
-    "file",
-    "prim_file",
-    "math",
-    "re",
-    "timer",
-    "gen_tcp",
-    "inet",
-    "crypto",
-    "erts_internal",
-    "zlib",
-    "elixir_erl",
-    "erl_eval",
-    "beam_lib",
-    "global",
-    "global_group",
-    "net_kernel",
-    "init",
-];
-
 pub(crate) fn is_bif_module(m: &str) -> bool {
     BIF_MODULES.contains(&m)
 }

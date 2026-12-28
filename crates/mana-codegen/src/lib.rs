@@ -8,8 +8,8 @@
 //! `lib.rs` holds the `Cg` struct, the re-export of the shared `mana-abi`
 //! constants, and shared small types. `driver.rs` holds `compile_program`, the
 //! object cache, and the action key. `effects.rs` holds the may-GC and
-//! may-raise analysis and its condensers. `reach.rs` holds reachability, the
-//! BIF module list, and the native manifest. `summary.rs` holds the analysis
+//! may-raise analysis and its condensers. `reach.rs` holds reachability and
+//! the native manifest. `summary.rs` holds the analysis
 //! summaries (`<cache>/summary/`). The `cg/` directory holds the code
 //! emitters: `abi.rs`, `statics.rs`, `frame.rs`, `exc.rs`, `module.rs`,
 //! `expr.rs`, `closure.rs`, `arith.rs`, `case.rs`, `pattern.rs`,
@@ -88,7 +88,8 @@ mod effects;
 mod reach;
 
 pub use driver::{compile_program, CompileStats, ObjCache};
-pub use reach::{set_native_manifest, NativeFn, NativeManifest, BIF_MODULES};
+pub use mana_abi::BIF_MODULES;
+pub use reach::{set_native_manifest, NativeFn, NativeManifest};
 
 pub(crate) use cg::*;
 pub(crate) use effects::*;

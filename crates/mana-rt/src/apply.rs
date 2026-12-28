@@ -385,7 +385,7 @@ pub extern "C" fn mana_rt_apply_fun(ctx: *mut ProcCtx, fun: u64, args: u64) -> u
 }
 
 pub(crate) fn module_is_compiled(m: u64) -> bool {
-    if m & TAG_MASK == TAG_ATOM && is_cut_module(atom_bytes(m)) {
+    if m & TAG_MASK == TAG_ATOM && is_bif_module(atom_bytes(m)) {
         return true;
     }
     static MODULES: std::sync::OnceLock<rustc_hash::FxHashSet<u64>> = std::sync::OnceLock::new();
@@ -394,36 +394,8 @@ pub(crate) fn module_is_compiled(m: u64) -> bool {
         .contains(&m)
 }
 
-pub(crate) fn is_cut_module(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"erlang"
-            | b"maps"
-            | b"io"
-            | b"unicode"
-            | b"persistent_term"
-            | b"code"
-            | b"logger"
-            | b"ets"
-            | b"application"
-            | b"prim_file"
-            | b"file"
-            | b"math"
-            | b"re"
-            | b"timer"
-            | b"gen_tcp"
-            | b"inet"
-            | b"crypto"
-            | b"erts_internal"
-            | b"elixir_erl"
-            | b"erl_eval"
-            | b"beam_lib"
-            | b"global"
-            | b"global_group"
-            | b"net_kernel"
-            | b"init"
-            | b"zlib"
-    )
+pub(crate) fn is_bif_module(name: &[u8]) -> bool {
+    BIF_MODULES.iter().any(|m| m.as_bytes() == name)
 }
 
 #[no_mangle]
