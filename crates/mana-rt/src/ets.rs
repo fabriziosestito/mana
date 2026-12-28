@@ -6,14 +6,22 @@ use super::*;
 pub(crate) fn eternal_deep_copy(t: u64) -> u64 {
     match t & TAG_MASK {
         TAG_CONS => {
-            let p = (t & !TAG_MASK) as *const u64;
-            let (h, tl) = unsafe { (*p, *p.add(1)) };
-            let np = alloc_space(2);
-            unsafe {
-                *np = eternal_deep_copy(h);
-                *np.add(1) = eternal_deep_copy(tl);
+            // A loop, because a long list would overflow the stack.
+            let mut head = 0;
+            let mut link: *mut u64 = &mut head;
+            let mut cur = t;
+            while cur & TAG_MASK == TAG_CONS {
+                let p = (cur & !TAG_MASK) as *const u64;
+                let np = alloc_space(2);
+                unsafe {
+                    *np = eternal_deep_copy(*p);
+                    *link = np as u64 | TAG_CONS;
+                    link = np.add(1);
+                    cur = *p.add(1);
+                }
             }
-            np as u64 | TAG_CONS
+            unsafe { *link = eternal_deep_copy(cur) };
+            head
         }
         TAG_BOXED if t != 0 => {
             let p = t as *const u64;

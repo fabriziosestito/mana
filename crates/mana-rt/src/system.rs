@@ -174,8 +174,8 @@ pub extern "C" fn mana_rt_pt_info(ctx: *mut ProcCtx) -> u64 {
     unsafe {
         *t = (2 << 8) | KIND_MAP;
         *t.add(1) = atom_intern(b"count");
-        *t.add(2) = (count << 3) | TAG_SMALL;
-        *t.add(3) = atom_intern(b"memory");
+        *t.add(2) = atom_intern(b"memory");
+        *t.add(3) = (count << 3) | TAG_SMALL;
         *t.add(4) = ((count * 64) << 3) | TAG_SMALL;
     }
     t as u64
@@ -373,6 +373,8 @@ pub extern "C" fn mana_rt_convert_time_unit(ctx: *mut ProcCtx, t: u64, from: u64
             return raise_badarg(ctx);
         }
         v * 1_000_000_000 / hz as i128
+    } else if from & TAG_MASK != TAG_ATOM {
+        return raise_badarg(ctx);
     } else {
         match atom_bytes(from) {
             b"native" | b"nanosecond" | b"nano_seconds" => v,
