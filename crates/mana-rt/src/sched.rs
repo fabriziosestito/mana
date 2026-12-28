@@ -120,6 +120,9 @@ pub struct ProcCtx {
     pub(crate) run_q: VecDeque<usize>,
     pub(crate) current: usize,
     pub(crate) current_cell: usize,
+    /// `(address, is_cons)` of the eternal terms allocated since the last minor
+    /// collection. Only these can have young fields.
+    pub(crate) fresh_eternals: Vec<(usize, bool)>,
 }
 
 const _: () = {
@@ -200,6 +203,7 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
         run_q: VecDeque::new(),
         current: usize::MAX,
         current_cell: 0,
+        fresh_eternals: Vec::new(),
     }));
     global.scheds[sched_id]
         .ctx_addr

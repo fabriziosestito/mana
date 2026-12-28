@@ -56,39 +56,30 @@ pub(crate) fn term_in_nursery(ctx: &ProcCtx, t: u64) -> bool {
     }
 }
 
+/// Copies the young parts of `t` to the old space. It never collects.
+///
+/// `t` can reach a fresh eternal term. Another scheduler must not read a young
+/// field of it, so this call promotes the fields of every fresh eternal term.
 pub(crate) fn promote_term(ctx: &mut ProcCtx, t: u64) -> u64 {
-    if !term_in_nursery(ctx, t) {
+    if matches!(t & TAG_MASK, TAG_SMALL | TAG_ATOM | TAG_PID) || t == NIL {
+        return t;
+    }
+    let mut scan = std::mem::take(&mut ctx.fresh_eternals);
+    if scan.is_empty() && !term_in_nursery(ctx, t) {
         return t;
     }
     let global = ctx.global;
     let mut old = global.old.lock();
-    let root = promote_copy(ctx, &mut old, t);
-    let mut scan: Vec<u64> = vec![root];
-    while let Some(nt) = scan.pop() {
-        unsafe {
-            let (p, base, n) = match nt & TAG_MASK {
-                TAG_CONS => ((nt & !TAG_MASK) as *mut u64, 0usize, 2usize),
-                TAG_BOXED => {
-                    let p = nt as *mut u64;
-                    let header = *p;
-                    match header & 0xff {
-                        KIND_TUPLE => (p, 1, (header >> 8) as usize),
-                        KIND_FUN => (p, 2, (header >> 16) as usize),
-                        KIND_MAP => (p, 1, 2 * (header >> 8) as usize),
-                        KIND_SUBBIN => (p, 1, 1),
-                        _ => (p, 0, 0),
-                    }
-                }
-                _ => continue,
-            };
-            for i in 0..n {
-                let f = p.add(base + i);
-                if term_in_nursery(ctx, *f) {
-                    *f = promote_copy(ctx, &mut old, *f);
-                    scan.push(*f);
-                }
-            }
+    let mut move_young = |s: *mut u64, scan: &mut Vec<(usize, bool)>| unsafe {
+        if term_in_nursery(ctx, *s) {
+            *s = promote_copy(ctx, &mut old, *s);
+            scan.push(((*s & !TAG_MASK) as usize, *s & TAG_MASK == TAG_CONS));
         }
+    };
+    let mut root = t;
+    move_young(&mut root, &mut scan);
+    while let Some((p, is_cons)) = scan.pop() {
+        unsafe { scan_fields(p as *mut u64, is_cons, &mut |s| move_young(s, &mut scan)) };
     }
     root
 }
@@ -149,18 +140,12 @@ pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 
     }
 }
 
-pub(crate) static FRESH_ETERNALS: std::sync::Mutex<Vec<(usize, bool, usize)>> =
-    std::sync::Mutex::new(Vec::new());
-
 #[no_mangle]
 pub extern "C" fn mana_rt_alloc_eternal(ctx: *mut ProcCtx, words: u64, is_cons: u64) -> *mut u64 {
-    let ctx = unsafe { &*ctx };
+    let ctx = unsafe { &mut *ctx };
     let p = alloc_space(words as usize);
     ctx.global.eternal.lock().push((p as usize, is_cons != 0));
-    FRESH_ETERNALS
-        .lock()
-        .unwrap()
-        .push((p as usize, is_cons != 0, ctx.sched_id));
+    ctx.fresh_eternals.push((p as usize, is_cons != 0));
     p
 }
 
@@ -241,16 +226,9 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
             }
         }
 
-        {
-            let mut fresh = FRESH_ETERNALS.lock().unwrap();
-            fresh.retain(|&(pa, is_cons, sid)| {
-                if sid != ctx.sched_id {
-                    return true;
-                }
-                scan_fields(pa as *mut u64, is_cons, &mut |s| {
-                    *s = forward_minor(ctx, &mut old, *s, &mut worklist);
-                });
-                false
+        for (pa, is_cons) in std::mem::take(&mut ctx.fresh_eternals) {
+            scan_fields(pa as *mut u64, is_cons, &mut |s| {
+                *s = forward_minor(ctx, &mut old, *s, &mut worklist);
             });
         }
 
