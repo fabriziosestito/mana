@@ -49,6 +49,28 @@ defmodule Conf.Regex do
     :erlang.display(Regex.match?(~r/héllo/u, "well héllo"))
     :erlang.display(Regex.scan(~r/./u, "héo"))
 
+    # options of :re.run, and the errors for bad ones
+    for {subject, re, opts} <- [
+          {"xabc", "abc", [:anchored]},
+          {"abc", "abc", [:anchored, {:capture, :all, :binary}]},
+          {"héy", "h(.)y", [:unicode, {:capture, :all, :list}]},
+          {"ABC", "b", [:caseless, {:capture, :first, :index}]},
+          {"aaa", "a+", [:ungreedy, {:capture, :all, :list}]},
+          {"abc", "b", [{:offset, 2}]},
+          {"abc", "b", [{:offset, 9}]},
+          {"abc", "b", [:no_such_option]},
+          {"abc", "b", [{:capture, :all, :no_such_type}]}
+        ] do
+      result =
+        try do
+          :re.run(subject, re, opts)
+        rescue
+          ArgumentError -> :badarg
+        end
+
+      :erlang.display(result)
+    end
+
     # under load (interning and GC)
     :erlang.display(churn(200, 0))
   end

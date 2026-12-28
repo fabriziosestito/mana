@@ -4,26 +4,59 @@
 use super::*;
 
 pub(crate) struct ReTable {
-    pub(crate) by_key: std::collections::HashMap<String, usize>,
+    pub(crate) by_key: std::collections::HashMap<(ReFlags, String), usize>,
     // Arc, not Regex: a `Regex` clone gets a fresh lazy-DFA cache pool.
     pub(crate) regexes: Vec<std::sync::Arc<regex::Regex>>,
 }
 
 pub(crate) static RE_TABLE: std::sync::Mutex<Option<ReTable>> = std::sync::Mutex::new(None);
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ReFlags {
     pub(crate) caseless: bool,
     pub(crate) multiline: bool,
     pub(crate) dotall: bool,
     pub(crate) extended: bool,
+    pub(crate) ungreedy: bool,
+    /// `{newline, anycrlf}`: `^`, `$` and `.` treat \r, \n and \r\n as line ends.
+    pub(crate) crlf: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureType {
+    Index,
+    Binary,
+    List,
 }
 
 pub(crate) struct ReRunOpts {
     pub(crate) global: bool,
+    pub(crate) anchored: bool,
     pub(crate) offset: usize,
+    /// A list of group ids, one of the `capture` atoms, or 0 for `all`.
     pub(crate) capture_spec: u64,
-    pub(crate) capture_type: u8,
+    pub(crate) capture_type: CaptureType,
+}
+
+/// Which function the options belong to. The sets of valid options differ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReCall {
+    Compile,
+    Run,
+    Import,
+}
+
+pub(crate) enum ReOptError {
+    Invalid,
+    /// Valid on BEAM, but the `regex` crate has no equivalent.
+    Unsupported(u64),
+}
+
+fn raise_re_opt(ctx: &mut ProcCtx, e: ReOptError) -> u64 {
+    match e {
+        ReOptError::Invalid => raise_badarg(ctx),
+        ReOptError::Unsupported(opt) => raise_pair(ctx, atom_intern(b"unsupported_re_option"), opt),
+    }
 }
 
 pub(crate) fn term_to_source(t: u64) -> Option<Vec<u8>> {
@@ -53,10 +86,7 @@ pub(crate) fn term_to_source(t: u64) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn re_intern(source: &str, fl: ReFlags) -> Result<usize, String> {
-    let key = format!(
-        "{}{}{}{}\0{}",
-        fl.caseless as u8, fl.multiline as u8, fl.dotall as u8, fl.extended as u8, source
-    );
+    let key = (fl, source.to_string());
     let mut guard = RE_TABLE.lock().unwrap();
     let tab = guard.get_or_insert_with(|| ReTable {
         by_key: Default::default(),
@@ -70,6 +100,8 @@ pub(crate) fn re_intern(source: &str, fl: ReFlags) -> Result<usize, String> {
         .multi_line(fl.multiline)
         .dot_matches_new_line(fl.dotall)
         .ignore_whitespace(fl.extended)
+        .swap_greed(fl.ungreedy)
+        .crlf(fl.crlf)
         .build()
         .map_err(|e| e.to_string())?;
     tab.regexes.push(std::sync::Arc::new(re));
@@ -78,65 +110,101 @@ pub(crate) fn re_intern(source: &str, fl: ReFlags) -> Result<usize, String> {
     Ok(idx)
 }
 
-pub(crate) fn parse_re_opts(opts: u64) -> Result<(ReFlags, ReRunOpts), ()> {
+pub(crate) fn parse_re_opts(opts: u64, call: ReCall) -> Result<(ReFlags, ReRunOpts), ReOptError> {
+    use ReOptError::{Invalid, Unsupported};
     let mut fl = ReFlags::default();
     let mut run = ReRunOpts {
         global: false,
+        anchored: false,
         offset: 0,
         capture_spec: 0,
-        capture_type: 0,
+        capture_type: CaptureType::Index,
     };
+    let is_run = call == ReCall::Run;
     let mut cur = opts;
     while cur != NIL {
         if cur & TAG_MASK != TAG_CONS {
-            return Err(());
+            return Err(Invalid);
         }
         let p = (cur & !TAG_MASK) as *const u64;
         let opt = unsafe { *p };
+        cur = unsafe { *p.add(1) };
         if opt & TAG_MASK == TAG_ATOM {
             match atom_bytes(opt) {
                 b"caseless" => fl.caseless = true,
                 b"multiline" => fl.multiline = true,
                 b"dotall" => fl.dotall = true,
                 b"extended" => fl.extended = true,
-                b"global" => run.global = true,
-                _ => {}
-            }
-        } else if opt & TAG_MASK == TAG_BOXED && opt != 0 {
-            let hp = opt as *const u64;
-            let h = unsafe { *hp };
-            if h & 0xff == KIND_TUPLE {
-                let arity = h >> 8;
-                let tag = unsafe { *hp.add(1) };
-                match (atom_bytes(tag), arity) {
-                    (b"capture", 2) => {
-                        run.capture_spec = unsafe { *hp.add(2) };
-                        run.capture_type = 0;
-                    }
-                    (b"capture", 3) => {
-                        run.capture_spec = unsafe { *hp.add(2) };
-                        let ty = unsafe { *hp.add(3) };
-                        run.capture_type = match atom_bytes(ty) {
-                            b"binary" => 1,
-                            b"list" => 2,
-                            _ => 0,
-                        };
-                    }
-                    (b"offset", 2) => {
-                        let off = unsafe { *hp.add(2) };
-                        if off & TAG_MASK != TAG_SMALL {
-                            return Err(());
-                        }
-                        run.offset = (off as i64 >> 3).max(0) as usize;
-                    }
-                    (b"newline", _) => {}
-                    _ => {}
+                b"ungreedy" => fl.ungreedy = true,
+                b"anchored" if is_run => run.anchored = true,
+                // The crate is always in Unicode mode, runs in linear time, and
+                // has no \R, so these change nothing.
+                b"unicode" | b"ucp" | b"never_utf" | b"no_start_optimize" | b"dollar_endonly"
+                | b"bsr_anycrlf" | b"bsr_unicode" => {}
+                b"global" if is_run => run.global = true,
+                b"report_errors" if is_run => {}
+                b"export" if call == ReCall::Import => {}
+                b"export" if call == ReCall::Compile => return Err(Unsupported(opt)),
+                b"notbol" | b"noteol" | b"notempty" | b"notempty_atstart" if is_run => {
+                    return Err(Unsupported(opt))
                 }
+                b"anchored" | b"firstline" | b"no_auto_capture" | b"dupnames" => {
+                    return Err(Unsupported(opt))
+                }
+                _ => return Err(Invalid),
             }
+            continue;
         }
-        cur = unsafe { *p.add(1) };
+        let elems = tuple_elems(opt).ok_or(Invalid)?;
+        let tag = match elems.first() {
+            Some(&t) if t & TAG_MASK == TAG_ATOM => atom_bytes(t),
+            _ => return Err(Invalid),
+        };
+        match (tag, &elems[1..]) {
+            (b"capture", &[spec]) if is_run => {
+                run.capture_spec = check_capture_spec(spec)?;
+                run.capture_type = CaptureType::Index;
+            }
+            (b"capture", &[spec, ty]) if is_run && ty & TAG_MASK == TAG_ATOM => {
+                run.capture_spec = check_capture_spec(spec)?;
+                run.capture_type = match atom_bytes(ty) {
+                    b"index" => CaptureType::Index,
+                    b"binary" => CaptureType::Binary,
+                    b"list" => CaptureType::List,
+                    _ => return Err(Invalid),
+                };
+            }
+            (b"offset", &[n]) if is_run && n & TAG_MASK == TAG_SMALL => {
+                run.offset = usize::try_from(n as i64 >> 3).map_err(|_| Invalid)?;
+            }
+            (b"match_limit" | b"match_limit_recursion", &[n])
+                if is_run && n & TAG_MASK == TAG_SMALL => {}
+            (b"newline", &[nl]) if nl & TAG_MASK == TAG_ATOM => match atom_bytes(nl) {
+                b"lf" => fl.crlf = false,
+                b"anycrlf" => fl.crlf = true,
+                b"cr" | b"crlf" | b"any" | b"nul" => return Err(Unsupported(opt)),
+                _ => return Err(Invalid),
+            },
+            _ => return Err(Invalid),
+        }
     }
     Ok((fl, run))
+}
+
+fn check_capture_spec(spec: u64) -> Result<u64, ReOptError> {
+    let valid = if spec & TAG_MASK == TAG_ATOM {
+        matches!(
+            atom_bytes(spec),
+            b"all" | b"all_but_first" | b"all_names" | b"first" | b"none"
+        )
+    } else {
+        spec & TAG_MASK == TAG_CONS || spec == NIL
+    };
+    if valid {
+        Ok(spec)
+    } else {
+        Err(ReOptError::Invalid)
+    }
 }
 
 pub(crate) fn re_resolve(pat: u64, fl: ReFlags) -> Result<usize, String> {
@@ -156,9 +224,14 @@ pub(crate) fn re_resolve(pat: u64, fl: ReFlags) -> Result<usize, String> {
     re_intern(&s, fl)
 }
 
-pub(crate) fn cap_term(ctx: &mut ProcCtx, hay: &[u8], g: Option<(usize, usize)>, ty: u8) -> u64 {
+pub(crate) fn cap_term(
+    ctx: &mut ProcCtx,
+    hay: &[u8],
+    g: Option<(usize, usize)>,
+    ty: CaptureType,
+) -> u64 {
     match ty {
-        0 => {
+        CaptureType::Index => {
             let (s, l) = match g {
                 Some((a, b)) => (a as i64, (b - a) as i64),
                 None => (-1, 0),
@@ -171,12 +244,12 @@ pub(crate) fn cap_term(ctx: &mut ProcCtx, hay: &[u8], g: Option<(usize, usize)>,
             }
             t as u64
         }
-        1 => match g {
+        CaptureType::Binary => match g {
             Some((a, b)) => bytes_to_new_bin(ctx, &hay[a..b]),
             None => bytes_to_new_bin(ctx, b""),
         },
-        _ => match g {
-            Some((a, b)) => bytes_to_charlist(ctx, &hay[a..b]),
+        CaptureType::List => match g {
+            Some((a, b)) => utf8_to_codepoint_list(ctx, &hay[a..b]),
             None => NIL,
         },
     }
@@ -188,8 +261,9 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
     let Some(hay) = term_to_source(subject) else {
         return raise_badarg(ctx);
     };
-    let Ok((fl, run)) = parse_re_opts(opts) else {
-        return raise_badarg(ctx);
+    let (fl, run) = match parse_re_opts(opts, ReCall::Run) {
+        Ok(o) => o,
+        Err(e) => return raise_re_opt(ctx, e),
     };
     let idx = match re_resolve(pat, fl) {
         Ok(i) => i,
@@ -203,15 +277,20 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
         Ok(s) => s,
         Err(_) => return raise_badarg(ctx),
     };
-    let none_a = || find_atom("none").unwrap_or(NIL);
-    let _ = none_a;
     let mut all: Vec<Vec<Option<(usize, usize)>>> = Vec::new();
-    let mut pos = run.offset.min(hay_str.len());
+    let mut pos = run.offset;
+    if !hay_str.is_char_boundary(pos) {
+        return raise_badarg(ctx);
+    }
     loop {
         let Some(caps) = re.captures_at(hay_str, pos) else {
             break;
         };
         let whole = caps.get(0).unwrap();
+        // The search is leftmost, so a match at `pos` is the first one found.
+        if run.anchored && whole.start() != pos {
+            break;
+        }
         let groups: Vec<Option<(usize, usize)>> = (0..caps.len())
             .map(|i| caps.get(i).map(|m| (m.start(), m.end())))
             .collect();
@@ -304,8 +383,6 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
         fr[2]
     };
     let payload = if run.global {
-        let lists: Vec<u64> = Vec::new();
-        let _ = lists;
         let saved = ctx.roots_head;
         let mut fr = [0u64, 2, NIL, 0];
         fr[0] = saved;
@@ -357,8 +434,9 @@ pub extern "C" fn mana_rt_re_import(ctx: *mut ProcCtx, exported: u64) -> u64 {
     if tag & TAG_MASK != TAG_ATOM || atom_bytes(tag) != b"re_exported_pattern" {
         return raise_badarg(ctx);
     }
-    let Ok((fl, _)) = parse_re_opts(opts) else {
-        return raise_badarg(ctx);
+    let (fl, _) = match parse_re_opts(opts, ReCall::Import) {
+        Ok(o) => o,
+        Err(e) => return raise_re_opt(ctx, e),
     };
     let Ok(idx) = re_resolve(source, fl) else {
         return raise_badarg(ctx);
@@ -375,8 +453,9 @@ pub extern "C" fn mana_rt_re_import(ctx: *mut ProcCtx, exported: u64) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_re_compile(ctx: *mut ProcCtx, pat: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Ok((fl, _)) = parse_re_opts(opts) else {
-        return raise_badarg(ctx);
+    let (fl, _) = match parse_re_opts(opts, ReCall::Compile) {
+        Ok(o) => o,
+        Err(e) => return raise_re_opt(ctx, e),
     };
     let Some(srcb) = term_to_source(pat) else {
         return raise_badarg(ctx);
