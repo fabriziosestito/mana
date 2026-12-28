@@ -922,36 +922,10 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
 
 pub(crate) static IO_ACTIVE: SegQueue<usize> = SegQueue::new();
 
-pub(crate) fn shared_bin(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
-    let words = 1 + bytes.len().div_ceil(8);
-    let p = alloc_shared(ctx, words);
-    unsafe {
-        *p = ((bytes.len() as u64) << 8) | KIND_BIN;
-        if words > 1 {
-            *p.add(words - 1) = 0;
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(1) as *mut u8, bytes.len());
-    }
-    p as u64
-}
-
-pub(crate) fn shared_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
-    let mut tail = NIL;
-    for &b in bytes.iter().rev() {
-        let cell = alloc_shared(ctx, 2);
-        unsafe {
-            *cell = ((b as u64) << 3) | TAG_SMALL;
-            *cell.add(1) = tail;
-        }
-        tail = cell as u64 | TAG_CONS;
-    }
-    tail
-}
-
-pub(crate) fn shared_sock_handle(ctx: &mut ProcCtx, idx: usize) -> u64 {
+pub(crate) fn shared_sock_handle(ctx: &mut ProcCtx, idx: usize) -> Promoted {
     shared_tuple(
         ctx,
-        &[atom_intern(b"mana_socket"), ((idx as u64) << 3) | TAG_SMALL],
+        &[atom_intern(b"mana_socket"), ((idx as u64) << 3) | TAG_SMALL].map(Promoted::immediate),
     )
 }
 
@@ -1045,7 +1019,8 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                 } else {
                     shared_byte_list(ctx, &bytes)
                 };
-                let msg = shared_tuple(ctx, &[atom_intern(b"tcp"), handle, payload]);
+                let tag = Promoted::immediate(atom_intern(b"tcp"));
+                let msg = shared_tuple(ctx, &[tag, handle, payload]);
                 push_and_wake(ctx, owner, msg);
                 if once {
                     return;
@@ -1053,7 +1028,8 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
             }
             Ev::Closed(owner) => {
                 let handle = shared_sock_handle(ctx, idx);
-                let msg = shared_tuple(ctx, &[atom_intern(b"tcp_closed"), handle]);
+                let tag = Promoted::immediate(atom_intern(b"tcp_closed"));
+                let msg = shared_tuple(ctx, &[tag, handle]);
                 push_and_wake(ctx, owner, msg);
                 return;
             }

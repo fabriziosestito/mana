@@ -18,20 +18,18 @@ pub extern "C" fn mana_rt_spawn_monitor(ctx: *mut ProcCtx, closure: u64) -> u64 
     }
     let ctxr = unsafe { &mut *ctx };
     let r = mana_rt_monitor(ctx, pid);
-    shared_tuple(ctxr, &[pid, r])
+    shared_tuple(ctxr, &[pid, r].map(Promoted::immediate)).term()
 }
 
 pub(crate) fn spawn_mfa_inner(ctx: &mut ProcCtx, m: u64, f: u64, args: u64) -> u64 {
+    let mfa = [m, f, args].map(|t| promote_term(ctx, t));
+    let pending = shared_tuple(ctx, &mfa);
+    spawn_process(ctx, pending)
+}
+
+/// `closure` is a fun of arity 0 or an `{M, F, Args}` tuple.
+fn spawn_process(ctx: &mut ProcCtx, closure: Promoted) -> u64 {
     let global = ctx.global;
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 3, m, f, args];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    fr[2] = promote_term(ctx, fr[2]);
-    fr[3] = promote_term(ctx, fr[3]);
-    fr[4] = promote_term(ctx, fr[4]);
-    let pending = shared_tuple(ctx, &[fr[2], fr[3], fr[4]]);
-    ctx.roots_head = saved;
     let home = if global.n_scheds == 1 {
         0
     } else {
@@ -50,7 +48,7 @@ pub(crate) fn spawn_mfa_inner(ctx: &mut ProcCtx, m: u64, f: u64, args: u64) -> u
             private: std::collections::VecDeque::new(),
             cursor: 0,
             state: Mutex::new(PState::Runnable),
-            pending_closure: pending,
+            pending_closure: Some(closure),
             lstate: Mutex::new(LinkState::default()),
             pdict: Mutex::new(Vec::new()),
             dirty: std::sync::atomic::AtomicBool::new(true),
@@ -109,7 +107,8 @@ pub extern "C" fn mana_rt_spawn_opt_mfa(
     }
     if monitor {
         let r = mana_rt_monitor(ctx, pid);
-        return shared_tuple(unsafe { &mut *ctx }, &[pid, r]);
+        let pair = [pid, r].map(Promoted::immediate);
+        return shared_tuple(unsafe { &mut *ctx }, &pair).term();
     }
     pid
 }
@@ -117,14 +116,7 @@ pub extern "C" fn mana_rt_spawn_opt_mfa(
 #[no_mangle]
 pub extern "C" fn mana_rt_pd_put(ctx: *mut ProcCtx, k: u64, v: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 2, k, v];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    let k = promote_term(ctx, fr[2]);
-    fr[2] = k;
-    let v = promote_term(ctx, fr[3]);
-    ctx.roots_head = saved;
+    let [k, v] = [k, v].map(|t| promote_term(ctx, t).term());
     let cell = proc_ref(ctx.global, ctx.current).expect("live current process");
     let p = unsafe { proc_mut(cell) };
     let mut pd = p.pdict.lock();
@@ -412,7 +404,8 @@ pub extern "C" fn mana_rt_spawn_opt_fun(ctx: *mut ProcCtx, fun: u64, opts: u64) 
     }
     if monitor {
         let r = mana_rt_monitor(ctx, pid);
-        return shared_tuple(unsafe { &mut *ctx }, &[pid, r]);
+        let pair = [pid, r].map(Promoted::immediate);
+        return shared_tuple(unsafe { &mut *ctx }, &pair).term();
     }
     pid
 }
@@ -439,39 +432,8 @@ pub extern "C" fn mana_rt_spawn(ctx: *mut ProcCtx, closure: u64) -> u64 {
         return 0;
     }
     let ctx = unsafe { &mut *ctx };
-    let global = ctx.global;
     let closure = promote_term(ctx, closure);
-    let home = if global.n_scheds == 1 {
-        0
-    } else {
-        global.spawn_rr.fetch_add(1, Ordering::Relaxed) % global.n_scheds
-    };
-    let pid = register_process(
-        global,
-        Process {
-            home,
-            coro: Some(make_coroutine(global, home)),
-            yielder: std::ptr::null(),
-            saved_roots: 0,
-            saved_exc_class: 0,
-            saved_exc_reason: 0,
-            ingress: SegQueue::new(),
-            private: std::collections::VecDeque::new(),
-            cursor: 0,
-            state: Mutex::new(PState::Runnable),
-            pending_closure: closure,
-            lstate: Mutex::new(LinkState::default()),
-            pdict: Mutex::new(Vec::new()),
-            dirty: std::sync::atomic::AtomicBool::new(true),
-        },
-    );
-    if home == ctx.sched_id {
-        ctx.run_q.push_back(pid);
-    } else {
-        global.scheds[home].inject.push(pid);
-        wake_sched(global, home);
-    }
-    make_pid(pid)
+    spawn_process(ctx, closure)
 }
 
 #[no_mangle]
@@ -504,7 +466,7 @@ pub extern "C" fn mana_rt_send(ctx: *mut ProcCtx, pid: u64, msg: u64) {
     let msg = if p.home == ctx.sched_id {
         msg
     } else {
-        promote_term(ctx, msg)
+        promote_term(ctx, msg).term()
     };
     p.dirty.store(true, Ordering::Release);
     p.ingress.push(msg);

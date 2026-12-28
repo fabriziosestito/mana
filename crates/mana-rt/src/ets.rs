@@ -5,80 +5,13 @@ use std::ops::Bound;
 
 use super::*;
 
-pub(crate) fn eternal_deep_copy(t: u64) -> u64 {
-    match t & TAG_MASK {
-        TAG_CONS => {
-            // A loop, because a long list would overflow the stack.
-            let mut head = 0;
-            let mut link: *mut u64 = &mut head;
-            let mut cur = t;
-            while cur & TAG_MASK == TAG_CONS {
-                let p = (cur & !TAG_MASK) as *const u64;
-                let np = alloc_space(2);
-                unsafe {
-                    *np = eternal_deep_copy(*p);
-                    *link = np as u64 | TAG_CONS;
-                    link = np.add(1);
-                    cur = *p.add(1);
-                }
-            }
-            unsafe { *link = eternal_deep_copy(cur) };
-            head
-        }
-        TAG_BOXED if t != 0 => {
-            let p = t as *const u64;
-            let header = unsafe { *p };
-            if header & 0xff == KIND_SUBBIN {
-                let bytes = bin_bytes(t);
-                let bwords = 1 + (bytes.len() + 7) / 8;
-                let bp = alloc_space(bwords);
-                unsafe {
-                    *bp = ((bytes.len() as u64) << 8) | KIND_BIN;
-                    if bytes.len() % 8 != 0 {
-                        *bp.add(bwords - 1) = 0;
-                    }
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        bp.add(1) as *mut u8,
-                        bytes.len(),
-                    );
-                }
-                return bp as u64;
-            }
-            let words = 1 + payload_words(header);
-            let np = alloc_space(words);
-            unsafe {
-                *np = header;
-                match header & 0xff {
-                    KIND_FLOAT | KIND_BIN | KIND_BIGNUM => {
-                        std::ptr::copy_nonoverlapping(p.add(1), np.add(1), words - 1);
-                    }
-                    KIND_FUN => {
-                        *np.add(1) = *p.add(1);
-                        for i in 2..words {
-                            *np.add(i) = eternal_deep_copy(*p.add(i));
-                        }
-                    }
-                    _ => {
-                        for i in 1..words {
-                            *np.add(i) = eternal_deep_copy(*p.add(i));
-                        }
-                    }
-                }
-            }
-            np as u64
-        }
-        _ => t,
-    }
-}
-
 pub(crate) static PERSISTENT_TERMS: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> =
     std::sync::Mutex::new(None);
 
 #[no_mangle]
 pub extern "C" fn mana_rt_pt_put(_ctx: *mut ProcCtx, key: u64, val: u64) -> u64 {
-    let key = eternal_deep_copy(key);
-    let val = eternal_deep_copy(val);
+    let key = eternal_deep_copy(key).term();
+    let val = eternal_deep_copy(val).term();
     let mut guard = PERSISTENT_TERMS.lock().unwrap();
     let map = guard.get_or_insert_with(Default::default);
     let existing = map.keys().copied().find(|&k| mana_rt_eq_exact(k, key) == 1);
@@ -162,7 +95,7 @@ enum Access {
 struct Heir {
     pid: usize,
     /// Without data, the heir gets the table and no message.
-    data: Option<u64>,
+    data: Option<Eternal>,
 }
 
 /// A row is a tuple that never moves, so it is also a valid result.
@@ -213,10 +146,10 @@ impl Table {
                 Some(same)
                     if self.kind == BAG
                         && same.iter().any(|&row| mana_rt_eq_exact(row, obj) == 1) => {}
-                Some(same) if self.is_bag() => same.push(eternal_deep_copy(obj)),
-                Some(same) => same[0] = eternal_deep_copy(obj),
+                Some(same) if self.is_bag() => same.push(eternal_deep_copy(obj).term()),
+                Some(same) => same[0] = eternal_deep_copy(obj).term(),
                 None => {
-                    let row = eternal_deep_copy(obj);
+                    let row = eternal_deep_copy(obj).term();
                     rows.insert(self.key(self.key_of(row)?), vec![row]);
                 }
             }
@@ -451,10 +384,9 @@ pub extern "C" fn mana_rt_ets_give_away(ctx: *mut ProcCtx, tab: u64, pid: u64, d
     known().true_a
 }
 
-/// `data` must not be in the nursery.
-fn send_transfer(ctx: &mut ProcCtx, to: usize, handle: u64, from: usize, data: u64) {
-    let tag = atom_intern(b"ETS-TRANSFER");
-    let msg = shared_tuple(ctx, &[tag, handle, make_pid(from), data]);
+fn send_transfer(ctx: &mut ProcCtx, to: usize, handle: u64, from: usize, data: Promoted) {
+    let fields = [atom_intern(b"ETS-TRANSFER"), handle, make_pid(from)].map(Promoted::immediate);
+    let msg = shared_tuple(ctx, &[fields[0], fields[1], fields[2], data]);
     push_and_wake(ctx, to, msg);
 }
 
@@ -485,7 +417,7 @@ pub(crate) fn ets_owner_died(ctx: &mut ProcCtx, pid: usize) {
         });
     }
     for (heir, handle, data) in transfers {
-        send_transfer(ctx, heir, handle, pid, data);
+        send_transfer(ctx, heir, handle, pid, data.into());
     }
 }
 
@@ -1132,12 +1064,12 @@ static APP_ENV: Mutex<BTreeMap<Key, u64>> = Mutex::new(BTreeMap::new());
 #[no_mangle]
 pub extern "C" fn mana_rt_app_set_env(_ctx: *mut ProcCtx, app: u64, key: u64, val: u64) -> u64 {
     let pair = [(2 << 8) | KIND_TUPLE, app, key];
-    let val = eternal_deep_copy(val);
+    let val = eternal_deep_copy(val).term();
     let mut env = APP_ENV.lock();
     match env.get_mut(&Key::exact(pair.as_ptr() as u64)) {
         Some(slot) => *slot = val,
         None => {
-            let key = eternal_deep_copy(pair.as_ptr() as u64);
+            let key = eternal_deep_copy(pair.as_ptr() as u64).term();
             env.insert(Key::exact(key), val);
         }
     }

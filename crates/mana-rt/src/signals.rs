@@ -1,30 +1,13 @@
 use super::*;
 
-pub(crate) fn alloc_shared(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
-    let g = ctx.global;
-    let mut old = g.old.lock();
-    old.alloc(words, &g.old_used)
-}
-
-pub(crate) fn shared_tuple(ctx: &mut ProcCtx, items: &[u64]) -> u64 {
-    let p = alloc_shared(ctx, 1 + items.len());
-    unsafe {
-        *p = ((items.len() as u64) << 8) | KIND_TUPLE;
-        for (i, v) in items.iter().enumerate() {
-            *p.add(1 + i) = *v;
-        }
-    }
-    p as u64
-}
-
-pub(crate) fn push_and_wake(ctx: &mut ProcCtx, id: usize, msg: u64) {
+pub(crate) fn push_and_wake(ctx: &mut ProcCtx, id: usize, msg: Promoted) {
     let global = ctx.global;
     let Some(cell) = proc_ref(global, id) else {
         return;
     };
     let p = unsafe { &*cell.0.get() };
     p.dirty.store(true, Ordering::Release);
-    p.ingress.push(msg);
+    p.ingress.push(msg.term());
     let mut st = p.state.lock();
     if matches!(*st, PState::Waiting(_)) {
         *st = PState::Runnable;
@@ -42,11 +25,10 @@ pub(crate) fn exit_signal(
     ctx: &mut ProcCtx,
     from_pid: usize,
     target: usize,
-    reason: u64,
+    reason: Promoted,
     forced: bool,
 ) {
     let g = ctx.global;
-    let reason = promote_term(ctx, reason);
     let Some(cell) = proc_ref(g, target) else {
         return;
     };
@@ -54,14 +36,15 @@ pub(crate) fn exit_signal(
     let mut ls = p.lstate.lock();
     if ls.trap_exit && !forced {
         drop(ls);
-        let msg = shared_tuple(ctx, &[known().exit_up, make_pid(from_pid), reason]);
+        let [tag, from] = [known().exit_up, make_pid(from_pid)].map(Promoted::immediate);
+        let msg = shared_tuple(ctx, &[tag, from, reason]);
         push_and_wake(ctx, target, msg);
         return;
     }
-    if reason == known().normal && !forced {
+    if reason.term() == known().normal && !forced {
         return;
     }
-    ls.pending_kill = reason;
+    ls.pending_kill = Some(reason);
     drop(ls);
     let mut st = p.state.lock();
     if matches!(*st, PState::Waiting(_)) {
@@ -76,9 +59,8 @@ pub(crate) fn exit_signal(
     }
 }
 
-pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: u64) {
+pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     let g = ctx.global;
-    let reason = promote_term(ctx, reason);
     let Some(cell) = proc_ref(g, pid) else {
         return;
     };
@@ -93,16 +75,9 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: u64) {
     ets_owner_died(ctx, pid);
     for (ref_id, watcher) in ls.monitors_on_me {
         let ref_term = (ref_id << 4) | REF_TAG4;
-        let msg = shared_tuple(
-            ctx,
-            &[
-                known().down_up,
-                ref_term,
-                known().process,
-                make_pid(pid),
-                reason,
-            ],
-        );
+        let [tag, r, kind, from] =
+            [known().down_up, ref_term, known().process, make_pid(pid)].map(Promoted::immediate);
+        let msg = shared_tuple(ctx, &[tag, r, kind, from, reason]);
         push_and_wake(ctx, watcher, msg);
     }
     // Signal first, then unlink. The supervisor of OTP treats a missing link as
@@ -148,7 +123,7 @@ pub extern "C" fn mana_rt_link(ctx: *mut ProcCtx, pid: u64) -> u64 {
             }
         }
         None => {
-            exit_signal(ctx, id, me, known().noproc, false);
+            exit_signal(ctx, id, me, Promoted::immediate(known().noproc), false);
         }
     }
     1
@@ -200,7 +175,8 @@ pub extern "C" fn mana_rt_monitor(ctx: *mut ProcCtx, pid: u64) -> u64 {
         None => {
             let msg = shared_tuple(
                 ctx,
-                &[known().down_up, r, known().process, pid, known().noproc],
+                &[known().down_up, r, known().process, pid, known().noproc]
+                    .map(Promoted::immediate),
             );
             push_and_wake(ctx, me, msg);
         }
@@ -330,8 +306,9 @@ pub extern "C" fn mana_rt_exit2(ctx: *mut ProcCtx, pid: u64, reason: u64) -> u64
     let ctx = unsafe { &mut *ctx };
     let Some(id) = pid_id(pid) else { return 0 };
     let reason = promote_term(ctx, reason);
-    if reason == known().kill {
-        exit_signal(ctx, ctx.current, id, known().killed, true);
+    if reason.term() == known().kill {
+        let killed = Promoted::immediate(known().killed);
+        exit_signal(ctx, ctx.current, id, killed, true);
     } else {
         exit_signal(ctx, ctx.current, id, reason, false);
     }

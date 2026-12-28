@@ -533,7 +533,7 @@ pub(crate) struct TimerEntry {
     pub(crate) ref_id: u64,
     pub(crate) dest_pid: Option<usize>,
     pub(crate) dest_name: Option<u64>,
-    pub(crate) msg: u64,
+    pub(crate) msg: Eternal,
 }
 
 pub(crate) struct Timers {
@@ -546,9 +546,9 @@ pub(crate) static TIMERS: std::sync::Mutex<Option<Timers>> = std::sync::Mutex::n
 
 pub(crate) static TIMER_CV: std::sync::Condvar = std::sync::Condvar::new();
 
-pub(crate) static TIMER_DELIVERIES: SegQueue<(usize, u64)> = SegQueue::new();
+pub(crate) static TIMER_DELIVERIES: SegQueue<(usize, Eternal)> = SegQueue::new();
 
-pub(crate) fn deliver_cross_thread(g: &'static Global, id: usize, msg: u64) {
+pub(crate) fn deliver_cross_thread(g: &'static Global, id: usize, msg: Eternal) {
     TIMER_DELIVERIES.push((id, msg));
     for s in 0..g.n_scheds {
         wake_sched(g, s);
@@ -557,7 +557,7 @@ pub(crate) fn deliver_cross_thread(g: &'static Global, id: usize, msg: u64) {
 
 pub(crate) fn drain_timer_deliveries(ctx: &mut ProcCtx) {
     while let Some((id, msg)) = TIMER_DELIVERIES.pop() {
-        push_and_wake(ctx, id, msg);
+        push_and_wake(ctx, id, msg.into());
     }
 }
 
@@ -672,15 +672,16 @@ pub extern "C" fn mana_rt_send_after(
     };
     let r = mana_rt_make_ref(ctx as *mut ProcCtx);
     let payload = if wrap != 0 {
-        let m = eternal_deep_copy(msg);
-        let p = alloc_space(4);
+        let mut roots = Roots::new(ctx);
+        let msg = roots.push(msg);
+        let p = alloc_nursery(roots.ctx, 4);
         unsafe {
             *p = (3 << 8) | KIND_TUPLE;
             *p.add(1) = atom_intern(b"timeout");
             *p.add(2) = r;
-            *p.add(3) = m;
+            *p.add(3) = roots.get(msg);
         }
-        p as u64
+        eternal_deep_copy(p as u64)
     } else {
         eternal_deep_copy(msg)
     };
@@ -723,7 +724,10 @@ pub extern "C" fn mana_rt_cancel_timer(ctx: *mut ProcCtx, r: u64, opts: u64) -> 
         return known().ok;
     }
     if is_async {
-        let msg = shared_tuple(ctx, &[atom_intern(b"cancel_timer"), r, left]);
+        let msg = shared_tuple(
+            ctx,
+            &[atom_intern(b"cancel_timer"), r, left].map(Promoted::immediate),
+        );
         push_and_wake(ctx, ctx.current, msg);
         return known().ok;
     }

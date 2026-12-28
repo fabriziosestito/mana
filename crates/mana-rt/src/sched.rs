@@ -52,7 +52,7 @@ pub(crate) struct Process {
     pub(crate) private: std::collections::VecDeque<u64>,
     pub(crate) cursor: usize,
     pub(crate) state: Mutex<PState>,
-    pub(crate) pending_closure: u64,
+    pub(crate) pending_closure: Option<Promoted>,
     pub(crate) lstate: Mutex<LinkState>,
     pub(crate) pdict: Mutex<Vec<(u64, u64)>>,
     pub(crate) dirty: std::sync::atomic::AtomicBool,
@@ -64,7 +64,7 @@ pub(crate) struct LinkState {
     pub(crate) monitors_on_me: Vec<(u64, usize)>,
     pub(crate) monitoring: Vec<(u64, usize)>,
     pub(crate) trap_exit: bool,
-    pub(crate) pending_kill: u64,
+    pub(crate) pending_kill: Option<Promoted>,
 }
 
 pub(crate) struct ProcessCell(pub(crate) UnsafeCell<Process>);
@@ -232,8 +232,7 @@ pub(crate) fn make_coroutine(global: &'static Global, home: usize) -> ProcCoro {
         let ctx_ref = unsafe { &mut *ctx };
         let p = cur_proc(ctx_ref);
         p.yielder = yielder as *const _;
-        let cl = p.pending_closure;
-        p.pending_closure = 0;
+        let cl = p.pending_closure.take().expect("spawned process").term();
         let header = unsafe { *((cl & !TAG_MASK) as *const u64) };
         if header & 0xff == KIND_TUPLE {
             let tp = cl as *const u64;
@@ -273,7 +272,7 @@ pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcC
                 private: std::collections::VecDeque::new(),
                 cursor: 0,
                 state: Mutex::new(PState::Runnable),
-                pending_closure: 0,
+                pending_closure: None,
                 lstate: Mutex::new(LinkState::default()),
                 pdict: Mutex::new(Vec::new()),
                 dirty: std::sync::atomic::AtomicBool::new(true),
@@ -322,15 +321,13 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
             continue;
         };
         let p = unsafe { proc_mut(cell) };
-        {
-            let reason = p.lstate.lock().pending_kill;
-            if reason != 0 {
-                process_death(ctx, pid, reason);
-                if pid == 0 {
-                    return;
-                }
-                continue;
+        let killed = p.lstate.lock().pending_kill;
+        if let Some(reason) = killed {
+            process_death(ctx, pid, reason);
+            if pid == 0 {
+                return;
             }
+            continue;
         }
         {
             let mut st = p.state.lock();
@@ -355,8 +352,8 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                 p.saved_exc_reason = ctx.exc_reason;
                 p.dirty.store(true, Ordering::Release);
                 let killed = p.lstate.lock().pending_kill;
-                if killed != 0 {
-                    process_death(ctx, pid, killed);
+                if let Some(reason) = killed {
+                    process_death(ctx, pid, reason);
                     if pid == 0 {
                         return;
                     }
@@ -381,9 +378,9 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                             term_text(ctx.exc_reason)
                         );
                     }
-                    ctx.exc_reason
+                    promote_term(ctx, ctx.exc_reason)
                 } else {
-                    known().normal
+                    Promoted::immediate(known().normal)
                 };
                 process_death(ctx, pid, reason);
                 if pid == 0 {

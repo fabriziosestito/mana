@@ -69,8 +69,9 @@
 //! * `term.rs` holds tags, kinds, atoms, allocation primitives, and error
 //!   helpers.
 //! * `sched.rs` holds `ProcCtx`, processes, and schedulers. `gc.rs` holds
-//!   minor and major collection, promotion, and the always-on heap checks.
-//!   `gc_verify.rs` holds the `MANA_GC_VERIFY` heap walk.
+//!   minor and major collection and the always-on heap checks.
+//!   `gc_verify.rs` holds the `MANA_GC_VERIFY` heap walk. `promoted.rs`
+//!   holds promotion and the types of the terms that can leave a scheduler.
 //! * `signals.rs` holds links, monitors, and exit signals. `proc.rs` holds
 //!   the spawn, send, and receive primops, the process dictionary, and the
 //!   name registry.
@@ -117,6 +118,7 @@ mod io;
 mod maps;
 mod native;
 mod proc;
+mod promoted;
 mod re;
 mod reactor;
 mod sched;
@@ -137,6 +139,7 @@ pub(crate) use gc_verify::*;
 pub(crate) use io::*;
 pub(crate) use maps::*;
 pub(crate) use proc::*;
+pub(crate) use promoted::*;
 pub(crate) use re::*;
 pub(crate) use reactor::*;
 pub(crate) use sched::*;

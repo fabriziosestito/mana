@@ -56,57 +56,6 @@ pub(crate) fn term_in_nursery(ctx: &ProcCtx, t: u64) -> bool {
     }
 }
 
-/// Copies the young parts of `t` to the old space. It never collects.
-///
-/// `t` can reach a fresh eternal term. Another scheduler must not read a young
-/// field of it, so this call promotes the fields of every fresh eternal term.
-pub(crate) fn promote_term(ctx: &mut ProcCtx, t: u64) -> u64 {
-    if matches!(t & TAG_MASK, TAG_SMALL | TAG_ATOM | TAG_PID) || t == NIL {
-        return t;
-    }
-    let mut scan = std::mem::take(&mut ctx.fresh_eternals);
-    if scan.is_empty() && !term_in_nursery(ctx, t) {
-        return t;
-    }
-    let global = ctx.global;
-    let mut old = global.old.lock();
-    let mut move_young = |s: *mut u64, scan: &mut Vec<(usize, bool)>| unsafe {
-        if term_in_nursery(ctx, *s) {
-            *s = promote_copy(ctx, &mut old, *s);
-            scan.push(((*s & !TAG_MASK) as usize, *s & TAG_MASK == TAG_CONS));
-        }
-    };
-    let mut root = t;
-    move_young(&mut root, &mut scan);
-    while let Some((p, is_cons)) = scan.pop() {
-        unsafe { scan_fields(p as *mut u64, is_cons, &mut |s| move_young(s, &mut scan)) };
-    }
-    root
-}
-
-pub(crate) fn promote_copy(ctx: &ProcCtx, old: &mut OldSpace, t: u64) -> u64 {
-    let g = ctx.global;
-    unsafe {
-        match t & TAG_MASK {
-            TAG_CONS => {
-                let p = (t & !TAG_MASK) as *const u64;
-                let new = old.alloc(2, &g.old_used);
-                *new = *p;
-                *new.add(1) = *p.add(1);
-                new as u64 | TAG_CONS
-            }
-            TAG_BOXED => {
-                let p = t as *const u64;
-                let words = 1 + payload_words(*p);
-                let new = old.alloc(words, &g.old_used);
-                std::ptr::copy_nonoverlapping(p, new, words);
-                new as u64
-            }
-            _ => t,
-        }
-    }
-}
-
 #[no_mangle]
 pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 {
     let ctx = unsafe { &mut *ctx };
@@ -161,7 +110,9 @@ pub(crate) unsafe fn walk_proc_roots(p: &mut Process, mut f: impl FnMut(*mut u64
         }
         f(&mut p.saved_exc_class as *mut u64);
         f(&mut p.saved_exc_reason as *mut u64);
-        f(&mut p.pending_closure as *mut u64);
+        if let Some(closure) = &mut p.pending_closure {
+            f(closure.gc_slot());
+        }
     }
     walk_proc_shared_roots(p, f);
 }
@@ -175,8 +126,8 @@ pub(crate) fn walk_proc_shared_roots(p: &mut Process, mut f: impl FnMut(*mut u64
         }
     }
     let mut ls = p.lstate.lock();
-    if ls.pending_kill != 0 {
-        f(&mut ls.pending_kill as *mut u64);
+    if let Some(reason) = &mut ls.pending_kill {
+        f(reason.gc_slot());
     }
 }
 

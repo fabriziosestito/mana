@@ -494,8 +494,8 @@ pub extern "C" fn mana_rt_code_ensure_modules_loaded(ctx: *mut ProcCtx, mods: u6
     let mut roots = Roots::new(ctx);
     let list = roots.push(NIL);
     for &m in missing.iter().rev() {
-        let pair = shared_tuple(roots.ctx, &[m, known().nofile]);
-        roots.prepend(list, pair);
+        let pair = shared_tuple(roots.ctx, &[m, known().nofile].map(Promoted::immediate));
+        roots.prepend(list, pair.term());
     }
     let t = alloc_nursery(roots.ctx, 3);
     unsafe {
