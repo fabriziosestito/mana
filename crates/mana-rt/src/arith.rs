@@ -315,23 +315,23 @@ pub extern "C" fn mana_rt_math(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u6
         None => 0.0,
     };
     let r = match op {
-        0 => x.sqrt(),
-        1 => x.powf(y),
-        2 => x.ln(),
-        3 => x.log2(),
-        4 => x.log10(),
-        5 => x.exp(),
-        6 => x.sin(),
-        7 => x.cos(),
-        8 => x.tan(),
-        9 => x.asin(),
-        10 => x.acos(),
-        11 => x.atan(),
-        12 => x.atan2(y),
-        13 => x % y,
-        14 => std::f64::consts::PI,
-        15 => x.floor(),
-        16 => x.ceil(),
+        M_SQRT => x.sqrt(),
+        M_POW => x.powf(y),
+        M_LOG => x.ln(),
+        M_LOG2 => x.log2(),
+        M_LOG10 => x.log10(),
+        M_EXP => x.exp(),
+        M_SIN => x.sin(),
+        M_COS => x.cos(),
+        M_TAN => x.tan(),
+        M_ASIN => x.asin(),
+        M_ACOS => x.acos(),
+        M_ATAN => x.atan(),
+        M_ATAN2 => x.atan2(y),
+        M_FMOD => x % y,
+        M_PI => std::f64::consts::PI,
+        M_FLOOR => x.floor(),
+        M_CEIL => x.ceil(),
         _ => return raise_badarith(ctx),
     };
     if r.is_nan() || r.is_infinite() {
@@ -360,9 +360,9 @@ pub extern "C" fn mana_rt_f2i(ctx: *mut ProcCtx, mode: u64, t: u64) -> u64 {
         return t;
     }
     let r = match mode {
-        0 => x.trunc(),
-        1 => x.round(),
-        2 => x.floor(),
+        F2I_TRUNC => x.trunc(),
+        F2I_ROUND => x.round(),
+        F2I_FLOOR => x.floor(),
         _ => x.ceil(),
     };
     if !r.is_finite() {

@@ -122,6 +122,17 @@ pub struct ProcCtx {
     pub(crate) current_cell: usize,
 }
 
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(ProcCtx, heap_top) == CTX_HEAP_TOP as usize * 8);
+    assert!(offset_of!(ProcCtx, heap_end) == CTX_HEAP_END as usize * 8);
+    assert!(offset_of!(ProcCtx, roots_head) == CTX_ROOTS as usize * 8);
+    assert!(offset_of!(ProcCtx, exc_class) == CTX_EXC_CLASS as usize * 8);
+    assert!(offset_of!(ProcCtx, exc_reason) == CTX_EXC_REASON as usize * 8);
+    assert!(offset_of!(ProcCtx, reductions) == CTX_REDUCTIONS as usize * 8);
+    assert!(offset_of!(ProcCtx, argv_spill) == CTX_ARGV_SPILL as usize * 8);
+};
+
 pub(crate) fn proc_ref(g: &Global, pid: usize) -> Option<&'static ProcessCell> {
     g.procs.read().get(pid).copied().flatten()
 }

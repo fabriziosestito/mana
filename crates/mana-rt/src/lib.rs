@@ -38,7 +38,7 @@
 //! | 3    | `exc_class`  | class of the pending exception                           |
 //! | 4    | `exc_reason` | reason of the pending exception                          |
 //! | 5    | `reductions` | reduction counter                                        |
-//! | 6    | `argv_spill` | argument spill for calls of arity > 6, valid across one call edge only |
+//! | 6    | `argv_spill` | argument spill for calls of arity > `NREG`, valid across one call edge only |
 //!
 //! # Heap organization (SMP)
 //!
@@ -87,7 +87,7 @@
 //!   table, apply, and the code BIFs. `native.rs` holds the ABI for
 //!   `Mana.Native` packages.
 //!
-//! TODO(stacks): process stacks are fixed (root 32MB, spawned 1MB).
+//! TODO(stacks): process stacks are fixed (`ROOT_STACK_BYTES`, `STACK_BYTES`).
 
 use std::cell::UnsafeCell;
 use std::collections::VecDeque;

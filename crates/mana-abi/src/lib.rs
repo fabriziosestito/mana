@@ -84,8 +84,7 @@ pub const AR_BSL: u64 = 11;
 pub const AR_BSR: u64 = 12;
 pub const AR_BNOT: u64 = 13;
 
-/// `mana_rt_f2i(ctx, mode, x)` and the mode argument of
-/// `mana_rt_float_prec(ctx, x, prec, mode)`.
+/// `mana_rt_f2i(ctx, mode, x)`.
 pub const F2I_TRUNC: u64 = 0;
 pub const F2I_ROUND: u64 = 1;
 pub const F2I_FLOOR: u64 = 2;

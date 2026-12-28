@@ -210,7 +210,7 @@ impl Env {
     /// `ctx` must be the live process context that the runtime passed to the
     /// native fn.
     pub unsafe fn new(ctx: *mut ProcCtx) -> Env {
-        let prev = *(ctx as *const u64).add(2);
+        let prev = *(ctx as *const u64).add(CTX_ROOTS as usize);
         let mut e = Env {
             ctx,
             roots: vec![prev, 0],
@@ -224,7 +224,7 @@ impl Env {
         let n = (self.roots.len() - 2) as u64;
         self.roots[1] = n;
         unsafe {
-            *(self.ctx as *mut u64).add(2) = self.roots.as_ptr() as u64;
+            *(self.ctx as *mut u64).add(CTX_ROOTS as usize) = self.roots.as_ptr() as u64;
         }
     }
 
@@ -310,7 +310,7 @@ impl Env {
 impl Drop for Env {
     fn drop(&mut self) {
         unsafe {
-            *(self.ctx as *mut u64).add(2) = self.roots[0];
+            *(self.ctx as *mut u64).add(CTX_ROOTS as usize) = self.roots[0];
         }
     }
 }
