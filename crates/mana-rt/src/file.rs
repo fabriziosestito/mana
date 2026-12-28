@@ -1,10 +1,4 @@
-//! Native `file` operations. The OTP modules file.erl and prim_file are never
-//! compiled.
-//!
-//! Every operation is a direct blocking syscall on the scheduler thread, the
-//! same as stdout today. Local-disk operations take microseconds. A scheduler
-//! that is stuck in a slow syscall (for example NFS) stalls STW for that
-//! duration. TODO(io-pool): move the syscalls to a blocking pool.
+//! TODO(io-pool): move the syscalls to a blocking pool.
 
 use super::*;
 
@@ -23,7 +17,6 @@ pub(crate) static FILES: std::sync::Mutex<FileTable> = std::sync::Mutex::new(Fil
     free: Vec::new(),
 });
 
-/// Builds a raw byte list without utf8 decoding. In list mode, file:read returns bytes.
 pub(crate) fn bytes_to_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, NIL];
@@ -41,7 +34,6 @@ pub(crate) fn bytes_to_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     fr[2]
 }
 
-/// Maps an io::Error to a posix error atom. The names match the BEAM file:posix() type.
 pub(crate) fn posix_atom(e: &std::io::Error) -> u64 {
     let name: &[u8] = match e.raw_os_error() {
         Some(libc) => match libc {
@@ -70,7 +62,6 @@ pub(crate) fn posix_atom(e: &std::io::Error) -> u64 {
     atom_intern(name)
 }
 
-/// Extracts a filesystem path from chardata or from an atom.
 pub(crate) fn path_of(t: u64) -> Result<std::path::PathBuf, ()> {
     let mut bytes = Vec::new();
     if t & TAG_MASK == TAG_ATOM {
@@ -82,7 +73,6 @@ pub(crate) fn path_of(t: u64) -> Result<std::path::PathBuf, ()> {
     Ok(std::path::PathBuf::from(s))
 }
 
-/// Builds {Tag, Value} in the nursery and roots Value across the allocation.
 pub(crate) fn pair_term(ctx: &mut ProcCtx, tag: &[u8], v: u64) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, v];
@@ -134,14 +124,10 @@ pub(crate) fn file_resolve(t: u64) -> Option<usize> {
     }
 }
 
-/// Converts posix seconds to {{Y,M,D},{H,Mi,S}} in UTC. The 'local' option also
-/// returns UTC. This is a documented divergence. The conformance tests use
-/// {time, posix}.
 pub(crate) fn civil_datetime(ctx: &mut ProcCtx, secs: i64) -> u64 {
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // The civil_from_days algorithm of Howard Hinnant.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -182,8 +168,6 @@ pub(crate) fn civil_datetime(ctx: &mut ProcCtx, secs: i64) -> u64 {
     ctx.roots_head = saved;
     pair as u64
 }
-
-// File op codes. The codegen function compile_file_bif mirrors these values.
 
 #[no_mangle]
 pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64) -> u64 {
@@ -241,8 +225,6 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
             let Ok(path) = path_of(a) else {
                 return raise_badarg(ctx);
             };
-            // The modes list holds read | write | append | exclusive | binary.
-            // The code accepts and ignores raw, read_ahead, and delayed_write.
             let (mut read, mut write, mut append, mut excl, mut binary) =
                 (false, false, false, false, false);
             let mut cur = b;
@@ -366,7 +348,6 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
             let Some(idx) = file_resolve(a) else {
                 return raise_badarg(ctx);
             };
-            // The location is N | bof | cur | eof | {bof, N} | {cur, N} | {eof, N}.
             let seek = |whence: &[u8], n: i64| -> Option<std::io::SeekFrom> {
                 match whence {
                     b"bof" => u64::try_from(n).ok().map(std::io::SeekFrom::Start),
@@ -460,8 +441,6 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
                     Err(e) => return err_tuple(ctx, &e),
                 }
             }
-            // Each name becomes a charlist. The loop builds the list back to front
-            // and roots the accumulator.
             let saved = ctx.roots_head;
             let mut fr = [0u64, 2, NIL, NIL];
             fr[0] = saved;
@@ -484,9 +463,6 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
             let Ok(path) = path_of(a) else {
                 return raise_badarg(ctx);
             };
-            // {time, posix} is the only option that the code honors. The universal
-            // and local options return UTC calendar tuples. Local as UTC is a
-            // documented divergence.
             let mut posix_time = false;
             if op == F_FILE_INFO2 {
                 let mut cur = b;
@@ -535,7 +511,6 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
                     civil_datetime(ctx, secs)
                 }
             };
-            // Root the three time terms across the record allocation.
             let saved = ctx.roots_head;
             let mut fr = [0u64, 3, NIL, NIL, NIL];
             fr[0] = saved;
@@ -555,8 +530,8 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
                 *p.add(7) = fr[4];
                 *p.add(8) = small((md.mode() & 0o7777) as i64);
                 *p.add(9) = small(md.nlink() as i64);
-                *p.add(10) = small(0); // major_device
-                *p.add(11) = small(0); // minor_device
+                *p.add(10) = small(0);
+                *p.add(11) = small(0);
                 *p.add(12) = small(md.ino() as i64 & (i64::MAX >> 3));
                 *p.add(13) = small(md.uid() as i64);
                 *p.add(14) = small(md.gid() as i64);

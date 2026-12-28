@@ -1,18 +1,11 @@
-//! Exit signals, links, and monitors. Every term that this module hands to
-//! another process must be old, eternal, or immediate. There is no remembered
-//! set, so a minor collection does not see young terms in shared tuples.
-
 use super::*;
 
-/// Allocate `words` words in the shared old space. Every process can see this
-/// space.
 pub(crate) fn alloc_shared(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
     let g = ctx.global;
     let mut old = g.old.lock();
     old.alloc(words, &g.old_used)
 }
 
-/// Build a tuple in shared space. Each item must be old, eternal, or immediate.
 pub(crate) fn shared_tuple(ctx: &mut ProcCtx, items: &[u64]) -> u64 {
     let p = alloc_shared(ctx, 1 + items.len());
     unsafe {
@@ -24,7 +17,6 @@ pub(crate) fn shared_tuple(ctx: &mut ProcCtx, items: &[u64]) -> u64 {
     p as u64
 }
 
-/// Push a message that is already shared-safe, then wake the target.
 pub(crate) fn push_and_wake(ctx: &mut ProcCtx, id: usize, msg: u64) {
     let global = ctx.global;
     let Some(cell) = proc_ref(global, id) else {
@@ -46,7 +38,6 @@ pub(crate) fn push_and_wake(ctx: &mut ProcCtx, id: usize, msg: u64) {
     }
 }
 
-/// Deliver an exit signal to `target`. `forced` is true for exit(Pid, kill).
 pub(crate) fn exit_signal(
     ctx: &mut ProcCtx,
     from_pid: usize,
@@ -55,9 +46,6 @@ pub(crate) fn exit_signal(
     forced: bool,
 ) {
     let g = ctx.global;
-    // The reason lands in old-space tuples and in the cross-scheduler
-    // pending_kill. A minor collection does not see young terms there. There
-    // is no remembered set.
     let reason = promote_term(ctx, reason);
     let Some(cell) = proc_ref(g, target) else {
         return;
@@ -75,7 +63,6 @@ pub(crate) fn exit_signal(
     }
     ls.pending_kill = reason;
     drop(ls);
-    // Wake the target so that its home scheduler sees the pending kill.
     let mut st = p.state.lock();
     if matches!(*st, PState::Waiting(_)) {
         *st = PState::Runnable;
@@ -89,11 +76,8 @@ pub(crate) fn exit_signal(
     }
 }
 
-/// Handle a dead process. Notify the monitors, send exit signals to the links,
-/// and free the slot.
 pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: u64) {
     let g = ctx.global;
-    // The reason goes into old-space DOWN tuples and exit signals.
     let reason = promote_term(ctx, reason);
     let Some(cell) = proc_ref(g, pid) else {
         return;
@@ -127,8 +111,6 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: u64) {
         }
         exit_signal(ctx, pid, linked, reason, false);
     }
-    // Remove the stale monitor entries from the targets that this process
-    // watched.
     for (ref_id, target) in ls.monitoring {
         if let Some(t) = proc_ref(g, target) {
             let t = unsafe { proc_mut(t) };
@@ -142,8 +124,6 @@ pub extern "C" fn mana_rt_make_ref(_ctx: *mut ProcCtx) -> u64 {
     make_ref_term()
 }
 
-/// erlang:link/1. The link is bidirectional. A link to a dead pid delivers a
-/// noproc exit signal.
 #[no_mangle]
 pub extern "C" fn mana_rt_link(ctx: *mut ProcCtx, pid: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -193,8 +173,6 @@ pub extern "C" fn mana_rt_unlink(ctx: *mut ProcCtx, pid: u64) -> u64 {
     1
 }
 
-/// erlang:monitor(process, Pid). The function returns the ref. If the target
-/// is dead, the caller gets an immediate noproc DOWN message.
 #[no_mangle]
 pub extern "C" fn mana_rt_monitor(ctx: *mut ProcCtx, pid: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -260,15 +238,11 @@ pub extern "C" fn mana_rt_demonitor(ctx: *mut ProcCtx, r: u64) -> u64 {
     1
 }
 
-/// Reply aliases from the OTP 24 monitor options. The map goes from the ref
-/// word to the target pid. A send to a ref consults this table. A send to an
-/// absent alias does nothing. This matches BEAM.
 pub(crate) static ALIASES: std::sync::Mutex<Option<std::collections::HashMap<u64, usize>>> =
     std::sync::Mutex::new(None);
 
-/// erlang:monitor/3 is monitor/2 plus options. The {alias, _} option is
-/// supported. TODO(alias-modes): every deactivation mode behaves like
-/// demonitor. The function ignores other options.
+/// TODO(alias-modes): every deactivation mode behaves like
+/// demonitor.
 #[no_mangle]
 pub extern "C" fn mana_rt_monitor3(ctx: *mut ProcCtx, pid: u64, opts: u64) -> u64 {
     let r = mana_rt_monitor(ctx, pid);
@@ -304,10 +278,6 @@ pub(crate) fn drop_alias(r: u64) {
     }
 }
 
-/// demonitor/2 with the flush option. The function also removes a
-/// {'DOWN', Ref, ...} message that is already in the mailbox. The info option
-/// returns false if the DOWN already fired. Here the result is an
-/// approximation: it reports whether the function flushed a message.
 #[no_mangle]
 pub extern "C" fn mana_rt_demonitor_flush(ctx: *mut ProcCtx, r: u64) -> u64 {
     let res = mana_rt_demonitor(ctx, r);
@@ -333,8 +303,6 @@ pub extern "C" fn mana_rt_demonitor_flush(ctx: *mut ProcCtx, r: u64) -> u64 {
             && unsafe { *tp.add(2) } == r
     };
     let before = p.private.len();
-    // A removal before the cursor shifts the cursor. Adjust the cursor so that
-    // the receive scan stays on the same message.
     let mut removed_before_cursor = 0;
     let cursor = p.cursor;
     let mut i = 0;
@@ -348,14 +316,12 @@ pub extern "C" fn mana_rt_demonitor_flush(ctx: *mut ProcCtx, r: u64) -> u64 {
     });
     p.cursor -= removed_before_cursor;
     if p.private.len() != before {
-        2 // flushed
+        2
     } else {
         1
     }
 }
 
-/// erlang:exit/2. The target cannot trap the kill reason. The kill reason
-/// propagates as killed.
 #[no_mangle]
 pub extern "C" fn mana_rt_exit2(ctx: *mut ProcCtx, pid: u64, reason: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -369,7 +335,6 @@ pub extern "C" fn mana_rt_exit2(ctx: *mut ProcCtx, pid: u64, reason: u64) -> u64
     1
 }
 
-/// process_flag(trap_exit, Bool). The function returns the previous value.
 #[no_mangle]
 pub extern "C" fn mana_rt_trap_exit(ctx: *mut ProcCtx, flag: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -385,15 +350,9 @@ pub extern "C" fn mana_rt_trap_exit(ctx: *mut ProcCtx, flag: u64) -> u64 {
     }
 }
 
-/// erlang:hibernate/3. Discard the (conceptual) stack, wait for a message,
-/// then continue at apply(M, F, A). In the usual case the applied function
-/// does not return. If it returns, the process exits with reason normal.
 #[no_mangle]
 pub extern "C" fn mana_rt_hibernate(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
     let ctxr = unsafe { &mut *ctx };
-    // The args list is a heap term that lives across suspends, so it needs a
-    // root. The GC scans and updates the root-frame chain of the parked
-    // coroutine.
     let saved = ctxr.roots_head;
     let mut fr = [0u64, 1, a];
     fr[0] = saved;
@@ -404,8 +363,6 @@ pub extern "C" fn mana_rt_hibernate(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -
         if !p.private.is_empty() {
             break;
         }
-        // Publish Waiting, then check the ingress again under the lock. This
-        // closes the same lost-wakeup window as recv_wait and park_on_socket.
         {
             let mut st = p.state.lock();
             *st = PState::Waiting(None);

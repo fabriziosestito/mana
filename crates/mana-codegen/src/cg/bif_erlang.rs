@@ -1,11 +1,3 @@
-//! The `erlang` module BIFs on data: numbers, type tests, binaries,
-//! lists, tuples, and maps. One method per family.
-//!
-//! Each method matches `(name, argv.len())` and returns `Ok(None)` for a
-//! pair it does not own. `compile_bif` calls the methods in a chain. A pair
-//! must appear in exactly one family. The process, timer, and system
-//! families live in `bif_erlang_proc.rs`.
-
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
@@ -17,22 +9,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<Option<IntValue<'ctx>>> {
         let v: CgResult<IntValue<'ctx>> = match (name, argv.len()) {
             ("+", 2) | ("-", 2) | ("*", 2) | ("div", 2) | ("rem", 2) => {
-                // The inline path handles two small integers. It does not
-                // allocate and does not raise. All other operands take the
-                // runtime slow path. Floats box without a GC (see
-                // box_float), so this call is NOT a may-gc site.
                 let opcode = match name {
                     "+" => AR_ADD,
                     "-" => AR_SUB,
                     "*" => AR_MUL,
-                    "div" => AR_IDIV, // the slow path raises badarith
+                    "div" => AR_IDIV,
                     _ => AR_REM,
                 };
                 self.arith_fastslow(f, name, opcode, argv[0], Some(argv[1]))
             }
             ("-", 1) => self.arith_fastslow(f, "neg", AR_NEG, argv[0], None),
             ("+", 1) => {
-                // +X returns a number unchanged. Any other term raises badarith.
                 let both = self.small_test(argv[0], None)?;
                 let slow = self.ctx.append_basic_block(f, "pos.slow");
                 let merge = self.ctx.append_basic_block(f, "pos.merge");
@@ -41,9 +28,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .build_conditional_branch(both, merge, slow)
                     .map_err(be)?;
                 self.builder.position_at_end(slow);
-                // The operand is a float or junk. The runtime computes 0 + X.
-                // This returns the float unchanged or raises badarith.
-                let zero = self.i64t.const_int(1, false); // small 0
+                let zero = self.i64t.const_int(1, false);
                 let call = self
                     .builder
                     .build_call(
@@ -74,9 +59,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             | ("/=", 2)
             | ("=:=", 2)
             | ("=/=", 2) => {
-                // The fast path compares two small integers. The tag layout
-                // keeps the integer order. The slow path uses the full
-                // Erlang term order in the runtime.
                 let pred = match name {
                     "<" => IntPredicate::SLT,
                     "=<" => IntPredicate::SLE,
@@ -190,8 +172,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             ("bnot", 1) => self.arith_fastslow(f, "bnot", AR_BNOT, argv[0], None),
             ("bsl", 2) | ("bsr", 2) => {
-                // Shifts have no inline fast path. The runtime holds the
-                // shift rules: negative amounts and the 61-bit overflow abort.
                 let opcode = if name == "bsl" { AR_BSL } else { AR_BSR };
                 let call = self
                     .builder
@@ -375,12 +355,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .build_and(header, s.i64t.const_int(0xff, false), "k")
                         .map_err(be)?;
                     s.builder
-                        .build_int_compare(
-                            IntPredicate::EQ,
-                            k,
-                            s.i64t.const_int(3, false), // KIND_BIGNUM
-                            "k.big",
-                        )
+                        .build_int_compare(IntPredicate::EQ, k, s.i64t.const_int(3, false), "k.big")
                         .map_err(be)
                 })?;
                 let c = self.builder.build_or(small, isbig, "isint").map_err(be)?;
@@ -513,12 +488,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .map_err(be)?;
                     let bg = s
                         .builder
-                        .build_int_compare(
-                            IntPredicate::EQ,
-                            k,
-                            s.i64t.const_int(3, false), // KIND_BIGNUM
-                            "k.b",
-                        )
+                        .build_int_compare(IntPredicate::EQ, k, s.i64t.const_int(3, false), "k.b")
                         .map_err(be)?;
                     s.builder.build_or(f1, bg, "k.n").map_err(be)
                 })?;
@@ -526,14 +496,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bool_term(c)
             }
             ("is_binary", 1) | ("is_bitstring", 1) => {
-                // All binaries are byte-aligned. So is_binary and
-                // is_bitstring give the same answer.
                 let c = self.kind_test(f, argv[0], |s, header| {
                     let k = s
                         .builder
                         .build_and(header, s.i64t.const_int(0xff, false), "k")
                         .map_err(be)?;
-                    // The test accepts kind 5 (binary) and kind 13 (sub-binary view).
                     let k2 = s
                         .builder
                         .build_or(k, s.i64t.const_int(8, false), "k2")
@@ -847,8 +814,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             | ("binary_to_atom", 2)
             | ("binary_to_existing_atom", 1)
             | ("binary_to_existing_atom", 2) => {
-                // The code ignores the encoding argument (latin1 or utf8).
-                // Atom names are always utf8.
                 if name == "binary_to_atom" || name == "binary_to_existing_atom" {
                     let call = self
                         .builder
@@ -922,8 +887,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("element", 2) => {
-                // element(I, Tuple) counts from 1. A bad index, a bad index
-                // type, or a non-tuple raises badarg.
                 let (i, t) = (argv[0], argv[1]);
                 let ti = self.tag_of(i)?;
                 let i_ok = self

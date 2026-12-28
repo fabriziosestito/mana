@@ -1,18 +1,7 @@
-//! Static data of one object file. This module builds constant terms as LLVM
-//! globals: small ints, nil, atoms, binaries, and boxed constants. It also
-//! emits the closed-world atom table, the behaviours table, the export table,
-//! and the object file. Boxed constants are content-addressed linkonce_odr
-//! globals. The linker keeps one copy of each symbol in the program. The code
-//! never allocates a constant per evaluation, and the GC never copies one.
-
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    // Constants
-
     pub(crate) fn small_int(&self, n: i64) -> IntValue<'ctx> {
-        // Literals outside the small range arrive as Literal::Big. The lexer
-        // threshold is 2^60. Internal callers pass trusted small values.
         debug_assert!((-(1i64 << 60)..(1i64 << 60)).contains(&n));
         self.i64t.const_int(((n as u64) << 3) | TAG_SMALL, false)
     }
@@ -21,9 +10,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.i64t.const_int(NIL, false)
     }
 
-    /// The deduped linkonce_odr atom struct global for `name`. The first call
-    /// for a name also puts the atom into the closed-world atom table of the
-    /// program.
     pub(crate) fn atom_global(&self, name: &str) -> GlobalValue<'ctx> {
         let mut atoms = self.atoms.borrow_mut();
         match atoms.get(name) {
@@ -41,9 +27,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 g.set_initializer(&init);
                 g.set_constant(true);
                 g.set_alignment(8);
-                // The same atom name gives the same symbol in every object.
-                // The linker keeps exactly one. That gives program-wide
-                // identity.
                 g.set_linkage(Linkage::LinkOnceODR);
                 atoms.insert(name.to_string(), g);
                 g
@@ -62,11 +45,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(be)
     }
 
-    /// A fully constant binary as a static term. The layout is [header | bytes]
-    /// in a content-addressed linkonce_odr symbol. The linker dedups the
-    /// symbol program-wide. The term is never allocated and never copied,
-    /// because forward_major leaves boxed terms that are not on the heap
-    /// unchanged.
     pub(crate) fn static_binary(&self, bytes: &[u8]) -> CgResult<IntValue<'ctx>> {
         let sym = format!("mana_bin.{}", &blake3::hash(bytes).to_hex().as_str()[..16]);
         let g = match self.module.get_global(&sym) {
@@ -90,19 +68,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(be)
     }
 
-    /// A fully constant term as an LLVM constant `i64`. The term is a literal,
-    /// or a tuple, cons, or binary whose parts are all constant. Boxed
-    /// constants become content-addressed linkonce_odr globals, like
-    /// `static_binary`. The linker builds them once. The code never allocates
-    /// them per evaluation, and the GC never copies them. The GC forwards only
-    /// nursery pointers. Constants hold only immediates and other constants,
-    /// so a major GC has nothing to scan in them.
-    ///
-    /// The motivating shape comes from the Elixir module `Base`. It reads
-    /// `element(i, {4096 chars})` four times per 6 input bytes. When the code
-    /// allocated that tuple each time, url_encode64 was 150x slower than BEAM.
-    ///
-    /// Returns None when the term is not constant.
     pub(crate) fn const_term(
         &self,
         f: FunctionValue<'ctx>,
@@ -115,7 +80,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let g = self.atom_global(a);
                 g.as_pointer_value()
                     .const_to_int(self.i64t)
-                    .const_add(self.i64t.const_int(TAG_ATOM, false)) // 8-aligned, so add == or
+                    .const_add(self.i64t.const_int(TAG_ATOM, false))
             }
             Expr::Lit(Literal::Float(x)) => {
                 let header = self.i64t.const_int((1 << 8) | KIND_FLOAT, false);
@@ -123,8 +88,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.const_boxed("mana_flt", &[header, bits], 0)
             }
             Expr::Binary(segs) if binary_all_const(segs) => {
-                // For an all-constant binary, compile_binary_construct returns
-                // the static term and emits no builder instructions.
                 let mut scope = Scope::default();
                 self.compile_binary_construct(f, segs, &mut scope)?
             }
@@ -150,10 +113,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }))
     }
 
-    /// Emits `words` as a constant global and returns its address combined
-    /// with `tag`. The symbol key is the printed form of the words, so equal
-    /// constants share a symbol within the module. The linkonce_odr linkage
-    /// dedups across modules.
     pub(crate) fn const_boxed(
         &self,
         prefix: &str,
@@ -186,11 +145,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if tag == 0 {
             addr
         } else {
-            addr.const_add(self.i64t.const_int(tag, false)) // 8-aligned, so add == or
+            addr.const_add(self.i64t.const_int(tag, false))
         }
     }
 
-    /// An internal constant byte array. Returns its pointer.
     pub(crate) fn static_bytes(&self, bytes: &[u8]) -> CgResult<PointerValue<'ctx>> {
         let data = self.ctx.const_string(bytes, false);
         let n = self.static_bytes_count.get();
@@ -204,25 +162,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(g.as_pointer_value())
     }
 
-    // Output
-
-    /// Emits the closed-world atom table: one pointer per atom in the
-    /// `mana_atoms` ELF section. The pointers are linkonce_odr, so the linker
-    /// dedups them program-wide, like the atoms themselves. The llvm.used list
-    /// pins the globals. Without the pin, O2 can discard them, because nothing
-    /// else references them. The runtime walks
-    /// __start_mana_atoms..__stop_mana_atoms for binary_to_atom. The function
-    /// also emits the behaviours table and the export table.
+    /// The llvm.used list pins the globals. Without the pin, O2 can discard
+    /// them, because nothing else references them.
     pub(crate) fn emit_atom_table(&self) {
         let atoms = self.atoms.borrow();
         if atoms.is_empty() {
             return;
         }
-        // The behaviours table holds (module_atom, behaviour_atom) raw-pointer
-        // pairs in the `mana_behaviours` section, for module_info(:attributes).
         // The entry module anchors the section, so its __start/__stop symbols
-        // always exist. The anchor is a self-referential pair that the runtime
-        // skips.
+        // always exist.
         if self.is_entry_module.get() && self.behaviours.borrow().is_empty() {
             self.behaviours
                 .borrow_mut()
@@ -256,14 +204,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         };
         let mut used: Vec<PointerValue<'ctx>> = Vec::with_capacity(atoms.len());
         used.extend(behaviour_refs);
-        // Export table entries are {mod_atom, fun_atom, arity, c_code, fun_code}
-        // in the `mana_exports` section. The atoms are raw pointers. The
-        // runtime tags them.
         let export_list: Vec<(FunName, FunctionValue<'ctx>)> = self.exports.borrow().clone();
         for (fname, code) in export_list.iter() {
             let c_code = self.ccc_wrapper(*code, fname.arity);
-            // The closure-convention body. Fun objects from make_fun/3 carry
-            // it. It takes (args ++ [fun]).
             let fun_code = self.fun_shim(None, fname).expect("fun shim for an export");
             let m = atoms
                 .get(self.module_name.as_str())

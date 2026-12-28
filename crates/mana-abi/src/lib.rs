@@ -15,8 +15,6 @@
 
 #![no_std]
 
-// Term tags: the low 3 bits of every 64-bit word.
-
 pub const TAG_MASK: u64 = 0b111;
 /// Boxed pointer. The header word holds the kind (low 8 bits) and the size.
 pub const TAG_BOXED: u64 = 0b000;
@@ -38,9 +36,6 @@ pub const REF_TAG4: u64 = 0b1110;
 /// The GC forwarding marker. Never a valid heap header kind.
 pub const TAG_FORWARD: u64 = 0b111;
 
-// Boxed-object kinds: the low 8 bits of a header word. Kind 7 is forbidden
-// because it collides with `TAG_FORWARD`.
-
 pub const KIND_TUPLE: u64 = 0;
 pub const KIND_FLOAT: u64 = 1;
 /// `[header | code_ptr | captures...]`. Header bits 8-15 hold the arity,
@@ -56,19 +51,13 @@ pub const KIND_BIN: u64 = 5;
 /// 13 differ only in bit 3, so `(kind | 8) == 13` tests for both.
 pub const KIND_SUBBIN: u64 = 13;
 
-// `ProcCtx` word offsets. Compiled code reads and writes these words.
-
 /// Nursery bump pointer.
 pub const CTX_HEAP_TOP: u64 = 0;
-/// Nursery end.
 pub const CTX_HEAP_END: u64 = 1;
 /// Head of the root-frame chain.
 pub const CTX_ROOTS: u64 = 2;
-/// Class of the pending exception.
 pub const CTX_EXC_CLASS: u64 = 3;
-/// Reason of the pending exception.
 pub const CTX_EXC_REASON: u64 = 4;
-/// Reduction counter.
 pub const CTX_REDUCTIONS: u64 = 5;
 /// Per-scheduler argument spill for calls with more than `NREG` arguments.
 pub const CTX_ARGV_SPILL: u64 = 6;
@@ -77,11 +66,7 @@ pub const CTX_ARGV_SPILL: u64 = 6;
 /// With the ctx this fills the six x86-64 SysV integer registers. A compiled
 /// function never has a stack parameter.
 pub const NREG: usize = 5;
-/// Words in the argument spill area behind `CTX_ARGV_SPILL`.
 pub const ARGV_SPILL_WORDS: usize = 64;
-
-// Opcode tables. The compiler passes these to runtime entry points that
-// take an operation code.
 
 /// `mana_rt_arith(ctx, op, a, b)`.
 pub const AR_ADD: u64 = 0;

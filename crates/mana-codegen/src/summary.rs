@@ -1,16 +1,3 @@
-//! Per-module analysis summaries. A summary holds everything that
-//! `reachable_funs`, the effect fixpoints, and `action_key` consume, WITHOUT
-//! the AST. The same collectors and condensers that the analysis runs on a
-//! parsed module produce the summary. So a summary can never diverge from
-//! the result of a parse.
-//!
-//! The disk cache keys summaries by (format, tool_hash, source_hash). Any
-//! source or compiler change moves the key. So a stale summary is impossible
-//! by construction.
-//!
-//! The serialization is a hand-rolled length-prefixed format (no dependency,
-//! fully deterministic). Any decode irregularity counts as a miss.
-
 use crate::{
     collect_atom_arg_pairs, collect_atoms, collect_dyn_names, collect_edges, cond_may_gc,
     cond_may_raise, Edge,
@@ -23,7 +10,7 @@ use std::path::PathBuf;
 /// part of the key.
 pub const SUMMARY_FORMAT: u32 = 2;
 
-const MAGIC: u32 = 0x4d41_4e53; // "MANS"
+const MAGIC: u32 = 0x4d41_4e53;
 
 pub struct ModuleSummary {
     pub name: String,
@@ -33,23 +20,19 @@ pub struct ModuleSummary {
 
 pub struct FunSummary {
     pub name: FunName,
-    // reachable_funs inputs
-    pub atoms: Vec<String>,               // collect_atoms (sorted)
-    pub arg_pairs: Vec<(String, String)>, // collect_atom_arg_pairs (in order)
-    pub dyn_pairs: Vec<(String, usize)>,  // collect_dyn_names pairs (sorted)
-    pub dyn_any_names: Vec<String>,       // MFA-tuple names, any arity (sorted)
+    pub atoms: Vec<String>,
+    pub arg_pairs: Vec<(String, String)>,
+    pub dyn_pairs: Vec<(String, usize)>,
+    pub dyn_any_names: Vec<String>,
     pub fun_dyn: bool,
-    pub tuple_heads: Vec<String>, // collect_dyn_names heads (sorted)
-    pub edges: Vec<Edge>,         // collect_edges (in order)
-    // effect condensations (cond_may_gc, cond_may_raise)
+    pub tuple_heads: Vec<String>,
+    pub edges: Vec<Edge>,
     pub gc_base: bool,
     pub gc_deps: Vec<(String, FunName)>,
     pub raise_base: bool,
     pub raise_deps: Vec<(String, FunName)>,
 }
 
-/// Condense a parsed module. This runs the exact walkers of the analysis,
-/// once per function instead of once per fixpoint iteration.
 pub fn summarize(m: &Module) -> ModuleSummary {
     let funs = m
         .definitions
@@ -116,8 +99,6 @@ pub fn summarize(m: &Module) -> ModuleSummary {
     }
 }
 
-// Disk cache
-
 impl crate::ObjCache {
     fn summary_path(&self, source_hash: &[u8; 32]) -> PathBuf {
         let mut h = blake3::Hasher::new();
@@ -137,8 +118,6 @@ impl crate::ObjCache {
         decode(&bytes)
     }
 
-    /// Idempotent publish, like the object cache: write a tmp file, then an
-    /// atomic rename.
     pub fn put_summary(&self, source_hash: &[u8; 32], s: &ModuleSummary) {
         let dst = self.summary_path(source_hash);
         let Some(parent) = dst.parent() else { return };
@@ -151,7 +130,6 @@ impl crate::ObjCache {
         }
     }
 
-    /// Age-trim the summary bucket with the policy of the object cache.
     pub(crate) fn trim_summaries(&self, cutoff: std::time::SystemTime) {
         if let Ok(buckets) = std::fs::read_dir(self.root.join("summary")) {
             for bucket in buckets.flatten() {
@@ -171,8 +149,6 @@ impl crate::ObjCache {
         }
     }
 }
-
-// Encoding
 
 fn encode(s: &ModuleSummary) -> Vec<u8> {
     let mut b = Vec::with_capacity(4096);

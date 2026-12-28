@@ -1,23 +1,6 @@
-//! The heap verifier behind `MANA_GC_VERIFY=1`. After a collection it walks
-//! every reachable term from every root and checks each word. This costs
-//! O(live heap) per collection, so it is a knob. The stress matrix turns it
-//! on. The always-on checks live in `gc.rs`.
-//!
-//! What a verifier can prove after a collection:
-//! - After a minor, no root of this scheduler reaches this nursery. The minor
-//!   evacuated everything live. A hit is a missed root.
-//! - After a major, no root at all reaches any nursery. Step 1 of the major
-//!   evacuated every nursery.
-//! - Every boxed object has a valid header kind. An object inside an old
-//!   chunk ends before the chunk top.
-//!
-//! Eternal objects and compiler statics live outside every chunk. The
-//! verifier reads their headers but cannot range-check them.
-
 use super::*;
 use rustc_hash::FxHashSet;
 
-/// The live ranges that a reachable pointer must NOT land in.
 struct Forbidden {
     nurseries: Vec<(u64, u64)>,
 }
@@ -28,8 +11,6 @@ impl Forbidden {
     }
 }
 
-/// Walk everything reachable from the given root words. `phase` names the
-/// collection for the abort message.
 unsafe fn verify_reachable(
     phase: &str,
     roots: Vec<u64>,
@@ -103,7 +84,6 @@ fn nursery_range(ctx: &ProcCtx) -> (u64, u64) {
     (s, s + (ctx.nursery_words as u64) * 8)
 }
 
-/// Roots of one process, read only.
 fn proc_roots(p: &mut Process, running: bool, out: &mut Vec<u64>) {
     if running {
         walk_proc_shared_roots(p, |s| out.push(unsafe { *s }));
@@ -128,10 +108,6 @@ fn ctx_roots(ctx: &ProcCtx, out: &mut Vec<u64>) {
     out.push(ctx.exc_reason);
 }
 
-/// After a minor collection on this scheduler. Roots: this ctx, and every
-/// process homed here, clean or dirty. A clean parked process must not
-/// reach this nursery either, so this also checks the dirty-tracking
-/// invariant.
 pub(crate) fn verify_after_minor(ctx: &ProcCtx) {
     let g = ctx.global;
     let mut roots = Vec::new();
@@ -154,8 +130,6 @@ pub(crate) fn verify_after_minor(ctx: &ProcCtx) {
     unsafe { verify_reachable("minor collection", roots, &forbidden, &old) };
 }
 
-/// After a major collection. The world is stopped and every nursery is
-/// empty. Roots: every ctx, every process, the eternal registry.
 pub(crate) fn verify_after_major(g: &'static Global, old: &OldSpace) {
     let mut roots = Vec::new();
     let mut nurseries = Vec::new();

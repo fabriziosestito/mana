@@ -106,27 +106,12 @@ pub struct ModuleUnit {
     pub ast: Option<Module>,
 }
 
-/// Term tags, kinds, `ProcCtx` word offsets, `NREG`, the exception
-/// sentinel, and the runtime opcode tables. One source, shared with the
-/// runtime through the `mana-abi` crate.
-///
-/// `NREG` makes the uniform prototype `tailcc i64 f(ctx, x0..x4)` pass EVERY
-/// parameter in a register on x86-64 SysV (6 integer registers: ctx + 5). So
-/// a `musttail` never needs stack argument space. This avoids both tailcc
-/// pitfalls that we hit. Pitfall (1): callee-cleanup popped more than a C
-/// entry reserved when the chain grew. Pitfall (2): the x86 backend emitted
-/// a bare `jmp` without a store of a constant stack argument
-/// (`c5(a,b,c,d,e) -> a6(a,b,c,d,e,[])` compiled to `jmp a6`). Arity > NREG
-/// passes args NREG-1.. through the ctx spill area. The caller writes them
-/// right before the call. The callee prologue reads them before anything
-/// else runs.
 pub(crate) use mana_abi::*;
 
 pub(crate) type CgResult<T> = Result<T, String>;
 
 pub(crate) type GcSet = HashSet<(String, FunName)>;
 
-/// Disjoint memory classes for TBAA. They never alias each other.
 #[derive(Clone, Copy)]
 pub(crate) enum MemKind {
     Ctx,
@@ -134,24 +119,18 @@ pub(crate) enum MemKind {
     Heap,
 }
 
-/// Where the current value of a variable lives.
 #[derive(Clone, Copy)]
 pub(crate) enum Binding<'ctx> {
-    /// A frame slot index (framed functions). It survives GC.
     Slot(u64),
-    /// An SSA value (frameless functions). No GC can occur.
     Reg(IntValue<'ctx>),
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Scope<'ctx> {
     pub(crate) vars: HashMap<String, Binding<'ctx>>,
-    /// letrec-bound funs: the lifted function and the frame slot of the
-    /// shared closure.
     pub(crate) funs: HashMap<FunName, (FunctionValue<'ctx>, u64)>,
 }
 
-/// A lambda-lifted function. Codegen did not compile its body yet.
 pub(crate) struct Lift {
     pub(crate) f_index: usize,
     pub(crate) params: Vec<String>,
@@ -174,49 +153,29 @@ pub(crate) struct Cg<'ctx, 'p> {
     pub(crate) module_name: String,
     pub(crate) gc_set: &'p GcSet,
     pub(crate) raise_set: &'p GcSet,
-    // TBAA: ctx words, frame slots, and heap objects never alias.
     pub(crate) tbaa_kind: u32,
     pub(crate) tbaa_ctx: inkwell::values::MetadataValue<'ctx>,
     pub(crate) tbaa_frame: inkwell::values::MetadataValue<'ctx>,
     pub(crate) tbaa_heap: inkwell::values::MetadataValue<'ctx>,
-    // Per-function state.
     pub(crate) cur_ctx: Cell<Option<PointerValue<'ctx>>>,
     pub(crate) cur_frame: Cell<Option<PointerValue<'ctx>>>,
-    /// Raise-path compilation: allocations go to the eternal allocator.
     pub(crate) eternal_alloc: Cell<bool>,
-    /// Unique-name counter for static byte arrays (wide segment constants).
     pub(crate) static_bytes_count: Cell<usize>,
-    /// Exported functions compiled in this module. They become mana_exports
-    /// entries.
     pub(crate) exports: RefCell<Vec<(FunName, FunctionValue<'ctx>)>>,
-    /// Modules that the program references but that are not compiled. A call
-    /// to one of them poisons the calling function (stub). It does not fail
-    /// the build.
     pub(crate) missing_modules: RefCell<HashSet<String>>,
-    /// (module, behaviour) pairs for the mana_behaviours section.
     pub(crate) behaviours: RefCell<Vec<(String, String)>>,
     pub(crate) is_entry_module: Cell<bool>,
-    /// Innermost try handler blocks around the current point (current
-    /// function).
     pub(crate) handlers: RefCell<Vec<BasicBlock<'ctx>>>,
-    /// Per-function "pop frame; return sentinel" block, created on first use.
     pub(crate) propagate_bb: Cell<Option<BasicBlock<'ctx>>>,
     pub(crate) var_slots: RefCell<HashMap<String, u64>>,
     pub(crate) next_slot: Cell<u64>,
     pub(crate) slot_cap: Cell<u64>,
-    /// Slot high-water mark. After the body compiles, codegen patches the
-    /// frame len and the memset down to this value. The prepass cap is an
-    /// over-approximation.
     pub(crate) peak_slot: Cell<u64>,
     pub(crate) frame_memset: Cell<Option<InstructionValue<'ctx>>>,
     pub(crate) frame_len_store: Cell<Option<InstructionValue<'ctx>>>,
-    /// Leading slots that hold params and captures. Codegen writes them
-    /// before the first GC point. So the entry memset skips them.
     pub(crate) frame_skip: Cell<u64>,
 }
 
-/// A child value of an allocation. It is rooted in a frame slot, or held in
-/// SSA (raise path or frameless).
 pub(crate) enum Rooted<'ctx> {
     Slot(u64),
     Val(IntValue<'ctx>),
@@ -224,9 +183,7 @@ pub(crate) enum Rooted<'ctx> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DiscKey {
-    /// Immediate term word (small int, nil).
     Word(u64),
-    /// First byte of a binary subject.
     Byte0(u8),
 }
 
@@ -235,8 +192,7 @@ pub(crate) enum CaseVals<'ctx> {
     Slots(Vec<u64>),
 }
 
-/// A parsed bitstring segment spec `(size, unit, type, flags)`. Byte-aligned
-/// subset only. Sub-byte sizes are TODO(bitstring).
+/// Sub-byte sizes are TODO(bitstring).
 pub(crate) struct SegSpec {
     pub(crate) little: bool,
     pub(crate) signed: bool,
@@ -249,19 +205,11 @@ pub(crate) enum SegKind {
     Utf8,
 }
 
-/// Size in BYTES: constant, 'all' (the binary rest), or computed at runtime
-/// (`expr * unit` bits). The byte-alignment check happens at runtime.
 pub(crate) enum SegSize {
     Bytes(u64),
-    /// A constant bit count that is NOT a byte multiple (for example the
-    /// nibble reads in Code.Identifier.escape). Patterns only. Static prefix
-    /// only.
     Bits(u64),
     All,
-    Dyn {
-        size: Expr,
-        unit: i64,
-    },
+    Dyn { size: Expr, unit: i64 },
 }
 
 impl SegKind {
@@ -319,8 +267,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         raise_set: &'p GcSet,
     ) -> Self {
         let module = ctx.create_module(module_name);
-        // TBAA tree: three disjoint scalar classes under one root. This lets
-        // LLVM keep heap_top and frame slots in registers across heap stores.
         let i64t = ctx.i64_type();
         let root = ctx.metadata_node(&[ctx.metadata_string("mana-tbaa").into()]);
         let mk_tag = |name: &str| {
@@ -372,14 +318,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// `(ctx, term × arity) -> term`
-    /// Named compiled functions use the LLVM `tailcc` convention. With the C
-    /// convention, a callee that takes >6 integer args gets stack-passed
-    /// arguments. LLVM does NOT honor a `tail` hint on such a call. The call
-    /// stays a real call. A self-recursive server loop (gen_server:loop/7)
-    /// then grows the coroutine stack by one frame per iteration until it
-    /// faults. `tailcc` guarantees `musttail` for every arity. Pointers that
-    /// escape to the runtime (exports table, program entry) go through
-    /// `ccc_wrapper`.
-    pub(crate) const TAILCC: u32 = 18; // LLVMCallConv: tailcc
+    /// With the C convention, a callee that takes >6 integer args gets
+    /// stack-passed arguments. LLVM does NOT honor a `tail` hint on such a
+    /// call. The call stays a real call.
+    pub(crate) const TAILCC: u32 = 18;
 }

@@ -1,8 +1,6 @@
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// The io_lib cut. The format engine runs in the runtime and returns
-    /// charlists.
     pub(crate) fn compile_io_lib_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -34,9 +32,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The re cut runs on the Rust regex crate. version() returns "mana".
-    /// With that version, Elixir's Regex recompiles each regex from source.
-    /// It does not trust the PCRE blobs that sigils bake in.
     pub(crate) fn compile_re_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -116,8 +111,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The math cut. The f64 operations run in the runtime. box_float is
-    /// never a GC point.
     pub(crate) fn compile_math_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -146,7 +139,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("ceil", 1) => M_CEIL,
             _ => return Err(format!("unsupported BIF math:{}/{}", name, argv.len())),
         };
-        let dummy = self.i64t.const_int(1, false); // the small integer 0
+        let dummy = self.i64t.const_int(1, false);
         let a = argv.first().copied().unwrap_or(dummy);
         let b = argv.get(1).copied().unwrap_or(dummy);
         let callee = self.rt_fn("mana_rt_math", || {
@@ -177,10 +170,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The zlib cut: streaming compression over miniz_oxide. A handled name
-    /// returns Some(result). An unknown zlib function returns None, and the
-    /// caller falls through to the runtime-raise arm. Handle terms are
-    /// opaque {mana_zlib, N} tuples.
     pub(crate) fn compile_zlib_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -189,7 +178,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         scope: &mut Scope<'ctx>,
     ) -> CgResult<Option<IntValue<'ctx>>> {
         let arity = args.len();
-        // The runtime function type for n terms: a ctx pointer, then n i64 terms.
         let ty = |n: usize| {
             let mut params: Vec<BasicMetadataTypeEnum> =
                 vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
@@ -198,8 +186,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         };
         let small = |v: i64| self.i64t.const_int(((v << 3) as u64) | 0b001, false);
 
-        // A plan is (runtime symbol, count of call args to pass, extra terms).
-        // The extra terms go after the evaluated call args.
         let plan: Option<(&str, usize, Vec<IntValue<'ctx>>)> = match (name, arity) {
             ("open", 0) => Some(("mana_rt_zlib_open", 0, vec![])),
             ("close", 1) => Some(("mana_rt_zlib_close", 1, vec![])),
@@ -210,10 +196,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 2,
                 vec![small(15), self.atom_term("default")?],
             )),
-            // deflateInit/6 takes Z, Level, Method, WindowBits, MemLevel, Strategy.
-            // The lowering passes Level(1), WindowBits(3), and Strategy(5).
-            // It drops the rest.
-            ("deflateInit", 6) => None, // lowered below
+            ("deflateInit", 6) => None,
             ("deflate", 2) => Some(("mana_rt_zlib_deflate", 2, vec![self.atom_term("none")?])),
             ("deflate", 3) => Some(("mana_rt_zlib_deflate", 3, vec![])),
             ("safeInflate", 2) => Some(("mana_rt_zlib_safe_inflate", 2, vec![])),
@@ -237,10 +220,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     callee,
                     &[
                         self.ctx_val().into(),
-                        argv[0].into(), // Z
-                        argv[1].into(), // Level
-                        argv[3].into(), // WindowBits
-                        argv[5].into(), // Strategy
+                        argv[0].into(),
+                        argv[1].into(),
+                        argv[3].into(),
+                        argv[5].into(),
                     ],
                     "zlib",
                 )
@@ -269,8 +252,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(Some(self.check_exc(f, v)?))
     }
 
-    /// The ets cut: a global key-value store. Only keypos 1 is supported.
-    /// Match specs cover the shapes that Registry and Phoenix.PubSub use.
     pub(crate) fn compile_ets_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -307,8 +288,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             })
         };
         let call = match (name, argv.len()) {
-            // A table is identified by its name term. The runtime parses the
-            // option list for the table kind (set, bag, or duplicate_bag).
             ("new", 2) => self
                 .builder
                 .build_call(
@@ -448,7 +427,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 )
                 .map_err(be)?,
             // TODO(ets): whole-table delete returns true and does nothing.
-            // Tables die with the process in this closed world.
             ("delete", 1) => return self.atom_term("true"),
             _ => return Err(format!("unsupported BIF ets:{}/{}", name, argv.len())),
         };
@@ -456,7 +434,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The application cut: an env store. No application starts.
     pub(crate) fn compile_application_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -515,7 +492,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .map_err(be)?;
                 Ok(call_result(call)?.into_int_value())
             }
-            // The opts of set_env/4 (timeout, persistent) have no effect here.
             ("set_env", 3) | ("set_env", 4) => {
                 let callee = self.rt_fn("mana_rt_app_set_env", || {
                     self.i64t.fn_type(
@@ -556,8 +532,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// The code cut. A module is "loaded" when it is compiled into this
-    /// binary.
     pub(crate) fn compile_code_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -568,8 +542,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
         match (name, argv.len()) {
             ("root_dir", 0) | ("lib_dir", 0) => {
-                // A static binary has no OTP tree. A plausible path keeps the
-                // callers that print headers alive. They only display the path.
                 let s = b"/mana";
                 let bin = self.compile_binary_const_term(f, s, scope)?;
                 let call = self
@@ -584,10 +556,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("lib_dir", 1) | ("priv_dir", 1) => {
-                // The --app boot generator bakes the per-app dirs under the env
-                // key {:mana_app_dirs, App}. An app that is not baked gets
-                // {error, bad_name}. BEAM returns the same error for an unknown
-                // app.
                 let is_priv = self.i64t.const_int((name == "priv_dir") as u64, false);
                 let call = self
                     .builder
@@ -637,7 +605,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// The persistent_term cut: a global table of eternal deep copies.
     pub(crate) fn compile_pt_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -717,8 +684,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The unicode cut. Chardata conversion runs in the runtime and supports
-    /// utf8 only. The encoding arguments are evaluated and ignored.
     pub(crate) fn compile_unicode_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -745,7 +710,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The crypto cut: the Plug.Crypto subset over RustCrypto.
     pub(crate) fn compile_crypto_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -799,9 +763,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The gen_tcp/inet cut. Every call routes through mana_rt_tcp by opcode.
-    /// recv, accept, connect, and send suspend the caller. They are GC points
-    /// and raise points.
     pub(crate) fn compile_tcp_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -810,7 +771,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        // A spec is (opcode, append infinity as the missing timeout argument).
         let spec: Option<(u64, bool)> = match (module, name, args.len()) {
             ("gen_tcp", "connect", 3) => Some((T_CONNECT, true)),
             ("gen_tcp", "connect", 4) => Some((T_CONNECT, false)),
@@ -882,8 +842,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The native io cut: stdout only. It bypasses the group-leader io
-    /// protocol of OTP. io.erl is never compiled.
     pub(crate) fn compile_io_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -893,8 +851,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<IntValue<'ctx>> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
         match (name, argv.len()) {
-            // Only stdout is supported. The device arg (for example
-            // standard_io) is evaluated and ignored.
             ("put_chars", 1) | ("put_chars", 2) => {
                 let data = *argv.last().unwrap();
                 let call = self
@@ -909,8 +865,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("format", 2) | ("format", 3) => {
-                // The first arg of format/3 is the device. It is ignored, as in
-                // put_chars/2.
                 let (fmt, fargs) = if argv.len() == 3 {
                     (argv[1], argv[2])
                 } else {
@@ -944,7 +898,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// The `timer` module. A static binary has no timer server.
     pub(crate) fn compile_timer_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -952,12 +905,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        // A static binary has no timer server. start is a no-op and tc is
-        // native. send_after and apply_after wait for the timers milestone.
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
         return match (name, argv.len()) {
             ("start", 0) | ("start_link", 0) => self.atom_term("ok"),
-            // The unit helpers compute N * 1000^k with small-int arithmetic.
             ("seconds", 1) | ("minutes", 1) | ("hours", 1) => {
                 let factor: u64 = match name {
                     "seconds" => 1000,
@@ -1000,7 +950,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         };
     }
 
-    /// The `file` and `prim_file` modules: the native file cut.
     pub(crate) fn compile_file_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -1010,8 +959,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
         if module == "file" && name == "sendfile" && args.len() == 5 {
-            // The runtime runs a read-at and parking send loop. Plug.Static
-            // uses this.
             let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
             let call = self
                 .builder
@@ -1043,10 +990,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let v = call_result(call)?.into_int_value();
             return self.check_exc(f, v);
         }
-        // The native file cut. OTP's file.erl and prim_file are never
-        // compiled. An implemented name dispatches to mana_rt_file by
-        // opcode. Every other name returns {error, enotsup}. prim_file
-        // shares the table because Plug.Static stats files through it
+        // prim_file shares the table because Plug.Static stats files through it
         // directly.
         let op: Option<u64> = match (name, args.len()) {
             ("read_file", 1) => Some(F_READ_FILE),

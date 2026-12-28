@@ -11,8 +11,6 @@ pub(crate) fn atom_list(e: &Expr, out: &mut Vec<String>) {
     }
 }
 
-/// Coalesces each run of constant sub-byte integer segments into one
-/// byte-aligned synthetic segment. See compile_binary_construct.
 pub(crate) fn coalesce_bit_runs(
     segs: &[mana_syntax::BinSegment<Box<Expr>>],
     specs: &[SegSpec],
@@ -167,10 +165,6 @@ pub(crate) fn parse_seg_spec(spec: &[Expr]) -> Result<SegSpec, String> {
     })
 }
 
-/// Converts a decimal digit string to exactly `nbytes` bytes. The function
-/// truncates the value (mod 2^(8n)) or pads it with zero bytes on the high
-/// side. The result is big-endian unless `little` is set. This is the BEAM
-/// truncating construction semantics.
 pub(crate) fn big_to_bytes(dec: &str, nbytes: usize, little: bool) -> Result<Vec<u8>, String> {
     let mut digits: Vec<u8> = Vec::with_capacity(dec.len());
     for c in dec.bytes() {
@@ -179,7 +173,6 @@ pub(crate) fn big_to_bytes(dec: &str, nbytes: usize, little: bool) -> Result<Vec
         }
         digits.push(c - b'0');
     }
-    // Repeated long division by 256. The remainders are the little-endian bytes.
     let mut le = Vec::new();
     while digits.iter().any(|&d| d != 0) {
         let mut rem: u32 = 0;
@@ -203,8 +196,6 @@ pub(crate) fn big_to_bytes(dec: &str, nbytes: usize, little: bool) -> Result<Vec
     Ok(le)
 }
 
-/// The constant bytes of an integer segment. `None` means that the value is
-/// dynamic and the compiler cannot compute the bytes at compile time.
 pub(crate) fn seg_const_bytes(
     value: &Expr,
     nbytes: u64,
@@ -219,7 +210,6 @@ pub(crate) fn seg_const_bytes(
                 out.push(if shift < 64 {
                     (v >> shift) as u8
                 } else {
-                    // Bytes beyond 64 bits are sign extension.
                     if *n < 0 {
                         0xff
                     } else {
@@ -234,9 +224,6 @@ pub(crate) fn seg_const_bytes(
     }
 }
 
-/// True when the bytes of every segment are known at compile time. This
-/// mirrors the constant extraction in compile_binary_construct. Such a binary
-/// compiles to a static term with no allocation and no raise.
 pub(crate) fn binary_all_const(segs: &[mana_syntax::BinSegment<Box<Expr>>]) -> bool {
     segs.iter().all(|s| match parse_seg_spec(&s.spec) {
         Ok(spec) => match spec.kind {
@@ -259,11 +246,6 @@ pub(crate) fn binary_all_const(segs: &[mana_syntax::BinSegment<Box<Expr>>]) -> b
 }
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// Builds a proper list from child values that are already rooted. In
-    /// nursery mode, it allocates one block of headerless cons cells. That
-    /// gives a single GC point. In eternal mode (the raise path), it
-    /// allocates each cell on its own and chains the cells in SSA. No GC
-    /// runs there.
     pub(crate) fn build_list_from_rooted(
         &self,
         rooted: &[Rooted<'ctx>],
@@ -312,12 +294,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(head)
     }
 
-    /// Bitstring construction. The function evaluates all segment values and
-    /// dynamic sizes as rooted values. Then it computes the total byte size,
-    /// allocates once, and fills the binary with writers that do not
-    /// allocate. Constant segments become static byte arrays that one memcpy
-    /// writes. Constant segments are integer literals, the wide folded
-    /// strings from erlc, and constant utf8.
     pub(crate) fn compile_binary_construct(
         &self,
         f: FunctionValue<'ctx>,
@@ -328,13 +304,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .iter()
             .map(|s| parse_seg_spec(&s.spec))
             .collect::<Result<Vec<_>, _>>()?;
-        // Sub-byte integer segments appear in the decode loops of Base, for
-        // example <<acc/binary, a::4, b::4, ...>>. Each maximal run becomes
-        // ONE byte-aligned synthetic segment. Its value is bsl/bor/band
-        // arithmetic over the original exprs, left-folded to keep the
-        // original evaluation order. The band is the BEAM truncation to size.
-        // A run must end byte-aligned: a true sub-byte bitstring RESULT has
-        // no representation here.
         if specs.iter().any(|s| {
             matches!(
                 s.kind,
@@ -373,8 +342,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 SegKind::Bin { .. } => None,
             });
         }
-        // If every segment is constant (string literals, <<>>), the result is
-        // a static term. There is no allocation and no write.
         if const_bytes.iter().all(|c| c.is_some()) {
             let all: Vec<u8> = const_bytes
                 .iter()
@@ -382,9 +349,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 .collect();
             return self.static_binary(&all);
         }
-        // Evaluate the values and the dynamic sizes, all rooted. The loop
-        // skips constant segments. Sizes are small ints, but their exprs can
-        // allocate.
         let nil_expr = Expr::Lit(Literal::Nil);
         let mut children: Vec<&Expr> = Vec::new();
         for ((spec, seg), cb) in specs.iter().zip(segs).zip(&const_bytes) {
@@ -449,8 +413,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 | SegKind::Int {
                     size: sz @ SegSize::Dyn { .. },
                 } => {
-                    // The size expr was evaluated earlier. Read the value from
-                    // its rooted slot.
                     let szv = self.rooted_get(&rooted[2 * i + 1])?;
                     Some(self.seg_bytes_from_value(f, szv, sz)?)
                 }
@@ -482,8 +444,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 total = self.builder.build_int_add(total, a, "btot").map_err(be)?;
             }
         }
-        // This is the single GC point. The values are rooted. The sizes are
-        // raw ints in SSA.
         let alloc_name = if self.eternal_alloc.get() {
             "mana_rt_bin_alloc_eternal"
         } else {
@@ -503,9 +463,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .build_call(alloc_fn, &[self.ctx_val().into(), total.into()], "bin")
             .map_err(be)?;
         let bin = call_result(call)?.into_int_value();
-        // Fill the binary. The writers never allocate. Consecutive constant
-        // segments coalesce into a single write, because erlc emits string
-        // literals as one segment per byte.
         let mut off = self.i64t.const_zero();
         let mut i = 0usize;
         while i < specs.len() {
@@ -593,10 +550,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 }
                 SegKind::Bin { size } => {
                     let (adv, len_arg) = match size {
-                        SegSize::All => (
-                            dyn_sizes[i].unwrap(),
-                            self.i64t.const_int(u64::MAX, false), // -1: the whole binary
-                        ),
+                        SegSize::All => {
+                            (dyn_sizes[i].unwrap(), self.i64t.const_int(u64::MAX, false))
+                        }
                         SegSize::Bits(_) => {
                             return Err("TODO(bitstring): sub-byte binary segment".into())
                         }
@@ -665,9 +621,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(bin)
     }
 
-    /// The construction-path form of seg_bytes for a size term that was
-    /// evaluated earlier. The size must be a byte-aligned small int that is
-    /// not negative. Otherwise the code raises badarg.
     pub(crate) fn seg_bytes_from_value(
         &self,
         f: FunctionValue<'ctx>,
@@ -718,7 +671,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(be)
     }
 
-    /// A small constant binary term, for example the newline of io:nl.
     pub(crate) fn compile_binary_const_term(
         &self,
         f: FunctionValue<'ctx>,

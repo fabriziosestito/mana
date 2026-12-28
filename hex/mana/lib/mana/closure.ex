@@ -47,7 +47,6 @@ defmodule Mana.Closure do
               {[b | bs], MapSet.put(fd, ms)}
             end
 
-          # :preloaded, :cover_compiled, or :non_existing
           _ ->
             {bs, fd}
         end

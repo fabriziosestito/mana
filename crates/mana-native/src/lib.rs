@@ -28,8 +28,6 @@ pub struct ProcCtx {
     _private: [u64; 0],
 }
 
-// The term tags, kinds, and the exception sentinel come from the shared
-// `mana-abi` crate, the same source that the compiler and the runtime use.
 pub use mana_abi::*;
 
 extern "C" {
@@ -51,9 +49,6 @@ extern "C" {
 pub fn raise_badarg(ctx: *mut ProcCtx) -> u64 {
     unsafe { mana_rt_native_raise_badarg(ctx) }
 }
-
-// Inspection. These reads never allocate. They are safe on an unrooted
-// argument as long as no allocation happens between the reads.
 
 /// A borrowed view of a term for inspection. It is `Copy` and holds only
 /// the word.
@@ -156,8 +151,6 @@ impl Term {
         }
     }
 
-    // Containers. These are raw reads with no allocation.
-
     /// The tuple arity. Precondition: `is_tuple()`.
     #[inline]
     pub fn tuple_arity(self) -> usize {
@@ -198,8 +191,6 @@ impl Term {
     }
 }
 
-// Construction with rooting. This is the analog of ErlNifEnv.
-
 /// A handle to a term that is rooted in an [`Env`]. The handle stays valid
 /// until the `Env` is dropped. The `Env` tracks its value across GC moves.
 #[derive(Clone, Copy)]
@@ -211,7 +202,6 @@ pub struct H(usize);
 /// restores the previous root head.
 pub struct Env {
     ctx: *mut ProcCtx,
-    // Layout: [prev_root_head, slot_count, slot0, slot1, ...]
     roots: Vec<u64>,
 }
 
@@ -220,7 +210,7 @@ impl Env {
     /// `ctx` must be the live process context that the runtime passed to the
     /// native fn.
     pub unsafe fn new(ctx: *mut ProcCtx) -> Env {
-        let prev = *(ctx as *const u64).add(2); // roots_head is word 2.
+        let prev = *(ctx as *const u64).add(2);
         let mut e = Env {
             ctx,
             roots: vec![prev, 0],
@@ -241,7 +231,7 @@ impl Env {
     #[inline]
     fn track(&mut self, t: u64) -> H {
         self.roots.push(t);
-        self.install(); // The Vec can reallocate. Point the runtime at the new buffer.
+        self.install();
         H(self.roots.len() - 1)
     }
 
@@ -252,7 +242,6 @@ impl Env {
         self.roots[h.0]
     }
 
-    /// A tracked handle for `nil` (the immediate empty list).
     pub fn nil(&mut self) -> H {
         self.track(NIL)
     }
@@ -277,11 +266,8 @@ impl Env {
         self.track(t)
     }
 
-    /// Prepend `head` to `tail`.
     pub fn cons(&mut self, head: H, tail: H) -> H {
         let p = unsafe { mana_rt_native_alloc(self.ctx, 2) };
-        // Read the children AFTER the alloc. The GC can move them. Their
-        // root slots were updated in place.
         let (h, tl) = (self.get(head), self.get(tail));
         unsafe {
             *p = h;
@@ -290,7 +276,6 @@ impl Env {
         self.track(p as u64 | TAG_CONS)
     }
 
-    /// A proper list of the given elements.
     pub fn list(&mut self, elems: &[H]) -> H {
         let mut acc = self.nil();
         for &e in elems.iter().rev() {
@@ -299,17 +284,16 @@ impl Env {
         acc
     }
 
-    /// A tuple of the given elements.
     pub fn tuple(&mut self, elems: &[H]) -> H {
         let n = elems.len();
         let p = unsafe { mana_rt_native_alloc(self.ctx, 1 + n as u64) };
         unsafe {
             *p = ((n as u64) << 8) | KIND_TUPLE;
             for (i, &e) in elems.iter().enumerate() {
-                *p.add(1 + i) = self.get(e); // A fresh read. No alloc happens between.
+                *p.add(1 + i) = self.get(e);
             }
         }
-        self.track(p as u64) // TAG_BOXED == 0
+        self.track(p as u64)
     }
 
     /// A map from key/value handle pairs. The runtime sorts the keys and

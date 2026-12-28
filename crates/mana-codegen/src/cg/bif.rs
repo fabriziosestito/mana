@@ -1,17 +1,6 @@
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// Lower a call to a BIF module (`erlang`, `maps`, `file`, ...).
-    ///
-    /// A call into a module other than `erlang` goes to its own lowering
-    /// method first. The `erlang` BIFs live in `bif_erlang.rs` as family
-    /// methods. A family method returns `None` when it does not know the
-    /// (name, arity) pair. No pair belongs to two families, so the chain
-    /// order does not matter. The chain evaluates the arguments once,
-    /// before the first family.
-    ///
-    /// Arithmetic can allocate bignums, but through `alloc_shared`. That is
-    /// never a GC point, so the may-gc analysis does not change.
     pub(crate) fn compile_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -60,9 +49,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return self.compile_application_bif(f, name, args, scope);
         }
         if module == "net_kernel" && name == "monitor_nodes" {
-            // There is one node, forever. A subscription to node events is a
-            // no-op. The init of pg calls this. The rest of net_kernel still
-            // raises.
             self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
             return self.atom_term("ok");
         }
@@ -70,7 +56,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             if let Some(v) = self.compile_zlib_bif(f, name, args, scope)? {
                 return Ok(v);
             }
-            // An unhandled zlib name falls through to the raise arm below.
         }
         if matches!(
             module,
@@ -83,11 +68,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 | "net_kernel"
                 | "zlib"
         ) {
-            // These modules are BEAM, compiler, or distribution internals. The
-            // call compiles to a runtime raise, so the whole caller stays
-            // compilable. Reached code often touches these modules only on
-            // branches that never run, for example the {global, Name} arm of
-            // GenServer.whereis. The args are evaluated.
             self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
             let module_atom = self.atom_term(module)?;
             let reason = self.eternal_pair("unsupported", module_atom)?;
@@ -107,9 +87,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return self.compile_file_bif(f, module, name, args, scope);
         }
         if module == "logger" {
-            // Logging is disabled in mana binaries. allow/2 returns false, which
-            // prunes every emit path. Every other name is an ok no-op. The args
-            // are still evaluated. TODO(logger): write a real stderr handler.
+            // TODO(logger): write a real stderr handler.
             self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
             return match name {
                 "allow" => self.atom_term("false"),
@@ -118,8 +96,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 _ => self.atom_term("ok"),
             };
         }
-        // Raising BIFs: the reason terms use the eternal allocator, so a raise
-        // path is not a GC point.
         if matches!(
             (name, args.len()),
             ("error", 1) | ("error", 2) | ("exit", 1) | ("throw", 1)
@@ -128,13 +104,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return Ok(self.i64t.get_undef());
         }
         if name == "error" && args.len() == 3 {
-            // TODO(stacktraces): error/3 drops the error_info options. They only
-            // affect stacktrace decoration.
+            // TODO(stacktraces): error/3 drops the error_info options.
             self.compile_raise(f, "error", &args[..1], scope)?;
             return Ok(self.i64t.get_undef());
         }
         if name == "nif_error" {
-            // A nif stub without a native override raises like error/1.
             self.compile_raise(f, "error", &args[..1], scope)?;
             return Ok(self.i64t.get_undef());
         }

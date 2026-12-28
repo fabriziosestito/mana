@@ -1,7 +1,3 @@
-//! The `erlang` module BIFs on processes, timers, and the system:
-//! spawn, send, links, the process dictionary, the name registry, timers,
-//! and system information. Same contract as `bif_erlang.rs`.
-
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
@@ -13,9 +9,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<Option<IntValue<'ctx>>> {
         let v: CgResult<IntValue<'ctx>> = match (name, argv.len()) {
             ("raise", 3) => {
-                // raise/3 raises again with a class that the caller chooses at
-                // run time. TODO(stacktraces): the code ignores the
-                // stacktrace argument.
+                // TODO(stacktraces): the code ignores the stacktrace argument.
                 let ctx = self.ctx_val();
                 self.mem_store(ctx, CTX_EXC_CLASS, argv[0], MemKind::Ctx)?;
                 self.mem_store(ctx, CTX_EXC_REASON, argv[1], MemKind::Ctx)?;
@@ -48,7 +42,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     )
                     .map_err(be)?;
                 let pid = call_result(call)?.into_int_value();
-                // The runtime returns 0 when the argument is not a fun of arity 0.
                 let bad = self
                     .builder
                     .build_int_compare(IntPredicate::EQ, pid, self.i64t.const_zero(), "spawn.bad")
@@ -103,8 +96,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.atom_term("true")
             }
             ("monitor", 2) => {
-                // monitor(process, Pid). The code does not check the first
-                // argument. It assumes the atom 'process'.
                 let call = self
                     .builder
                     .build_call(
@@ -163,9 +154,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 Ok(r)
             }
             ("process_flag", 2) => {
-                // The runtime dispatches on the flag name. Only trap_exit has
-                // an effect. The runtime accepts the other flags, does
-                // nothing, and returns a plausible old value.
                 let call = self
                     .builder
                     .build_call(
@@ -187,8 +175,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("system_flag", 2) => {
-                // system_flag/2 sets VM tuning options. The runtime accepts
-                // the known flags and does nothing. An unknown flag raises badarg.
                 let call = self
                     .builder
                     .build_call(
@@ -231,9 +217,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.atom_term("true")
             }
             ("!", 2) | ("send", 2) | ("send", 3) => {
-                // The options of send/3 (noconnect, nosuspend) only matter for
-                // distribution. The code ignores them. send/3 returns ok, not
-                // the message.
                 self.builder
                     .build_call(
                         self.rt_send(),
@@ -305,7 +288,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let opts = match name {
                     "spawn_opt" => argv[3],
                     "spawn_link" => {
-                        // spawn_link/3 passes the option list [link].
                         let p = self.alloc_words_kind(2, true)?;
                         let link = self.atom_term("link")?;
                         self.store_word(p, 0, link)?;
@@ -430,10 +412,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("demonitor", 2) => {
-                // The option list holds flush, or info, or both. The code
-                // does not inspect the list, because callers pass a constant
-                // list in practice. It always flushes. The return value for
-                // info is an approximation: it is always true.
                 let call = self
                     .builder
                     .build_call(
@@ -776,8 +754,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("memory", 0) => {
-                // memory/0 reports allocator statistics for the heaps of this
-                // runtime. The values differ from the values that BEAM reports.
                 let call = self
                     .builder
                     .build_call(
@@ -804,11 +780,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("garbage_collect", 0) => self.atom_term("true"),
-            // The runtime collects garbage on its own schedule. garbage_collect/1
-            // starts no collection and reports success.
             ("garbage_collect", 1) => self.atom_term("true"),
             ("is_port", 1) => self.atom_term("false"),
-            // There is no distribution. Every process lives on nonode@nohost.
             ("node", 0) | ("node", 1) => self.atom_term("nonode@nohost"),
             ("nodes", 0) | ("nodes", 1) => Ok(self.nil()),
             ("is_alive", 0) => self.atom_term("false"),

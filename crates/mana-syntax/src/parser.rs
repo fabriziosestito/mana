@@ -1,5 +1,3 @@
-//! Recursive-descent parser for the Core Erlang subset that `erlc +to_core` emits.
-
 use crate::ast::*;
 use crate::lexer::{tokenize, Tok};
 
@@ -36,7 +34,7 @@ impl Parser {
                 }
                 Tok::RParen | Tok::RBrace | Tok::RBracket | Tok::MapClose | Tok::BinClose => {
                     if depth <= 1 {
-                        return false; // The wrapper closed without a pair assoc.
+                        return false;
                     }
                     depth -= 1;
                 }
@@ -87,8 +85,6 @@ impl Parser {
         Err(format!("line {}: {}", self.line(), msg))
     }
 
-    // Module
-
     fn parse_module(&mut self) -> PResult<Module> {
         self.expect(Tok::Module)?;
         let name = self.parse_atom()?;
@@ -108,8 +104,6 @@ impl Parser {
         let mut behaviours: Vec<String> = Vec::new();
         if !self.eat(&Tok::RBracket) {
             loop {
-                // Each attribute is 'key' = const. The parser keeps only the
-                // behaviour keys and discards the rest.
                 let key = self.parse_atom()?;
                 self.expect(Tok::Eq)?;
                 let value = self.parse_expr()?;
@@ -167,7 +161,6 @@ impl Parser {
     }
 
     fn parse_fname(&mut self) -> PResult<FunName> {
-        // An fname can have an annotation wrapper: ( 'f'/1 -| [...] )
         if self.eat(&Tok::LParen) {
             let f = self.parse_fname()?;
             self.skip_annotation()?;
@@ -189,9 +182,6 @@ impl Parser {
         }
     }
 
-    /// If a `-| [...]` annotation is present, consumes it. The content is
-    /// arbitrary constant terms. The parser reads them structurally and
-    /// discards them.
     fn skip_annotation(&mut self) -> PResult<()> {
         if self.eat(&Tok::AnnoBar) {
             self.parse_expr()?;
@@ -199,14 +189,11 @@ impl Parser {
         Ok(())
     }
 
-    // Expressions
-
     fn parse_expr(&mut self) -> PResult<Expr> {
         match self.peek().clone() {
             Tok::LParen => {
                 self.bump();
                 if self.is_fname_ahead() {
-                    // An annotated fname used as a value: ( 'f'/1 -| [...] )
                     let f = self.parse_fname_no_paren()?;
                     self.skip_annotation()?;
                     self.expect(Tok::RParen)?;
@@ -238,7 +225,6 @@ impl Parser {
             }
             Tok::Atom(_) => {
                 if self.is_fname_ahead() {
-                    // A bare fname used as a value: let <F> = 'tr'/1 in ...
                     let f = self.parse_fname_no_paren()?;
                     return Ok(Expr::FunRef {
                         module: None,
@@ -250,7 +236,6 @@ impl Parser {
             }
             Tok::Str(s) => {
                 self.bump();
-                // A string literal is sugar for a char list.
                 let mut e = Expr::Lit(Literal::Nil);
                 for c in s.chars().rev() {
                     e = Expr::Cons(Box::new(Expr::Lit(Literal::Int(c as i64))), Box::new(e));
@@ -277,7 +262,6 @@ impl Parser {
                 let mut update = None;
                 if !self.eat(&Tok::MapClose) {
                     loop {
-                        // A pair can have an annotation wrapper: `( k := v -| [...] )`
                         let wrapped = self.pair_wrap_ahead();
                         if wrapped {
                             self.expect(Tok::LParen)?;
@@ -313,7 +297,6 @@ impl Parser {
             }
             Tok::Fun => {
                 self.bump();
-                // `fun 'm':'f'/a` or `fun 'f'/a` is a fun reference.
                 if matches!(self.peek(), Tok::Atom(_)) {
                     let first = self.parse_atom()?;
                     if self.eat(&Tok::Colon) {
@@ -336,8 +319,6 @@ impl Parser {
                 let mut params = Vec::new();
                 if !self.eat(&Tok::RParen) {
                     loop {
-                        // A parameter can have an annotation wrapper:
-                        // `fun (( _0 -| ['compiler_generated'] )) -> ...`
                         let wrapped = self.eat(&Tok::LParen);
                         let v = match self.bump() {
                             Tok::Var(v) => v,
@@ -414,11 +395,7 @@ impl Parser {
                 }
             }
             Tok::Catch => {
-                // Old-style `catch E`. On success, the result is the value.
-                // For throw, the result is the thrown value. For exit, it is
-                // {'EXIT', Reason}. For error, it is {'EXIT', {Reason, []}}.
-                // TODO(stacktraces): the handler omits the stacktrace. erlc
-                // usually lowers catch to try itself. unicode.erl keeps it.
+                // TODO(stacktraces): the handler omits the stacktrace.
                 self.bump();
                 let arg = self.parse_expr()?;
                 let exit_a = || Expr::Lit(Literal::Atom("EXIT".into()));
@@ -513,8 +490,6 @@ impl Parser {
         }
     }
 
-    /// True if the next tokens are `'atom' / int` (an fname). This check
-    /// disambiguates inside parentheses.
     fn is_fname_ahead(&self) -> bool {
         matches!(self.toks.get(self.pos).map(|t| &t.0), Some(Tok::Atom(_)))
             && matches!(self.toks.get(self.pos + 1).map(|t| &t.0), Some(Tok::Slash))
@@ -558,15 +533,11 @@ impl Parser {
         }
     }
 
-    /// The module or function position of `call`. Usually it is an atom, but
-    /// erlc emits arbitrary expressions for dynamic dispatch. The parser
-    /// strips annotations.
     fn parse_call_pos(&mut self) -> PResult<Expr> {
         let e = self.parse_expr()?;
         Ok(e)
     }
 
-    /// An atom with optional annotation and parentheses.
     fn parse_atom_expr(&mut self) -> PResult<String> {
         if self.eat(&Tok::LParen) {
             let a = self.parse_atom_expr()?;
@@ -619,8 +590,6 @@ impl Parser {
         Ok(e)
     }
 
-    /// `#{ #<v>(spec...), ... }#`. The caller supplies the value parser
-    /// (expression or pattern position). Consumes from BinOpen through BinClose.
     fn parse_binary<V>(
         &mut self,
         parse_value: impl Fn(&mut Self) -> PResult<V>,
@@ -631,7 +600,6 @@ impl Parser {
             return Ok(segs);
         }
         loop {
-            // A segment can have an annotation wrapper: `( #<v>(spec) -| [...] )`
             let wrapped = self.eat(&Tok::LParen);
             self.expect(Tok::SegOpen)?;
             let value = parse_value(self)?;
@@ -686,10 +654,7 @@ impl Parser {
         }
     }
 
-    // Clauses and patterns
-
     fn parse_clause(&mut self) -> PResult<Clause> {
-        // A whole clause can have an annotation: ( <ps> when g -> b -| [...] )
         if self.eat(&Tok::LParen) {
             let c = self.parse_clause()?;
             self.skip_annotation()?;
@@ -724,8 +689,6 @@ impl Parser {
 
     fn parse_pattern(&mut self) -> PResult<Pattern> {
         let first = self.parse_pattern_primary()?;
-        // An alias `P1 = P2` can follow any pattern. erlc parenthesizes and
-        // annotates either side. One side must be a variable.
         if self.eat(&Tok::Eq) {
             let second = self.parse_pattern()?;
             match (first, second) {
@@ -746,7 +709,6 @@ impl Parser {
                 self.bump();
                 Ok(Pattern::Var(v))
             }
-            // `( pat -| ann )`. parse_pattern handles aliases inside the parentheses.
             Tok::LParen => {
                 self.bump();
                 let pat = self.parse_pattern()?;
@@ -900,7 +862,6 @@ end
 
     #[test]
     fn parses_binary_literals() {
-        // The shape comes from the __info__/1 that Elixir generates (the exports_md5 clause).
         let src = r#"
 module 'm' ['f'/0]
     attributes []

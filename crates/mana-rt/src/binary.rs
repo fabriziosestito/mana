@@ -1,7 +1,4 @@
-//! Binary terms and the `erlang` and `binary` BIFs that operate on them.
-//! All binaries are byte-aligned. Sub-byte bitstrings are TODO(bitstring).
-//! A `KIND_SUBBIN` view holds a parent term and an offset. GC moves the
-//! parent, so code must read the data pointer from the parent on every call.
+//! Sub-byte bitstrings are TODO(bitstring).
 
 use super::*;
 
@@ -13,8 +10,6 @@ pub(crate) fn bin_parts(t: u64) -> Option<(*const u8, usize)> {
     let header = unsafe { *p };
     match header & 0xff {
         KIND_BIN => Some((unsafe { p.add(1) } as *const u8, (header >> 8) as usize)),
-        // A view recomputes the data pointer from the parent TERM on every
-        // call. The parent moves under GC, so the pointer must never be cached.
         KIND_SUBBIN => {
             let parent = unsafe { *p.add(1) };
             let off = unsafe { *p.add(2) } as usize;
@@ -40,31 +35,23 @@ pub(crate) fn bin_bytes(t: u64) -> &'static [u8] {
     }
 }
 
-/// Allocate an uninitialized binary of `bytes` in the nursery. The padding in
-/// the last data word is zero, so word-granular copies stay deterministic.
-/// This function can GC. The caller must root every live term first.
 pub(crate) fn alloc_bin(ctx: &mut ProcCtx, bytes: usize) -> *mut u64 {
     let words = 1 + (bytes + 7) / 8;
     let p = alloc_nursery(ctx, words);
     unsafe {
         *p = ((bytes as u64) << 8) | KIND_BIN;
         if bytes % 8 != 0 {
-            // Zero only the padding of the final data word, never the header.
             *p.add(words - 1) = 0;
         }
     }
     p
 }
 
-/// Codegen entry: allocate a zero-padded binary. The construction writers
-/// fill it. This function can GC. The caller must root all live terms first.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_alloc(ctx: *mut ProcCtx, nbytes: u64) -> u64 {
     alloc_bin(unsafe { &mut *ctx }, nbytes as usize) as u64
 }
 
-/// Raise-path construction: an eternal (malloc) binary. It is registered so
-/// that major collections keep it alive. It never moves, so it needs no root.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_alloc_eternal(ctx: *mut ProcCtx, nbytes: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -81,9 +68,6 @@ pub extern "C" fn mana_rt_bin_alloc_eternal(ctx: *mut ProcCtx, nbytes: u64) -> u
     p as u64
 }
 
-/// Pattern preflight. If `at_least` = 0, the check is: `t` is a binary of
-/// exactly `n` bytes. If `at_least` = 1, the check is: `t` is a binary of
-/// at least `n` bytes.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_len_check(t: u64, n: u64, at_least: u64) -> u64 {
     match bin_parts(t) {
@@ -98,10 +82,6 @@ pub extern "C" fn mana_rt_bin_len_check(t: u64, n: u64, at_least: u64) -> u64 {
     }
 }
 
-/// Pattern extraction of an integer segment. Flags: bit0 is little-endian,
-/// bit1 is signed. An out-of-bounds offset or a non-binary returns the
-/// sentinel. The sentinel means pattern-match failure, NOT an exception.
-/// This function does not allocate.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_read_int(bin: u64, off: u64, nbytes: u64, flags: u64) -> u64 {
     let Some((p, len)) = bin_parts(bin) else {
@@ -112,7 +92,6 @@ pub extern "C" fn mana_rt_bin_read_int(bin: u64, off: u64, nbytes: u64, flags: u
         return EXC_SENTINEL;
     }
     if nbytes > 8 {
-        // Dynamic sizes beyond 64 bits need bignums, so the match fails.
         // TODO(bignum-segments): BEAM succeeds here.
         return EXC_SENTINEL;
     }
@@ -138,8 +117,6 @@ pub extern "C" fn mana_rt_bin_read_int(bin: u64, off: u64, nbytes: u64, flags: u
     } else {
         v as i64
     };
-    // Small ints hold 61 bits. A 64-bit segment with a larger value needs a
-    // bignum, and the runtime does not have one here.
     if nbytes >= 8 && (sv >> 60 != 0 && sv >> 60 != -1) {
         eprintln!(
             "mana: TODO(bignum-segments): 64-bit binary segment value out of small-int range"
@@ -149,8 +126,6 @@ pub extern "C" fn mana_rt_bin_read_int(bin: u64, off: u64, nbytes: u64, flags: u
     ((sv << 3) as u64) | TAG_SMALL
 }
 
-/// Pattern extraction of a utf8 segment: decode one code point at `off`.
-/// On failure, the result is -1. Otherwise it is (width_bytes << 32) | code_point.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_read_utf8(bin: u64, off: u64) -> i64 {
     let Some((p, len)) = bin_parts(bin) else {
@@ -180,8 +155,6 @@ pub extern "C" fn mana_rt_bin_read_utf8(bin: u64, off: u64) -> i64 {
     }
 }
 
-/// Construction: the utf8 width of a code point term. A result of 0 means
-/// that the code point is invalid, and the caller raises badarg.
 #[no_mangle]
 pub extern "C" fn mana_rt_utf8_width(cp: u64) -> u64 {
     if cp & TAG_MASK != TAG_SMALL {
@@ -194,8 +167,6 @@ pub extern "C" fn mana_rt_utf8_width(cp: u64) -> u64 {
         .unwrap_or(0)
 }
 
-/// Construction writer: encode a code point as utf8. The result is the number
-/// of bytes written. mana_rt_utf8_width already checked the width.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_write_utf8(bin: u64, off: u64, cp: u64) -> u64 {
     let c = char::from_u32((cp as i64 >> 3) as u32).unwrap();
@@ -208,11 +179,6 @@ pub extern "C" fn mana_rt_bin_write_utf8(bin: u64, off: u64, cp: u64) -> u64 {
     s.len() as u64
 }
 
-/// Pattern extraction of a binary segment. `len < 0` means the whole rest.
-/// The sentinel means match failure. Small slices copy their bytes. This is
-/// the heap-binary heuristic of BEAM: a copy is cheap and does not pin the
-/// parent. Larger slices become zero-copy KIND_SUBBIN views over the ROOT
-/// binary. A slice of a view folds the offsets, so views never chain.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_slice(ctx: *mut ProcCtx, bin: u64, off: u64, len: i64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -262,7 +228,6 @@ pub extern "C" fn mana_rt_bin_slice(ctx: *mut ProcCtx, bin: u64, off: u64, len: 
     vp as u64
 }
 
-/// Construction writer: copy constant segment bytes from a static array.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_write_bytes(bin: u64, off: u64, ptr: *const u8, len: u64) {
     let (p, _) = bin_parts(bin).unwrap();
@@ -271,9 +236,6 @@ pub extern "C" fn mana_rt_bin_write_bytes(bin: u64, off: u64, ptr: *const u8, le
     }
 }
 
-/// Pattern check: the bytes at `off` must equal a constant array. The result
-/// is 0 for a non-binary, an out-of-bounds offset, or a mismatch. This
-/// function does not allocate.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_match_bytes(bin: u64, off: u64, ptr: *const u8, len: u64) -> u64 {
     let Some((p, total)) = bin_parts(bin) else {
@@ -288,9 +250,6 @@ pub extern "C" fn mana_rt_bin_match_bytes(bin: u64, off: u64, ptr: *const u8, le
     (a == b) as u64
 }
 
-/// Construction writer: store an integer segment. The value is truncated,
-/// like BEAM. This function does not allocate. If the value is not an
-/// integer, it raises badarg.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_write_int(
     ctx: *mut ProcCtx,
@@ -301,11 +260,9 @@ pub extern "C" fn mana_rt_bin_write_int(
     little: u64,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    // BEAM truncates integer segments to the low bits. This includes bignums.
     let v: u64 = if val & TAG_MASK == TAG_SMALL {
         (val as i64 >> 3) as u64
     } else if let Some((neg, mag)) = bignum_parts(val) {
-        // The low 64 bits, in two's complement for negatives (nbytes <= 8).
         let lo = mag[0];
         if neg {
             lo.wrapping_neg()
@@ -327,10 +284,6 @@ pub extern "C" fn mana_rt_bin_write_int(
     0
 }
 
-/// Construction writer: splice a binary. `len < 0` copies all of `src`. A
-/// non-negative `len` copies the first `len` bytes. If `src` is shorter, the
-/// function raises badarg, like the fixed-size binary segments of BEAM. This
-/// function does not allocate.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_write_bin(
     ctx: *mut ProcCtx,
@@ -357,7 +310,6 @@ pub extern "C" fn mana_rt_bin_write_bin(
     0
 }
 
-/// erlang:byte_size/1 (raising convention).
 #[no_mangle]
 pub extern "C" fn mana_rt_byte_size(ctx: *mut ProcCtx, t: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -367,7 +319,6 @@ pub extern "C" fn mana_rt_byte_size(ctx: *mut ProcCtx, t: u64) -> u64 {
     }
 }
 
-/// erlang:binary_part/3. A negative length reaches backwards, like BEAM.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_part(ctx: *mut ProcCtx, bin: u64, pos: u64, len: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -393,11 +344,9 @@ pub extern "C" fn mana_rt_binary_part(ctx: *mut ProcCtx, bin: u64, pos: u64, len
     v
 }
 
-/// erlang:list_to_tuple/1.
 #[no_mangle]
 pub extern "C" fn mana_rt_list_to_tuple(ctx: *mut ProcCtx, l: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    // The first pass counts the cells and checks that the list is proper.
     let mut n = 0usize;
     let mut cur = l;
     while cur != NIL {
@@ -425,7 +374,6 @@ pub extern "C" fn mana_rt_list_to_tuple(ctx: *mut ProcCtx, l: u64) -> u64 {
     t as u64
 }
 
-/// erlang:tuple_to_list/1.
 #[no_mangle]
 pub extern "C" fn mana_rt_tuple_to_list(ctx: *mut ProcCtx, t: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -452,7 +400,6 @@ pub extern "C" fn mana_rt_tuple_to_list(ctx: *mut ProcCtx, t: u64) -> u64 {
     fr[3]
 }
 
-/// erlang:split_binary/2. The result is {Prefix, Suffix}.
 #[no_mangle]
 pub extern "C" fn mana_rt_split_binary(ctx: *mut ProcCtx, bin: u64, pos: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -482,7 +429,6 @@ pub extern "C" fn mana_rt_split_binary(ctx: *mut ProcCtx, bin: u64, pos: u64) ->
     t as u64
 }
 
-/// erlang:binary_to_list/1.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_to_list(ctx: *mut ProcCtx, bin: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -506,8 +452,6 @@ pub extern "C" fn mana_rt_binary_to_list(ctx: *mut ProcCtx, bin: u64) -> u64 {
     fr[3]
 }
 
-/// Flatten an iolist into `out`. An iolist is a nested list of bytes and
-/// binaries. A binary tail is allowed. Err means badarg.
 pub(crate) fn iolist_flatten(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
     if let Some((p, n)) = bin_parts(t) {
         out.extend_from_slice(unsafe { std::slice::from_raw_parts(p, n) });
@@ -519,7 +463,6 @@ pub(crate) fn iolist_flatten(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
             return Ok(());
         }
         if cur & TAG_MASK != TAG_CONS {
-            // A binary tail ends an iolist.
             if bin_parts(cur).is_some() {
                 return iolist_flatten(cur, out);
             }
@@ -541,7 +484,6 @@ pub(crate) fn iolist_flatten(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
 }
 
 pub(crate) fn bytes_to_new_bin(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
-    // The bytes are already outside the heap, so there is nothing to root.
     let p = alloc_bin(ctx, bytes.len());
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(1) as *mut u8, bytes.len());
@@ -549,7 +491,6 @@ pub(crate) fn bytes_to_new_bin(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     p as u64
 }
 
-/// erlang:list_to_binary/1. It accepts iolists, like BEAM.
 #[no_mangle]
 pub extern "C" fn mana_rt_list_to_binary(ctx: *mut ProcCtx, l: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -563,7 +504,6 @@ pub extern "C" fn mana_rt_list_to_binary(ctx: *mut ProcCtx, l: u64) -> u64 {
     }
 }
 
-/// erlang:iolist_to_binary/1. It also accepts a bare binary.
 #[no_mangle]
 pub extern "C" fn mana_rt_iolist_to_binary(ctx: *mut ProcCtx, t: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -574,9 +514,6 @@ pub extern "C" fn mana_rt_iolist_to_binary(ctx: *mut ProcCtx, t: u64) -> u64 {
     }
 }
 
-/// Patterns: a binary, or a non-empty list of binaries. In this runtime,
-/// compile_pattern is the identity. The result holds byte vectors for the
-/// search.
 pub(crate) fn pattern_bins(pat: u64) -> Result<Vec<&'static [u8]>, ()> {
     if bin_parts(pat).is_some() {
         return Ok(vec![bin_bytes(pat)]);
@@ -601,12 +538,7 @@ pub(crate) fn pattern_bins(pat: u64) -> Result<Vec<&'static [u8]>, ()> {
     Ok(out)
 }
 
-/// Leftmost match at or after `from`. The longest pattern wins ties. This is
-/// the binary:match rule of BEAM.
 pub(crate) fn bin_search(hay: &[u8], pats: &[&[u8]], from: usize) -> Option<(usize, usize)> {
-    // Single pattern: scan for its first byte, then do one slice compare.
-    // The old per-position starts_with loop was ~15% of a Phoenix request
-    // across binary:split/match on header lines.
     if let [p] = pats {
         if p.is_empty() {
             return None;
@@ -638,7 +570,6 @@ pub(crate) fn bin_search(hay: &[u8], pats: &[&[u8]], from: usize) -> Option<(usi
     None
 }
 
-/// binary:split/2,3. The opts term is nil or a list of global/trim/trim_all.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -664,10 +595,6 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
         }
         cur = unsafe { *p.add(1) };
     }
-    // The search runs over the live bytes and records part RANGES. No
-    // allocation happens before the result is built. The parts then become
-    // zero-copy views of the subject via bin_slice. BEAM also returns
-    // sub-binaries here. A split copies nothing but its list cells.
     let hay: &[u8] = bin_bytes(bin);
     let mut parts: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
@@ -691,8 +618,6 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
             parts.pop();
         }
     }
-    // Build the result list back to front. The subject, the partial list,
-    // and the fresh part stay rooted across each allocation.
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, bin, NIL, 0];
     fr[0] = saved;
@@ -711,8 +636,6 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
     fr[3]
 }
 
-/// binary:match/2,3 and binary:matches/2,3. Mode 0 returns {S,L} or nomatch.
-/// Mode 1 returns a list.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_match(ctx: *mut ProcCtx, bin: u64, pat: u64, mode: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -764,7 +687,6 @@ pub extern "C" fn mana_rt_binary_match(ctx: *mut ProcCtx, bin: u64, pat: u64, mo
     fr[2]
 }
 
-/// binary:copy/2. binary:copy/1 passes n = 1.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_copy(ctx: *mut ProcCtx, bin: u64, n: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -776,8 +698,6 @@ pub extern "C" fn mana_rt_binary_copy(ctx: *mut ProcCtx, bin: u64, n: u64) -> u6
     bytes_to_new_bin(ctx, &bytes)
 }
 
-/// binary:at/2. The pos argument is a term. If `last` != 0, the result is the
-/// last byte (binary:last/1) and pos is ignored.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_at(ctx: *mut ProcCtx, bin: u64, pos: u64, last: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -802,7 +722,6 @@ pub extern "C" fn mana_rt_binary_at(ctx: *mut ProcCtx, bin: u64, pos: u64, last:
     ((b as u64) << 3) | TAG_SMALL
 }
 
-/// binary:encode_unsigned/1,2. If `little` != 0, the result is little-endian.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_encode_unsigned(ctx: *mut ProcCtx, n: u64, little: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -825,14 +744,12 @@ pub extern "C" fn mana_rt_binary_encode_unsigned(ctx: *mut ProcCtx, n: u64, litt
     bytes_to_new_bin(ctx, &bytes)
 }
 
-/// binary:decode_unsigned/1,2.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_decode_unsigned(ctx: *mut ProcCtx, bin: u64, little: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if bin_parts(bin).is_none() {
         return raise_badarg(ctx);
     }
-    // `little` is 0 (the /1 default) or the endianness atom from /2.
     let is_little = little & TAG_MASK == TAG_ATOM && atom_bytes(little) == b"little";
     let bytes = bin_bytes(bin).to_vec();
     let le: Vec<u8> = if is_little {
@@ -844,8 +761,6 @@ pub extern "C" fn mana_rt_binary_decode_unsigned(ctx: *mut ProcCtx, bin: u64, li
     make_int_mag(ctx, false, &mag)
 }
 
-/// binary:longest_common_prefix/1. If `suffix` != 0, the function computes
-/// binary:longest_common_suffix/1 instead.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_lcp(ctx: *mut ProcCtx, list: u64, suffix: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };

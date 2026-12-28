@@ -22,10 +22,6 @@ defmodule Mana.Boot do
   can run the same module.
   """
 
-  # Never started: runtime-cut, BEAM-infra, and build-tool applications.
-  # Their code is native (cut modules) or has no meaning without the BEAM.
-  # phoenix_live_reload and file_system are dev watchers over source files.
-  # A native binary has no source and nothing to reload.
   @skip ~w(kernel stdlib elixir logger crypto ssl sasl compiler
            runtime_tools inets os_mon public_key asn1 mix iex ex_unit eex
            phoenix_live_reload file_system)a
@@ -81,9 +77,7 @@ defmodule Mana.Boot do
         end
       end
 
-    # Real per-app dirs for code:lib_dir/priv_dir (Plug.Static resolves
-    # priv/static through them). These are build-machine paths, like the lib
-    # dir of a release. TODO(embed-priv): embed static assets into the binary.
+    # TODO(embed-priv): embed static assets into the binary.
     dir_calls =
       for a <- order ++ env_only, dir = app_dir(a), dir != nil do
         quote do
@@ -161,9 +155,6 @@ defmodule Mana.Boot do
     end
   end
 
-  # config/runtime.exs → quoted body for the generated runtime_config/0.
-  # `import Config` statements are removed (config/2,3 and config_env/0
-  # resolve to the locals of the generated module). import_config is rejected.
   defp runtime_config_body do
     path = Path.join([Path.dirname(Mix.Project.project_file()), "config", "runtime.exs"])
 
@@ -197,11 +188,6 @@ defmodule Mana.Boot do
   defp config_import?({:import, _, [{:__aliases__, _, [:Config]} | _]}), do: true
   defp config_import?(_), do: false
 
-  # Dependencies-first application order: post-order DFS over the
-  # `applications:` lists of the `.app` specs. Skip-listed apps are never
-  # STARTED but their env is still baked (compiled code reads, for example,
-  # the :truncate key of :logger). Build tools are the exception. They never
-  # ship.
   @no_env ~w(mix iex ex_unit eex)a
 
   defp closure(root) do
@@ -225,8 +211,6 @@ defmodule Mana.Boot do
         {order, MapSet.put(seen, app)}
 
       not loadable?(app) ->
-        # Not a real application, or not present in this build. The closed
-        # world compiles only what reachability pulls in any case.
         {order, MapSet.put(seen, app)}
 
       true ->
@@ -262,10 +246,6 @@ defmodule Mana.Boot do
       )
   end
 
-  # Dev-config features that build tools back cannot exist in a native
-  # binary. There is no Mix and nothing to reload. A BEAM release built with
-  # dev config also crashes on these keys. Scrub them loudly instead of a
-  # crash at boot.
   @dev_only [:code_reloader, :live_reload, :watchers]
 
   defp scrub(app, key, value) when is_list(value) do

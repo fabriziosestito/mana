@@ -1,10 +1,7 @@
-//! Lexer for the Core Erlang text that `erlc +to_core` prints.
-
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
-    // keywords
     Module,
     Attributes,
     Fun,
@@ -23,30 +20,26 @@ pub enum Tok {
     Catch,
     Receive,
     After,
-    // literals and names
     Int(i64),
-    /// An integer literal outside the 61-bit small range, as decimal digits.
-    /// erlc folds long string constants into single wide bitstring segments.
     BigInt(String),
     Float(f64),
     Atom(String),
     Var(String),
     Str(String),
     Char(i64),
-    // punctuation
     LParen,
     RParen,
     LBrace,
     RBrace,
     LBracket,
     RBracket,
-    BinOpen,    // #{
-    BinClose,   // }#
-    SegOpen,    // #<
-    MapOpen,    // ~{
-    MapClose,   // }~
-    Assoc,      // =>
-    ExactAssoc, // :=
+    BinOpen,
+    BinClose,
+    SegOpen,
+    MapOpen,
+    MapClose,
+    Assoc,
+    ExactAssoc,
     Lt,
     Gt,
     Comma,
@@ -54,8 +47,8 @@ pub enum Tok {
     Bar,
     Slash,
     Colon,
-    Arrow,   // ->
-    AnnoBar, // -|
+    Arrow,
+    AnnoBar,
     Eof,
 }
 
@@ -244,7 +237,6 @@ impl<'a> Lexer<'a> {
         while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
             self.bump();
         }
-        // A float is digits '.' digits, with an optional exponent.
         let is_float = self.peek() == Some(b'.')
             && matches!(self.src.get(self.pos + 1), Some(c) if c.is_ascii_digit());
         if is_float {
@@ -268,9 +260,6 @@ impl<'a> Lexer<'a> {
             return Ok(Tok::Float(if negative { -v } else { v }));
         }
         let text = String::from_utf8_lossy(&self.src[start..self.pos]);
-        // Small integers are 61-bit tagged (-2^60 ..= 2^60-1). A value outside
-        // this range is a big literal even when it fits i64. An i64 cutoff
-        // let literals in [2^60, 2^63) wrap silently at codegen.
         const SMALL_MAX: i64 = (1 << 60) - 1;
         const SMALL_MIN: i64 = -(1 << 60);
         match text.parse::<i64>() {
@@ -348,7 +337,6 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// Tokenizes the whole input before the parser starts.
 pub fn tokenize(src: &str) -> LexResult<Vec<(Tok, usize)>> {
     let mut lx = Lexer::new(src);
     let mut out = Vec::new();

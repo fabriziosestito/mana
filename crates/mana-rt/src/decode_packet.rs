@@ -1,8 +1,3 @@
-//! erlang:decode_packet/3 for the http_bin and httph_bin packet types only.
-//! The HTTP/1 parser of Bandit uses these types. Each call is stateless. The
-//! result shapes match the erts packet_parser. The Conf.DecodePacket
-//! conformance program checks every shape against BEAM.
-
 use super::*;
 
 /// The known-header table of erts. Each entry holds the atom text. The
@@ -66,9 +61,6 @@ pub(crate) const HTTP_FIELDS: &[&str] = &[
 pub(crate) const HTTP_METHODS: &[&str] =
     &["OPTIONS", "GET", "HEAD", "POST", "PUT", "DELETE", "TRACE"];
 
-/// Convert a header name to canonical case the way erts does. The function
-/// capitalizes the first letter of every dash-separated token. It lowercases
-/// the other letters.
 pub(crate) fn canonical_field(name: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(name.len());
     let mut start_of_token = true;
@@ -100,10 +92,6 @@ pub extern "C" fn mana_rt_decode_packet(ctx: *mut ProcCtx, ty: u64, bin: u64, _o
         return raise_badarg(ctx);
     };
     let bytes: Vec<u8> = unsafe { std::slice::from_raw_parts(bp, blen) }.to_vec();
-    // Root the input binary across the parse. dp_ok slices the REST out of
-    // the input. For a large tail, the slice is a view, not a copy. Bandit
-    // feeds a shorter buffer on every call. A copy of every rest made header
-    // parsing O(lines x buffer).
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, bin];
     fr[0] = saved;
@@ -126,10 +114,6 @@ pub(crate) fn dp_more(ctx: &mut ProcCtx) -> u64 {
     pair_term(ctx, b"more", atom_intern(b"undefined"))
 }
 
-/// Build {ok, Packet, Rest}. Packet stays rooted across the Rest allocation.
-/// `bin_slot` points at the GC-rooted original input term. `base` is the
-/// start of the scratch copy. Rest becomes a slice of the ORIGINAL binary.
-/// For a large tail, the slice is a zero-copy view.
 pub(crate) fn dp_ok(
     ctx: &mut ProcCtx,
     packet: u64,
@@ -170,13 +154,10 @@ pub(crate) fn dp_http_error(
     rest: &[u8],
 ) -> u64 {
     let lb = bytes_to_new_bin(ctx, line);
-    let err = pair_term(ctx, b"http_error", lb); // pair_term roots lb internally
+    let err = pair_term(ctx, b"http_error", lb);
     dp_ok(ctx, err, bin_slot, base, rest)
 }
 
-/// Take one line, up to and including \r\n or \n. The function returns
-/// (line_without terminator, rest_index). If the line is incomplete, it
-/// returns None.
 pub(crate) fn dp_line(bytes: &[u8]) -> Option<(&[u8], usize)> {
     let nl = bytes.iter().position(|&b| b == b'\n')?;
     let line = if nl > 0 && bytes[nl - 1] == b'\r' {
@@ -201,7 +182,6 @@ pub(crate) fn dp_http(
     if line.starts_with(b"HTTP/") {
         return dp_response(ctx, bin_slot, base, line, full_line, rest);
     }
-    // Request line: METHOD SP URI [SP HTTP/x.y]
     let mut parts = line.splitn(3, |&b| b == b' ');
     let method = parts.next().unwrap_or(b"");
     let Some(uri) = parts.next() else {
@@ -372,8 +352,6 @@ pub(crate) fn dp_uri(ctx: &mut ProcCtx, uri: &[u8]) -> u64 {
         let p = bytes_to_new_bin(ctx, uri);
         return pair_term(ctx, b"abs_path", p);
     }
-    // Any other URI form, for example the token of an unknown method, is the
-    // bare binary.
     bytes_to_new_bin(ctx, uri)
 }
 
@@ -439,8 +417,6 @@ pub(crate) fn dp_httph(
         bytes_to_new_bin(ctx, &canon)
     };
     fr[3] = bytes_to_new_bin(ctx, &value);
-    // The 4th element is the field name as received, in the original case
-    // (OTP 26+).
     let orig = bytes_to_new_bin(ctx, name);
     let mut fr2 = [0u64, 1, orig];
     fr2[0] = ctx.roots_head;

@@ -1,21 +1,9 @@
-//! Term representation and the shared runtime tables. This module holds the
-//! tag and kind constants, the heap and stack size constants, the raw memory
-//! primitives, the atom table, and the term helpers for order and numbers.
-//! The tag and kind bit patterns are the ABI contract with the compiler.
-//! They must match mana-codegen bit for bit.
-
 use super::*;
 
-// The tags, kinds, ProcCtx offsets, and opcodes are the compiler contract.
-// They live once, in the `mana-abi` crate.
 pub use mana_abi::*;
 
-pub(crate) const NURSERY_WORDS: usize = 16 * 1024; // 128 KiB
+pub(crate) const NURSERY_WORDS: usize = 16 * 1024;
 
-/// MANA_NURSERY_WORDS overrides the initial nursery size AND pins it.
-/// Adaptive growth is then disabled. This is a GC-stress knob that finds
-/// rooting bugs: a tiny nursery makes every allocation path meet constant
-/// minor collections.
 pub(crate) fn nursery_words_override() -> Option<usize> {
     std::env::var("MANA_NURSERY_WORDS").ok()?.parse().ok()
 }
@@ -37,8 +25,6 @@ pub(crate) const STACK_BYTES: usize = 256 * 1024 * 1024; // TODO(stacks): make t
 pub(crate) const ROOT_STACK_BYTES: usize = 512 * 1024 * 1024;
 
 pub(crate) const REDUCTIONS_PER_SLICE: i64 = 4000;
-
-// Memory primitives
 
 pub(crate) struct Chunk {
     pub(crate) start: *mut u64,
@@ -71,7 +57,7 @@ pub(crate) fn payload_words(header: u64) -> usize {
         KIND_FUN => 1 + (header >> 16) as usize,
         KIND_MAP => 2 * (header >> 8) as usize,
         KIND_BIN => ((header >> 8) as usize + 7) / 8,
-        KIND_SUBBIN => 2, // parent term and byte offset. The length lives in the header.
+        KIND_SUBBIN => 2,
         KIND_BIGNUM => (header >> 9) as usize,
         _ => 0,
     }
@@ -85,15 +71,13 @@ pub(crate) fn pid_id(t: u64) -> Option<usize> {
     (t & 0xF == PID_TAG4).then_some((t >> 4) as usize)
 }
 
-/// Well-known atom terms that the generated main registers at start. The
-/// runtime reads them here instead of a table lookup on every use.
 #[derive(Default)]
 pub(crate) struct KnownAtoms {
     pub(crate) normal: u64,
     pub(crate) killed: u64,
     pub(crate) kill: u64,
-    pub(crate) exit_up: u64, // 'EXIT'
-    pub(crate) down_up: u64, // 'DOWN'
+    pub(crate) exit_up: u64,
+    pub(crate) down_up: u64,
     pub(crate) process: u64,
     pub(crate) noproc: u64,
     pub(crate) true_a: u64,
@@ -117,7 +101,6 @@ pub(crate) fn known() -> &'static KnownAtoms {
     KNOWN.get().expect("atom table not registered")
 }
 
-/// The generated main calls this function before mana_rt_run.
 #[no_mangle]
 pub extern "C" fn mana_rt_register_atoms(
     normal: u64,
@@ -178,8 +161,6 @@ pub(crate) fn atom_exists(name: &[u8]) -> bool {
     atom_table_lock().read().unwrap().contains_key(name)
 }
 
-// Term order, equality, list and tuple helpers
-
 pub(crate) fn atom_bytes(t: u64) -> &'static [u8] {
     unsafe {
         let p = (t & !TAG_MASK) as *const u64;
@@ -188,8 +169,6 @@ pub(crate) fn atom_bytes(t: u64) -> &'static [u8] {
     }
 }
 
-/// Erlang type rank: number < atom < ref < fun < pid < tuple < map < nil
-/// < list < bitstring.
 pub(crate) fn type_rank(t: u64) -> u8 {
     match t & TAG_MASK {
         TAG_SMALL => 0,
@@ -200,7 +179,7 @@ pub(crate) fn type_rank(t: u64) -> u8 {
             if t & 0xF == PID_TAG4 {
                 4
             } else {
-                2 // ref
+                2
             }
         }
         TAG_BOXED => {
@@ -210,8 +189,8 @@ pub(crate) fn type_rank(t: u64) -> u8 {
                 KIND_FUN => 3,
                 KIND_MAP => 6,
                 KIND_BIN | KIND_SUBBIN => 9,
-                KIND_BIGNUM => 0, // numbers
-                _ => 5,           // tuple
+                KIND_BIGNUM => 0,
+                _ => 5,
             }
         }
         _ => 10,
@@ -229,9 +208,6 @@ pub(crate) fn num_val(t: u64) -> f64 {
     f64::from_bits(unsafe { *(t as *const u64).add(1) })
 }
 
-/// Raise-site notifier (MANA_DEBUG_RAISE). It names the function that
-/// raised and prints the reason term. This is the debugging stand-in for
-/// stacktraces.
 #[no_mangle]
 pub extern "C" fn mana_rt_note_raise(msg: *const u8, len: u64, reason: u64) {
     if std::env::var_os("MANA_DEBUG_RAISE").is_some() {
@@ -242,7 +218,6 @@ pub extern "C" fn mana_rt_note_raise(msg: *const u8, len: u64, reason: u64) {
     }
 }
 
-/// Inline badarg raise notifier (MANA_DEBUG_BADARG).
 #[no_mangle]
 pub extern "C" fn mana_rt_note_badarg(msg: *const u8, len: u64) {
     if std::env::var_os("MANA_DEBUG_BADARG").is_some() {
@@ -251,7 +226,6 @@ pub extern "C" fn mana_rt_note_badarg(msg: *const u8, len: u64) {
     }
 }
 
-/// The program called a stubbed function for an unsupported construct.
 #[no_mangle]
 pub extern "C" fn mana_rt_unsupported(msg: *const u8, len: u64) -> ! {
     let m = unsafe { std::slice::from_raw_parts(msg, len as usize) };
@@ -262,8 +236,6 @@ pub extern "C" fn mana_rt_unsupported(msg: *const u8, len: u64) -> ! {
     std::process::exit(1)
 }
 
-/// Sets exc and returns the sentinel. This is the raising-BIF convention:
-/// codegen treats these helpers exactly like may-raise calls.
 pub(crate) fn raise_badarg(ctx: &mut ProcCtx) -> u64 {
     if std::env::var_os("MANA_DEBUG_BADARG").is_some() {
         eprintln!(
@@ -280,8 +252,6 @@ pub(crate) fn atom_error() -> u64 {
     known().error_a
 }
 
-/// Allocates in the nursery of this scheduler. If the nursery is full, it
-/// takes the slow path.
 pub(crate) fn alloc_nursery(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
     unsafe {
         if ctx.heap_top.add(words) <= ctx.heap_end {
@@ -294,8 +264,6 @@ pub(crate) fn alloc_nursery(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
     }
 }
 
-/// Well-known atoms by name. The generated main registers them with the
-/// rest.
 pub(crate) fn atom_by_name(name: &str) -> u64 {
     let k = known();
     match name {
@@ -326,7 +294,6 @@ pub(crate) fn atom_table_lock() -> &'static AtomTable {
             let stop = &raw const __stop_mana_atoms;
             let n = (stop as usize - start as usize) / 8;
             for i in 0..n {
-                // Each entry is a raw pointer to an atom struct.
                 let p = *start.add(i);
                 if p != 0 {
                     let atom = p | TAG_ATOM;
@@ -338,15 +305,10 @@ pub(crate) fn atom_table_lock() -> &'static AtomTable {
     })
 }
 
-/// Looks up an existing atom by its name bytes.
 pub(crate) fn atom_lookup(bytes: &[u8]) -> Option<u64> {
     atom_table_lock().read().unwrap().get(bytes).copied()
 }
 
-/// Gets an atom, or mints it. A minted atom is an eternal {len, bytes}
-/// struct in the SAME table, so pointer identity (raw =:=) holds for the
-/// whole program. This gives BEAM parity for list_to_atom/binary_to_atom.
-/// The table can grow at runtime but never shrinks. BEAM does the same.
 pub(crate) fn atom_intern(bytes: &[u8]) -> u64 {
     if let Some(a) = atom_lookup(bytes) {
         return a;
@@ -370,9 +332,6 @@ pub(crate) fn atom_intern(bytes: &[u8]) -> u64 {
     atom
 }
 
-/// Finds any atom compiled into the program, by name. The closed-world
-/// table is complete. A miss means that the runtime tried to mint a new
-/// atom.
 pub(crate) fn find_atom(name: &str) -> Option<u64> {
     atom_lookup(name.as_bytes())
 }

@@ -20,10 +20,6 @@ use serde_json::Value;
 
 #[no_mangle]
 pub extern "C" fn mana_json_native_encode_1(ctx: *mut ProcCtx, term: u64) -> u64 {
-    // The walk writes the term straight into a byte buffer. There is no
-    // serde_json::Value tree and no second serialization pass. The walk is
-    // read-only over the process heap. No mana allocation happens until the
-    // result is built below.
     let mut out = Vec::new();
     if let Err(reason) = encode_term(Term(term), &mut out) {
         return build_error(ctx, reason);
@@ -37,9 +33,6 @@ pub extern "C" fn mana_json_native_encode_1(ctx: *mut ProcCtx, term: u64) -> u64
 
 #[no_mangle]
 pub extern "C" fn mana_json_native_decode_1(ctx: *mut ProcCtx, input: u64) -> u64 {
-    // The slice borrows the process heap. serde parses into a Value on the
-    // Rust heap with no mana allocation. The borrow stays valid until the
-    // result build starts.
     let bytes = match Term(input).binary_bytes() {
         Some(b) => b,
         None => return build_error(ctx, b"badarg"),
@@ -62,9 +55,6 @@ fn build_error(ctx: *mut ProcCtx, reason: &[u8]) -> u64 {
     let t = env.tuple(&[err, r]);
     env.get(t)
 }
-
-// Term -> JSON bytes. The walk is read-only. It makes no mana allocation and
-// no Value tree.
 
 fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     if t.is_nil() {
@@ -138,7 +128,6 @@ fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     Err(b"unsupported")
 }
 
-/// Write any integer term as its decimal digits. Bignums stay exact.
 fn write_int(t: Term, out: &mut Vec<u8>) {
     let mut buf = [0u8; 64];
     let n = t.int_decimal(&mut buf).unwrap();
@@ -151,9 +140,6 @@ fn write_int(t: Term, out: &mut Vec<u8>) {
     }
 }
 
-/// Write a map key as a JSON string. A key must be an atom, a binary, or an
-/// integer. An integer key becomes its decimal digits as a string. Any other
-/// key is a bad key.
 fn write_key(k: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     if k.is_atom() {
         write_json_string(k.atom_name(), out);
@@ -169,9 +155,6 @@ fn write_key(k: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     Ok(())
 }
 
-/// Write a JSON string for arbitrary bytes. Valid UTF-8 is escaped in place.
-/// Invalid UTF-8 sequences are replaced with U+FFFD. This replacement is
-/// lossy.
 fn write_json_string(bytes: &[u8], out: &mut Vec<u8>) {
     match std::str::from_utf8(bytes) {
         Ok(s) => escape_str(s.as_bytes(), out),
@@ -182,10 +165,6 @@ fn write_json_string(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// The default string escaping of serde_json. The function escapes `"`, `\`,
-/// and the C0 control characters. It uses the short escapes \b \t \n \f \r
-/// where they exist, and \u00XX otherwise. Non-ASCII bytes and `/` pass
-/// through without an escape.
 fn escape_str(bytes: &[u8], out: &mut Vec<u8>) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'"');
@@ -223,16 +202,12 @@ fn value_to_term(env: &mut Env, v: &Value) -> H {
         Value::Bool(true) => env.atom(b"true"),
         Value::Bool(false) => env.atom(b"false"),
         Value::Number(n) => {
-            // With arbitrary_precision, the number literal is available as a
-            // string.
             let s = n.as_str();
             if s.bytes().any(|c| c == b'.' || c == b'e' || c == b'E') {
                 env.float(s.parse::<f64>().unwrap_or(0.0))
             } else if let Ok(i) = s.parse::<i64>() {
                 env.int(i)
             } else {
-                // The integer is out of the i64 range. A float is the
-                // fallback. The other paths are lossy and cannot round-trip.
                 env.float(s.parse::<f64>().unwrap_or(0.0))
             }
         }

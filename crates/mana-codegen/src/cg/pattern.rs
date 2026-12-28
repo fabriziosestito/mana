@@ -1,16 +1,6 @@
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// Emits tests for `pat` against `val`. On a mismatch, the code branches
-    /// to `fail`.
-    ///
-    /// Patterns do not allocate, with one exception. Binary patterns with
-    /// binary-type segments build sub-binaries, and these are GC points.
-    /// Where a sub-pattern can allocate, the enclosing arm keeps its subject
-    /// in a frame slot. It derives the pointers again after the sub-match.
-    /// As a result, no stale SSA pointer is used across a collection. Effect
-    /// analysis frames the functions that hold such patterns. Bound variables
-    /// are already backed by slots.
     pub(crate) fn match_pattern(
         &self,
         f: FunctionValue<'ctx>,
@@ -26,9 +16,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.match_pattern(f, val, inner, scope, fail)
             }
             Pattern::Lit(l @ Literal::Big(_)) => {
-                // Interned big-literal terms have pointer identity. But a
-                // value that is equal under `==` can also arrive from another
-                // intern site. The comparison must be exact.
                 let expect = self.compile_literal(l)?;
                 let call = self
                     .builder
@@ -63,8 +50,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             Pattern::Binary(segs) => self.match_binary(f, val, segs, scope, fail),
             Pattern::Map(pairs) => {
-                // A map pattern only matches maps. This also holds for the
-                // empty `~{}~`, which requires no keys.
                 let is_map = self.kind_test(f, val, |s, header| {
                     let k = s
                         .builder
@@ -86,9 +71,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         Some(s) => self.reload(s)?,
                         None => val,
                     };
-                    // Immediate literal keys (atoms, small integers, nil) are
-                    // equal only to bit-identical terms. The code scans the
-                    // key words inline, with no runtime call.
                     let immediate_key = matches!(k, Expr::Lit(Literal::Atom(_) | Literal::Nil))
                         || matches!(k, Expr::Lit(Literal::Int(v)) if v.unsigned_abs() < (1 << 60));
                     let v = if immediate_key {
@@ -202,9 +184,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// If the sub-matches of this pattern contain a GC point, this function
-    /// spills the subject to a frame slot. The caller can then derive the
-    /// pointers again after each sub-match.
     pub(crate) fn pattern_subject_slot(
         &self,
         pat: &Pattern,
@@ -219,11 +198,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(Some(self.spill(val)?))
     }
 
-    /// Matches a bitstring pattern. The byte offset becomes a runtime value
-    /// after the first segment with a dynamic size or a utf8 type.
-    /// Binary-type segments allocate sub-binaries. The subject stays in a
-    /// frame slot across those segments (see match_pattern). Constant-size
-    /// integer literals compare against static byte arrays.
     pub(crate) fn match_binary(
         &self,
         f: FunctionValue<'ctx>,
@@ -265,27 +239,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .sum();
         let at_least = rest || !all_const;
         if !at_least && const_total_bits % 8 != 0 {
-            // Binaries are byte-aligned. An exact pattern with a total size
-            // that is not a multiple of 8 bits can never match.
             self.builder.build_unconditional_branch(fail).map_err(be)?;
             let dead = self.ctx.append_basic_block(f, "bm.dead");
             self.builder.position_at_end(dead);
             return Ok(());
         }
         let const_total: u64 = const_total_bits.div_ceil(8);
-        // Preflight: the is-binary test and the length check. For all-constant
-        // patterns the length check is exact. For dynamic patterns it is a
-        // lower bound, and each segment checks its bounds again. The tag
-        // test, the kind byte, and the length compare are inline, with no
-        // runtime call.
         let ok = self.kind_test(f, val, |s, header| {
             let k = s
                 .builder
                 .build_and(header, s.i64t.const_int(0xff, false), "bl.k")
                 .map_err(be)?;
-            // Kinds 5 (bin) and 13 (sub-binary view) differ only in bit 3.
-            // Both carry len<<8 in the header, so one length check serves
-            // both.
             let k2 = s
                 .builder
                 .build_or(k, s.i64t.const_int(8, false), "bl.k2")
@@ -317,11 +281,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.branch_test(f, ok, fail)?;
 
         let mut off: IntValue<'ctx> = self.i64t.const_zero();
-        // prefix_static is true while every previous segment had a static
-        // byte width. In that case the preflight (len >= const_total) already
-        // bounds-checks this segment. Constant and byte reads can then inline
-        // without a runtime call. static_bits tracks the exact bit offset
-        // while prefix_static holds.
         let mut prefix_static = true;
         let mut static_bits: u64 = 0;
         for (spec, seg) in specs.iter().zip(segs) {
@@ -343,9 +302,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             match &spec.kind {
                 SegKind::Int { size } => {
                     if let SegSize::Bits(s) = size {
-                        // A sub-byte unsigned big-endian read at a constant
-                        // bit offset. This is the nibble destructuring shape
-                        // in Code.Identifier.escape and similar functions.
                         if !prefix_static {
                             return Err(
                                 "TODO(bitstring): sub-byte segment after dynamic prefix".into()
@@ -410,9 +366,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         continue;
                     }
                     let nbytes = self.seg_bytes(f, size, scope, Some(fail))?;
-                    // Constant integer sub-patterns with constant sizes
-                    // compare as bytes. This covers the wide folded literals
-                    // from erlc.
                     if let (
                         SegSize::Bytes(n),
                         Pattern::Lit(l @ (Literal::Int(_) | Literal::Big(_))),
@@ -421,9 +374,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         if let Some(bytes) =
                             seg_const_bytes(&Expr::Lit(l.clone()), *n, spec.little)?
                         {
-                            // Short literals under a preflighted length use
-                            // inline byte loads and compares. The whitespace
-                            // trim pyramid runs about 20 of these per string.
                             if prefix_static && bytes.len() <= 16 {
                                 let base = self.bin_base_addr(f, subject)?;
                                 let bp = self
@@ -530,9 +480,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             "TODO(bignum-segments): binding integer segments over 64 bits".into(),
                         );
                     }
-                    // A 1-byte unsigned read under a preflighted length is an
-                    // inline load. This is the string-walk shape
-                    // <<h, rest::binary>>.
                     if prefix_static && matches!(size, SegSize::Bytes(1)) && !spec.signed {
                         let base = self.bin_base_addr(f, subject)?;
                         let bp = self
@@ -601,12 +548,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .map_err(be)?;
                 }
                 SegKind::Bin { size } => {
-                    // `rest::binary` after a static prefix is the string-walk
-                    // shape <<c, rest::binary>>. The code builds the zero-copy
-                    // view inline: 3 words, no runtime call, no byte copy. The
-                    // preflight already proved len >= off. The code allocates
-                    // first and then reads the subject again. The allocation
-                    // can run a GC that moves the subject.
                     if matches!(size, SegSize::All) && prefix_static && slot.is_some() {
                         let vp = self.alloc_words(3)?;
                         let subject = self.reload(slot.unwrap())?;
@@ -658,7 +599,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         continue;
                     }
                     let len: IntValue<'ctx> = match size {
-                        SegSize::All => self.i64t.const_int(u64::MAX, false), // -1
+                        SegSize::All => self.i64t.const_int(u64::MAX, false),
                         _ => self.seg_bytes(f, size, scope, Some(fail))?,
                     };
                     let call = self
@@ -733,7 +674,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 _ => prefix_static = false,
             }
         }
-        // Without a rest segment, the pattern must consume the binary exactly.
         if !rest && !all_const {
             let subject = match slot {
                 Some(s) => self.reload(s)?,
@@ -766,10 +706,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
-    /// Returns the byte count of a segment as a runtime value. Dynamic sizes
-    /// check that the size is a small integer and byte-aligned. In a pattern
-    /// (`fail` is set), a bad size is a match failure. In construction, a bad
-    /// size raises badarg.
     pub(crate) fn seg_bytes(
         &self,
         f: FunctionValue<'ctx>,

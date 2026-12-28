@@ -1,9 +1,4 @@
-//! The External Term Format for term_to_binary/binary_to_term.
-//!
-//! This module covers the data subset: smalls, atoms, nil, lists, tuples,
-//! maps, floats, and binaries. Byte lists encode as STRING_EXT, as on the
-//! BEAM. Pids, refs, and funs raise badarg (TODO(etf)). This encoder is
-//! also the planned wire format for mana_dist.
+//! Pids, refs, and funs raise badarg (TODO(etf)).
 
 use super::*;
 
@@ -18,7 +13,6 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                 out.push(98);
                 out.extend_from_slice(&(v as i32).to_be_bytes());
             } else {
-                // SMALL_BIG_EXT for the 61-bit smalls outside the i32 range
                 let (sign, mag) = if v < 0 {
                     (1u8, (-(v as i128)) as u64)
                 } else {
@@ -35,7 +29,7 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
         TAG_ATOM => {
             let b = atom_bytes(t);
             if b.len() <= 255 {
-                out.push(119); // SMALL_ATOM_UTF8_EXT
+                out.push(119);
                 out.push(b.len() as u8);
             } else {
                 out.push(118);
@@ -68,7 +62,7 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                 out.extend_from_slice(&bytes);
                 return Ok(());
             }
-            out.push(108); // LIST_EXT
+            out.push(108);
             out.extend_from_slice(&(len as u32).to_be_bytes());
             let mut cur = t;
             while cur & TAG_MASK == TAG_CONS {
@@ -76,7 +70,7 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                 etf_encode(unsafe { *p }, out)?;
                 cur = unsafe { *p.add(1) };
             }
-            etf_encode(cur, out)?; // the tail (NIL for a proper list)
+            etf_encode(cur, out)?;
         }
         TAG_BOXED if t != 0 => unsafe {
             let p = t as *const u64;
@@ -112,10 +106,10 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                     let (neg, mag) = bignum_parts(t).unwrap();
                     let bytes = bigint::mag_to_bytes_le(mag);
                     if bytes.len() <= 255 {
-                        out.push(110); // SMALL_BIG_EXT
+                        out.push(110);
                         out.push(bytes.len() as u8);
                     } else {
-                        out.push(111); // LARGE_BIG_EXT
+                        out.push(111);
                         out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                     }
                     out.push(neg as u8);
@@ -160,14 +154,6 @@ impl<'a> EtfDec<'a> {
     }
 }
 
-/// Decodes one term. With `safe`, an atom that is not already interned is
-/// an error.
-///
-/// Allocation is bottom-up in the nursery. This function decodes the
-/// children of a container first. Then it allocates the parent and stores
-/// each child result into the parent allocation. The children must stay
-/// rooted across the parent allocation. A per-call root frame holds the
-/// child list.
 pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()> {
     let tag = d.u8()?;
     match tag {
@@ -207,9 +193,6 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
         }
         108 => {
             let n = d.u32()? as usize;
-            // The per-call root frame [prev, len, children...] lives in a Vec
-            // with its full capacity reserved up front. The buffer must never
-            // move.
             let saved = ctx.roots_head;
             let mut fr: Vec<u64> = Vec::with_capacity(3 + n);
             fr.push(saved);
@@ -243,7 +226,7 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
                     *cell.add(1) = list;
                 }
                 list = cell as u64 | TAG_CONS;
-                fr[2 + n] = list; // keep the partial list rooted
+                fr[2 + n] = list;
             }
             ctx.roots_head = saved;
             Ok(list)
