@@ -1,14 +1,14 @@
 use crate::{
     collect_atom_arg_pairs, collect_atoms, collect_dyn_names, collect_edges, cond_may_gc,
-    cond_may_raise, Edge,
+    cond_may_raise, for_each_tail_call, Edge,
 };
-use mana_syntax::{FunName, Module};
+use mana_syntax::{ApplyTarget, Expr, FunName, Module};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 /// If the summary contents or the encoding change, bump this value. It is
 /// part of the key.
-pub const SUMMARY_FORMAT: u32 = 2;
+pub const SUMMARY_FORMAT: u32 = 3;
 
 const MAGIC: u32 = 0x4d41_4e53;
 
@@ -31,6 +31,8 @@ pub struct FunSummary {
     pub gc_deps: Vec<(String, FunName)>,
     pub raise_base: bool,
     pub raise_deps: Vec<(String, FunName)>,
+    /// Every function that this one tail-calls.
+    pub tail_calls: Vec<(String, FunName)>,
 }
 
 pub fn summarize(m: &Module) -> ModuleSummary {
@@ -60,6 +62,23 @@ pub fn summarize(m: &Module) -> ModuleSummary {
             let mut gc_deps = BTreeSet::new();
             let mut letrec = HashSet::new();
             cond_may_gc(&fun.body, &m.name, &mut letrec, &mut gc_base, &mut gc_deps);
+            let mut tail_calls = BTreeSet::new();
+            for_each_tail_call(&fun.body, &mut |e| {
+                tail_calls.insert(match e {
+                    Expr::Apply {
+                        target: ApplyTarget::LocalFun(f),
+                        ..
+                    } => (m.name.clone(), f.clone()),
+                    Expr::Call { module, name, args } => (
+                        module.clone(),
+                        FunName {
+                            name: name.clone(),
+                            arity: args.len(),
+                        },
+                    ),
+                    _ => unreachable!("for_each_tail_call yields calls"),
+                });
+            });
             let mut raise_base = false;
             let mut raise_deps = BTreeSet::new();
             let mut letrec = HashSet::new();
@@ -89,6 +108,7 @@ pub fn summarize(m: &Module) -> ModuleSummary {
                 gc_deps: gc_deps.into_iter().collect(),
                 raise_base,
                 raise_deps: raise_deps.into_iter().collect(),
+                tail_calls: tail_calls.into_iter().collect(),
             }
         })
         .collect();
@@ -199,6 +219,7 @@ fn encode(s: &ModuleSummary) -> Vec<u8> {
         wdeps(&mut b, &f.gc_deps);
         b.push(f.raise_base as u8);
         wdeps(&mut b, &f.raise_deps);
+        wdeps(&mut b, &f.tail_calls);
     }
     b
 }
@@ -247,6 +268,7 @@ fn decode(b: &[u8]) -> Option<ModuleSummary> {
         let gc_deps = rdeps(b, &mut p)?;
         let raise_base = rbool(b, &mut p)?;
         let raise_deps = rdeps(b, &mut p)?;
+        let tail_calls = rdeps(b, &mut p)?;
         funs.push(FunSummary {
             name: fname,
             atoms,
@@ -260,6 +282,7 @@ fn decode(b: &[u8]) -> Option<ModuleSummary> {
             gc_deps,
             raise_base,
             raise_deps,
+            tail_calls,
         });
     }
     if p != b.len() {

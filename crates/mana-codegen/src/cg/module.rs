@@ -230,10 +230,21 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.handlers.borrow_mut().clear();
         self.propagate_bb.set(None);
         let n = fun.params.len();
-        let vals: Vec<IntValue> = (0..n)
+        let mut vals: Vec<IntValue> = (0..n)
             .map(|i| self.param_at(f, i, n))
             .collect::<CgResult<_>>()?;
-        self.setup_frame(&fun.body, &fun.params, &[])?;
+        // A loop that only yields keeps its parameters in registers, and roots
+        // them when it does yield.
+        let may_gc = self
+            .gc_set
+            .contains(&(self.module_name.clone(), fname.clone()));
+        let bare = without_tail_calls(&fun.body);
+        if may_gc && !self.expr_gc(&bare) {
+            self.setup_frame(&bare, &fun.params, &[])?;
+            vals = self.emit_frameless_yield(f, vals)?;
+        } else {
+            self.setup_frame(&fun.body, &fun.params, &[])?;
+        }
         let mut scope = Scope::default();
         for (i, p) in fun.params.iter().enumerate() {
             let v = vals[i];
@@ -246,10 +257,75 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         r
     }
 
+    /// The reduction check of a function without a frame. Returns `vals` as
+    /// they are after a possible yield.
+    fn emit_frameless_yield(
+        &self,
+        f: FunctionValue<'ctx>,
+        vals: Vec<IntValue<'ctx>>,
+    ) -> CgResult<Vec<IntValue<'ctx>>> {
+        let frame_ty = self.i64t.array_type(vals.len() as u32 + 2);
+        let frame = self
+            .builder
+            .build_alloca(frame_ty, "yield.frame")
+            .map_err(be)?;
+        let entry = self.builder.get_insert_block().unwrap();
+        let (yield_bb, cont) = self.emit_reduction_branch(f)?;
+        let ctx = self.ctx_val();
+        let prev = self.mem_load(ctx, CTX_ROOTS, MemKind::Ctx)?;
+        self.mem_store(frame, 0, prev, MemKind::Frame)?;
+        let len = self.i64t.const_int(vals.len() as u64, false);
+        self.mem_store(frame, 1, len, MemKind::Frame)?;
+        for (i, v) in vals.iter().enumerate() {
+            self.mem_store(frame, 2 + i as u64, *v, MemKind::Frame)?;
+        }
+        let frame_int = self
+            .builder
+            .build_ptr_to_int(frame, self.i64t, "yield.addr")
+            .map_err(be)?;
+        self.mem_store(ctx, CTX_ROOTS, frame_int, MemKind::Ctx)?;
+        self.builder
+            .build_call(self.rt_p_void("mana_rt_yield"), &[ctx.into()], "")
+            .map_err(be)?;
+        self.mem_store(ctx, CTX_ROOTS, prev, MemKind::Ctx)?;
+        let moved: Vec<IntValue> = (0..vals.len())
+            .map(|i| self.mem_load(frame, 2 + i as u64, MemKind::Frame))
+            .collect::<CgResult<_>>()?;
+        self.builder.build_unconditional_branch(cont).map_err(be)?;
+        self.builder.position_at_end(cont);
+        vals.iter()
+            .zip(&moved)
+            .map(|(old, new)| {
+                let phi = self.builder.build_phi(self.i64t, "arg").map_err(be)?;
+                phi.add_incoming(&[(old, entry), (new, yield_bb)]);
+                Ok(phi.as_basic_value().into_int_value())
+            })
+            .collect()
+    }
+
     pub(crate) fn emit_reduction_check(&self, f: FunctionValue<'ctx>) -> CgResult<()> {
         if !self.framed() {
             return Ok(());
         }
+        let (_, cont) = self.emit_reduction_branch(f)?;
+        self.builder
+            .build_call(
+                self.rt_p_void("mana_rt_yield"),
+                &[self.ctx_val().into()],
+                "",
+            )
+            .map_err(be)?;
+        self.builder.build_unconditional_branch(cont).map_err(be)?;
+        self.builder.position_at_end(cont);
+        Ok(())
+    }
+
+    /// Counts one reduction. Leaves the builder in the block that must yield,
+    /// and returns it with the block that continues.
+    fn emit_reduction_branch(
+        &self,
+        f: FunctionValue<'ctx>,
+    ) -> CgResult<(BasicBlock<'ctx>, BasicBlock<'ctx>)> {
         let ctx = self.ctx_val();
         let red = self.mem_load(ctx, CTX_REDUCTIONS, MemKind::Ctx)?;
         let dec = self
@@ -267,12 +343,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .build_conditional_branch(out, yield_bb, cont)
             .map_err(be)?;
         self.builder.position_at_end(yield_bb);
-        self.builder
-            .build_call(self.rt_p_void("mana_rt_yield"), &[ctx.into()], "")
-            .map_err(be)?;
-        self.builder.build_unconditional_branch(cont).map_err(be)?;
-        self.builder.position_at_end(cont);
-        Ok(())
+        Ok((yield_bb, cont))
     }
 
     pub(crate) fn drain_lifts(&self) -> CgResult<()> {

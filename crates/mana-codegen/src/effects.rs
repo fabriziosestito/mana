@@ -228,11 +228,14 @@ pub(crate) fn compute_may_gc(
                 .map(move |f| ((u.summary.name.as_str(), &f.name), f))
         })
         .collect();
+    let loops = tail_loops(units, reachable);
     let conds: HashMap<(String, FunName), (bool, Vec<(String, FunName)>)> = reachable
         .iter()
         .filter_map(|(m, f)| {
             let fs = defs.get(&(m.as_str(), f))?;
-            Some(((m.clone(), f.clone()), (fs.gc_base, fs.gc_deps.clone())))
+            let key = (m.clone(), f.clone());
+            let base = fs.gc_base || loops.contains(&key);
+            Some((key, (base, fs.gc_deps.clone())))
         })
         .collect();
     let conds = inject_native_conds(conds, true);
@@ -243,7 +246,7 @@ pub(crate) fn compute_may_gc(
         .collect();
     if std::env::var_os("MANA_CHECK_ANALYSIS").is_some() {
         if let Some(mods) = all_asts(units) {
-            let slow = compute_may_gc_slow(&mods, reachable);
+            let slow = compute_may_gc_slow(&mods, reachable, &loops);
             check_analysis_equal("may_gc", &set, &slow);
         }
     }
@@ -367,9 +370,89 @@ pub(crate) fn check_analysis_equal(what: &str, fast: &GcSet, slow: &GcSet) {
     }
 }
 
+/// Calls `f` on every call that `compile_tail` compiles as a tail call to a
+/// known function, and on nothing else.
+pub(crate) fn for_each_tail_call<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+    match e {
+        Expr::Let { body, .. } | Expr::LetRec { body, .. } => for_each_tail_call(body, f),
+        Expr::Do(_, then) => for_each_tail_call(then, f),
+        Expr::Case { clauses, .. } => clauses.iter().for_each(|c| for_each_tail_call(&c.body, f)),
+        Expr::Try { body, handler, .. } => {
+            for_each_tail_call(body, f);
+            for_each_tail_call(handler, f);
+        }
+        Expr::Apply {
+            target: ApplyTarget::LocalFun(_),
+            ..
+        } => f(e),
+        Expr::Call { module, .. } if !is_bif_module(module) && !is_native_module(module) => f(e),
+        _ => {}
+    }
+}
+
+/// `body` with each tail call replaced by its arguments. A tail call runs after
+/// the frame is gone, so it alone does not call for one.
+pub(crate) fn without_tail_calls(body: &Expr) -> Expr {
+    let mut out = body.clone();
+    fn strip(e: &mut Expr) {
+        match e {
+            Expr::Let { body, .. } => strip(body),
+            Expr::Do(_, then) => strip(then),
+            Expr::Case { clauses, .. } => clauses.iter_mut().for_each(|c| strip(&mut c.body)),
+            Expr::Try { body, handler, .. } => {
+                strip(body);
+                strip(handler);
+            }
+            Expr::Apply {
+                target: ApplyTarget::LocalFun(_),
+                args,
+            } => *e = Expr::Values(std::mem::take(args)),
+            Expr::Call { module, args, .. }
+                if !is_bif_module(module) && !is_native_module(module) =>
+            {
+                *e = Expr::Values(std::mem::take(args))
+            }
+            _ => {}
+        }
+    }
+    strip(&mut out);
+    out
+}
+
+/// The functions on a cycle of tail calls, plus those on a path between two
+/// cycles. Such a loop can run forever, so it must reach `mana_rt_yield`, and
+/// a yield can collect.
+///
+/// TODO(preempt): recursion outside tail position runs to its end unpreempted.
+fn tail_loops(
+    units: &[ModuleUnit],
+    reachable: &HashSet<(String, FunName)>,
+) -> HashSet<(String, FunName)> {
+    let mut next: HashMap<(String, FunName), Vec<(String, FunName)>> = HashMap::new();
+    for u in units {
+        for f in &u.summary.funs {
+            let key = (u.summary.name.clone(), f.name.clone());
+            if !f.tail_calls.is_empty() && reachable.contains(&key) {
+                next.insert(key, f.tail_calls.clone());
+            }
+        }
+    }
+    loop {
+        let before = next.len();
+        let live: HashSet<(String, FunName)> = next.keys().cloned().collect();
+        next.retain(|_, to| to.iter().any(|t| live.contains(t)));
+        let called: HashSet<(String, FunName)> = next.values().flatten().cloned().collect();
+        next.retain(|k, _| called.contains(k));
+        if next.len() == before {
+            return next.into_keys().collect();
+        }
+    }
+}
+
 pub(crate) fn compute_may_gc_slow(
     mods: &[&Module],
     reachable: &HashSet<(String, FunName)>,
+    loops: &HashSet<(String, FunName)>,
 ) -> GcSet {
     let defs: HashMap<(&str, &FunName), &Fun> = mods
         .iter()
@@ -390,7 +473,9 @@ pub(crate) fn compute_may_gc_slow(
                 continue;
             };
             let mut letrec = HashSet::new();
-            if expr_may_gc(&fun.body, m, &set, &mut letrec) {
+            if loops.contains(&(m.clone(), f.clone()))
+                || expr_may_gc(&fun.body, m, &set, &mut letrec)
+            {
                 set.insert((m.clone(), f.clone()));
                 changed = true;
             }
