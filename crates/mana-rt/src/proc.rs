@@ -603,15 +603,7 @@ pub extern "C" fn mana_rt_recv_wait(ctx: *mut ProcCtx, timeout: u64) -> u64 {
                     return 1;
                 }
             }
-            {
-                let mut st = p.state.lock();
-                *st = PState::Waiting(deadline);
-                if !p.ingress.is_empty() {
-                    *st = PState::Running;
-                    continue;
-                }
-            }
         }
-        suspend_current(ctx);
+        park(ctx, deadline);
     }
 }

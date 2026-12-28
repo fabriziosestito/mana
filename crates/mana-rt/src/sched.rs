@@ -433,6 +433,27 @@ pub(crate) fn idle_wait(ctx: &mut ProcCtx) {
     *pending = false;
 }
 
+/// Suspends the current process until another thread or `deadline` wakes it.
+/// Returns false, without a suspend, if a message is in the ingress. Drain the
+/// ingress first. A wake does not mean that the event arrived.
+///
+/// A sender pushes to the ingress before it reads the state. So the state must
+/// be `Waiting` before the ingress check: in the other order, a push between
+/// the two finds `Running` and wakes nothing.
+pub(crate) fn park(ctx: &mut ProcCtx, deadline: Option<Instant>) -> bool {
+    let p = cur_proc(ctx);
+    {
+        let mut st = p.state.lock();
+        *st = PState::Waiting(deadline);
+        if !p.ingress.is_empty() {
+            *st = PState::Running;
+            return false;
+        }
+    }
+    suspend_current(ctx);
+    true
+}
+
 pub(crate) fn suspend_current(ctx: &mut ProcCtx) {
     let yielder = cur_proc(ctx).yielder;
     unsafe { (*yielder).suspend(()) };

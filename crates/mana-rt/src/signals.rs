@@ -366,15 +366,7 @@ pub extern "C" fn mana_rt_hibernate(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -
         if !p.private.is_empty() {
             break;
         }
-        {
-            let mut st = p.state.lock();
-            *st = PState::Waiting(None);
-            if !p.ingress.is_empty() {
-                *st = PState::Running;
-                continue;
-            }
-        }
-        suspend_current(ctxr);
+        park(ctxr, None);
     }
     let a = fr[2];
     ctxr.roots_head = saved;

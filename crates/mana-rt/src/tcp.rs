@@ -182,21 +182,13 @@ pub(crate) fn park_on_socket(
             return false;
         }
     }
-    {
-        let p = cur_proc(ctx);
-        // Only a message that arrives after this drain skips the park. An
-        // undrained message makes every retry skip it, and the caller spins.
-        drain_ingress(p);
-        let mut st = p.state.lock();
-        *st = PState::Waiting(deadline);
-        if !p.ingress.is_empty() {
-            *st = PState::Running;
-            drop(st);
-            clear_waiter(idx, pid, want_read);
-            return true;
-        }
+    // Only a message that arrives after this drain skips the park. An
+    // undrained message makes every retry skip it, and the caller spins.
+    drain_ingress(cur_proc(ctx));
+    if !park(ctx, deadline) {
+        clear_waiter(idx, pid, want_read);
+        return true;
     }
-    suspend_current(ctx);
     if let Some(dl) = deadline {
         if std::time::Instant::now() >= dl {
             clear_waiter(idx, pid, want_read);
