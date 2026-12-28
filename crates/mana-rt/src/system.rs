@@ -440,9 +440,9 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
         b"atom_limit" => ((1_048_576u64 << 3) as u64) | TAG_SMALL,
         b"port_limit" => ((65_536u64 << 3) as u64) | TAG_SMALL,
         b"os_monotonic_time_source" => {
-            let cell = alloc_nursery(ctx, 2);
-            let t = alloc_nursery(ctx, 3);
+            let cell = alloc_nursery(ctx, 5);
             unsafe {
+                let t = cell.add(2);
                 *t = (2 << 8) | KIND_TUPLE;
                 *t.add(1) = atom_intern(b"resolution");
                 *t.add(2) = ((1_000_000_000u64) << 3) | TAG_SMALL;

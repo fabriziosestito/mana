@@ -296,28 +296,23 @@ pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
         b"attributes" => {
             let bs = behaviours_of(m);
             let saved = ctx.roots_head;
-            let mut fr = [0u64, 2, NIL, 0];
+            let mut fr = [0u64, 1, NIL];
             fr[0] = saved;
             ctx.roots_head = fr.as_ptr() as u64;
             for &b in bs.iter().rev() {
-                let inner = alloc_nursery(ctx, 2);
+                let t = alloc_nursery(ctx, 7);
                 unsafe {
-                    *inner = b;
-                    *inner.add(1) = NIL;
-                }
-                let t = alloc_nursery(ctx, 3);
-                unsafe {
+                    let inner = t.add(3);
+                    let cell = t.add(5);
                     *t = (2 << 8) | KIND_TUPLE;
                     *t.add(1) = atom_intern(b"behaviour");
                     *t.add(2) = inner as u64 | TAG_CONS;
-                }
-                fr[3] = t as u64;
-                let cell = alloc_nursery(ctx, 2);
-                unsafe {
-                    *cell = fr[3];
+                    *inner = b;
+                    *inner.add(1) = NIL;
+                    *cell = t as u64;
                     *cell.add(1) = fr[2];
+                    fr[2] = cell as u64 | TAG_CONS;
                 }
-                fr[2] = cell as u64 | TAG_CONS;
             }
             ctx.roots_head = saved;
             fr[2]

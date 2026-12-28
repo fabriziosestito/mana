@@ -587,23 +587,15 @@ pub extern "C" fn mana_rt_maps_foreach(ctx: *mut ProcCtx, fun: u64, m: u64) -> u
     ctxr.roots_head = fr.as_ptr() as u64;
     let n = map_parts(fr[3]).unwrap().1;
     for i in 0..n {
+        let c = alloc_nursery(ctxr, 4);
         let (p, _) = map_parts(fr[3]).unwrap();
-        let (k, v) = unsafe { (*p.add(1 + i), *p.add(1 + n + i)) };
-        let mut fr2 = [0u64, 2, k, v];
-        fr2[0] = ctxr.roots_head;
-        ctxr.roots_head = fr2.as_ptr() as u64;
-        let c2 = alloc_nursery(ctxr, 2);
         unsafe {
-            *c2 = fr2[3];
-            *c2.add(1) = NIL;
+            *c = *p.add(1 + i);
+            *c.add(1) = c.add(2) as u64 | TAG_CONS;
+            *c.add(2) = *p.add(1 + n + i);
+            *c.add(3) = NIL;
         }
-        let c1 = alloc_nursery(ctxr, 2);
-        unsafe {
-            *c1 = fr2[2];
-            *c1.add(1) = c2 as u64 | TAG_CONS;
-        }
-        ctxr.roots_head = fr2[0];
-        let r = mana_rt_apply_fun(ctx, fr[2], c1 as u64 | TAG_CONS);
+        let r = mana_rt_apply_fun(ctx, fr[2], c as u64 | TAG_CONS);
         if r == EXC_SENTINEL {
             ctxr.roots_head = saved;
             return EXC_SENTINEL;
@@ -637,23 +629,17 @@ pub extern "C" fn mana_rt_maps_merge_with(ctx: *mut ProcCtx, fun: u64, m1: u64, 
             let mut fr2 = [0u64, 3, k, existing, v2];
             fr2[0] = ctx.roots_head;
             ctx.roots_head = fr2.as_ptr() as u64;
-            let c3 = alloc_nursery(ctx, 2);
-            unsafe {
-                *c3 = fr2[4];
-                *c3.add(1) = NIL;
-            }
-            let c2 = alloc_nursery(ctx, 2);
-            unsafe {
-                *c2 = fr2[3];
-                *c2.add(1) = c3 as u64 | TAG_CONS;
-            }
-            let c1 = alloc_nursery(ctx, 2);
-            unsafe {
-                *c1 = fr2[2];
-                *c1.add(1) = c2 as u64 | TAG_CONS;
-            }
+            let c = alloc_nursery(ctx, 6);
             ctx.roots_head = fr2[0];
-            let r = mana_rt_apply_fun(ctx as *mut ProcCtx, fr[2], c1 as u64 | TAG_CONS);
+            unsafe {
+                *c = fr2[2];
+                *c.add(1) = c.add(2) as u64 | TAG_CONS;
+                *c.add(2) = fr2[3];
+                *c.add(3) = c.add(4) as u64 | TAG_CONS;
+                *c.add(4) = fr2[4];
+                *c.add(5) = NIL;
+            }
+            let r = mana_rt_apply_fun(ctx as *mut ProcCtx, fr[2], c as u64 | TAG_CONS);
             if r == EXC_SENTINEL {
                 ctx.roots_head = saved;
                 return EXC_SENTINEL;
