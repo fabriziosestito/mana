@@ -115,13 +115,13 @@ pub(crate) static REACTOR_STARTED: std::sync::atomic::AtomicBool =
 
 pub(crate) const REACTOR_WAKE_TOKEN: mio::Token = mio::Token(usize::MAX);
 
-pub(crate) fn ensure_reactor(g: &'static Global) {
+pub(crate) fn ensure_reactor(notifier: Notifier) {
     if REACTOR_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
     std::thread::Builder::new()
         .name("mana-reactor".into())
-        .spawn(move || reactor_thread(g))
+        .spawn(move || reactor_thread(notifier))
         .expect("reactor thread");
     while REACTOR_WAKER.get().is_none() {
         std::thread::yield_now();
@@ -134,7 +134,7 @@ pub(crate) fn reactor_wake() {
     }
 }
 
-pub(crate) fn reactor_thread(g: &'static Global) {
+pub(crate) fn reactor_thread(notifier: Notifier) {
     let mut poll = mio::Poll::new().expect("mio poll");
     let waker = mio::Waker::new(poll.registry(), REACTOR_WAKE_TOKEN).expect("mio waker");
     REACTOR_WAKER.set(waker).ok();
@@ -183,9 +183,7 @@ pub(crate) fn reactor_thread(g: &'static Global) {
             }
         }
         if woke {
-            for s in 0..g.n_scheds {
-                wake_sched(g, s);
-            }
+            notifier.wake_all();
         }
     }
 }

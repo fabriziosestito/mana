@@ -160,7 +160,7 @@ pub(crate) fn park_on_socket(
     deadline: Option<std::time::Instant>,
 ) -> bool {
     let (idx, pid, want_read) = armed.parts();
-    ensure_reactor(ctx.global);
+    ensure_reactor(Notifier::new(ctx.global));
     reactor_wake();
     let expired = || deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
     if expired() {
@@ -659,9 +659,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 if let Some(pid) = e.write_waiter {
                     IO_WAKES.push((pid, idx, false));
                 }
-                for s in 0..ctx.global.n_scheds {
-                    wake_sched(ctx.global, s);
-                }
+                Notifier::new(ctx.global).wake_all();
                 // The drop of the source closes the fd. epoll deregisters it
                 // on close.
             }
@@ -747,9 +745,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             if activated {
                 ensure_registered_active(ctx, idx);
                 IO_ACTIVE.push(idx);
-                for s in 0..ctx.global.n_scheds {
-                    wake_sched(ctx.global, s);
-                }
+                Notifier::new(ctx.global).wake_all();
             }
             atom_intern(b"ok")
         }
@@ -944,7 +940,7 @@ pub(crate) fn ensure_registered_active(ctx: &mut ProcCtx, idx: usize) {
     }
     if need {
         REACTOR_CMDS.push(idx);
-        ensure_reactor(ctx.global);
+        ensure_reactor(Notifier::new(ctx.global));
         reactor_wake();
     }
 }

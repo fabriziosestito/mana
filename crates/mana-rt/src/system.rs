@@ -538,7 +538,7 @@ pub(crate) struct TimerEntry {
 
 pub(crate) struct Timers {
     pub(crate) entries: Vec<TimerEntry>,
-    pub(crate) global: &'static Global,
+    pub(crate) notifier: Notifier,
     pub(crate) thread_started: bool,
 }
 
@@ -547,13 +547,6 @@ pub(crate) static TIMERS: std::sync::Mutex<Option<Timers>> = std::sync::Mutex::n
 pub(crate) static TIMER_CV: std::sync::Condvar = std::sync::Condvar::new();
 
 pub(crate) static TIMER_DELIVERIES: SegQueue<(usize, Eternal)> = SegQueue::new();
-
-pub(crate) fn deliver_cross_thread(g: &'static Global, id: usize, msg: Eternal) {
-    TIMER_DELIVERIES.push((id, msg));
-    for s in 0..g.n_scheds {
-        wake_sched(g, s);
-    }
-}
 
 pub(crate) fn drain_timer_deliveries(ctx: &mut ProcCtx) {
     while let Some((id, msg)) = TIMER_DELIVERIES.pop() {
@@ -567,7 +560,7 @@ pub(crate) fn timer_thread() {
         loop {
             let now = std::time::Instant::now();
             let t = guard.as_mut().unwrap();
-            let g = t.global;
+            let notifier = t.notifier;
             let mut i = 0;
             while i < t.entries.len() {
                 if t.entries[i].deadline <= now {
@@ -582,7 +575,7 @@ pub(crate) fn timer_thread() {
                         })
                     });
                     if let Some(pid) = pid {
-                        deliver_cross_thread(g, pid, e.msg);
+                        notifier.deliver(pid, e.msg);
                     }
                 } else {
                     i += 1;
@@ -688,7 +681,7 @@ pub extern "C" fn mana_rt_send_after(
     let mut guard = TIMERS.lock().unwrap();
     let t = guard.get_or_insert_with(|| Timers {
         entries: Vec::new(),
-        global: ctx.global,
+        notifier: Notifier::new(ctx.global),
         thread_started: false,
     });
     if !t.thread_started {

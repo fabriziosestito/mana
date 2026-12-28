@@ -218,6 +218,30 @@ pub(crate) fn wake_sched(g: &Global, id: usize) {
     s.cv.notify_all();
 }
 
+/// All that the reactor and timer threads can do to the schedulers. A
+/// collection does not stop these threads, so they must not reach a process, a
+/// run queue, or the heap.
+#[derive(Clone, Copy)]
+pub(crate) struct Notifier(&'static Global);
+
+impl Notifier {
+    pub(crate) fn new(global: &'static Global) -> Notifier {
+        Notifier(global)
+    }
+
+    /// A scheduler moves the message to the process at its next safepoint.
+    pub(crate) fn deliver(self, pid: usize, msg: Eternal) {
+        TIMER_DELIVERIES.push((pid, msg));
+        self.wake_all();
+    }
+
+    pub(crate) fn wake_all(self) {
+        for id in 0..self.0.n_scheds {
+            wake_sched(self.0, id);
+        }
+    }
+}
+
 pub(crate) fn register_process(g: &Global, p: Process) -> usize {
     let cell: &'static ProcessCell = Box::leak(Box::new(ProcessCell(UnsafeCell::new(p))));
     let mut tab = g.procs.write();
