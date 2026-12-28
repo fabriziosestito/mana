@@ -400,8 +400,8 @@ pub extern "C" fn mana_rt_lists_keyfind(
                 let el = unsafe { *hp.add(idx as usize) };
                 if mana_rt_compare(el, key) == 0 {
                     return match mode {
-                        1 => known().true_a,
-                        2 => {
+                        KEYFIND_MEMBER => known().true_a,
+                        KEYFIND_SEARCH => {
                             let saved = ctx.roots_head;
                             let mut fr = [0u64, 1, h];
                             fr[0] = saved;

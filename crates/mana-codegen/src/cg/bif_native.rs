@@ -161,7 +161,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             params.extend((0..n).map(|_| BasicMetadataTypeEnum::IntType(self.i64t)));
             self.i64t.fn_type(&params, false)
         };
-        let small = |v: i64| self.i64t.const_int(((v << 3) as u64) | 0b001, false);
+        let small = |v: i64| self.i64t.const_int(((v << 3) as u64) | TAG_SMALL, false);
 
         let plan: Option<(&str, usize, Vec<IntValue<'ctx>>)> = match (name, arity) {
             ("open", 0) => Some(("mana_rt_zlib_open", 0, vec![])),
@@ -900,7 +900,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     "*",
                     AR_MUL,
                     argv[0],
-                    Some(self.i64t.const_int((factor << 3) | 0b001, false)),
+                    Some(self.i64t.const_int((factor << 3) | TAG_SMALL, false)),
                 )
             }
             ("tc", 1) => {

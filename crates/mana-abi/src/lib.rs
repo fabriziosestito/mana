@@ -48,9 +48,11 @@ pub const KIND_BIGNUM: u64 = 3;
 pub const KIND_MAP: u64 = 4;
 /// Byte binary: `[header(bytes<<8 | 5) | data words]`.
 pub const KIND_BIN: u64 = 5;
-/// Sub-binary view: `[header(len<<8 | 13) | parent | offset]`. Kinds 5 and
-/// 13 differ only in bit 3, so `(kind | 8) == 13` tests for both.
+/// Sub-binary view: `[header(len<<8 | 13) | parent | offset]`.
 pub const KIND_SUBBIN: u64 = 13;
+/// The only bit that differs between `KIND_BIN` and `KIND_SUBBIN`, so
+/// `(kind | SUBBIN_BIT) == KIND_SUBBIN` tests for both.
+pub const SUBBIN_BIT: u64 = 8;
 
 /// Nursery bump pointer.
 pub const CTX_HEAP_TOP: u64 = 0;
@@ -114,6 +116,16 @@ pub const M_CEIL: u64 = 16;
 pub const FLOAT_PREC_ROUND: u64 = 0;
 pub const FLOAT_PREC_CEIL: u64 = 1;
 pub const FLOAT_PREC_FLOOR: u64 = 2;
+
+/// `mana_rt_lists_keyfind(ctx, key, n, list, mode)`. The mode selects the
+/// result for a hit: the tuple, `true`, or `{value, Tuple}`.
+pub const KEYFIND_TUPLE: u64 = 0;
+pub const KEYFIND_MEMBER: u64 = 1;
+pub const KEYFIND_SEARCH: u64 = 2;
+
+/// `mana_rt_binary_match(ctx, bin, pattern, mode)`.
+pub const BIN_MATCH_FIRST: u64 = 0;
+pub const BIN_MATCH_ALL: u64 = 1;
 
 /// `mana_rt_crypto(ctx, op, ...)`.
 pub const C_RAND: u64 = 0;
@@ -213,6 +225,7 @@ mod tests {
             assert_ne!(k & TAG_MASK, TAG_FORWARD);
         }
         assert_ne!(EXC_SENTINEL, TAG_BOXED);
-        assert!((KIND_BIN | 8) == KIND_SUBBIN);
+        assert_eq!(KIND_BIN ^ KIND_SUBBIN, SUBBIN_BIT);
+        assert_eq!(KIND_BIN | SUBBIN_BIT, KIND_SUBBIN);
     }
 }

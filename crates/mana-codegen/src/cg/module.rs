@@ -138,22 +138,21 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     pub(crate) fn emit_native_override(&self, fname: &FunName) -> CgResult<bool> {
-        const NIL_C: u64 = 0b011;
-        const SMALL0: u64 = 0b001;
-        const SMALL1: u64 = (1 << 3) | 0b001;
+        const SMALL0: u64 = TAG_SMALL;
+        const SMALL1: u64 = (1 << 3) | TAG_SMALL;
         let plan: (&str, usize, &[u64]) =
             match (self.module_name.as_str(), fname.name.as_str(), fname.arity) {
                 ("lists", "reverse", 2) => ("mana_rt_lists_reverse", 0, &[]),
                 ("lists", "member", 2) => ("mana_rt_lists_member", 0, &[]),
-                ("lists", "keyfind", 3) => ("mana_rt_lists_keyfind", 0, &[0]),
-                ("lists", "keymember", 3) => ("mana_rt_lists_keyfind", 0, &[1]),
-                ("lists", "keysearch", 3) => ("mana_rt_lists_keyfind", 0, &[2]),
-                ("binary", "split", 2) => ("mana_rt_binary_split", 0, &[NIL_C]),
+                ("lists", "keyfind", 3) => ("mana_rt_lists_keyfind", 0, &[KEYFIND_TUPLE]),
+                ("lists", "keymember", 3) => ("mana_rt_lists_keyfind", 0, &[KEYFIND_MEMBER]),
+                ("lists", "keysearch", 3) => ("mana_rt_lists_keyfind", 0, &[KEYFIND_SEARCH]),
+                ("binary", "split", 2) => ("mana_rt_binary_split", 0, &[NIL]),
                 ("binary", "split", 3) => ("mana_rt_binary_split", 0, &[]),
-                ("binary", "match", 2) => ("mana_rt_binary_match", 0, &[0]),
-                ("binary", "match", 3) => ("mana_rt_binary_match", 1, &[0]),
-                ("binary", "matches", 2) => ("mana_rt_binary_match", 0, &[1]),
-                ("binary", "matches", 3) => ("mana_rt_binary_match", 1, &[1]),
+                ("binary", "match", 2) => ("mana_rt_binary_match", 0, &[BIN_MATCH_FIRST]),
+                ("binary", "match", 3) => ("mana_rt_binary_match", 1, &[BIN_MATCH_FIRST]),
+                ("binary", "matches", 2) => ("mana_rt_binary_match", 0, &[BIN_MATCH_ALL]),
+                ("binary", "matches", 3) => ("mana_rt_binary_match", 1, &[BIN_MATCH_ALL]),
                 ("binary", "part", 3) => ("mana_rt_binary_part", 0, &[]),
                 ("binary", "copy", 1) => ("mana_rt_binary_copy", 0, &[SMALL1]),
                 ("binary", "copy", 2) => ("mana_rt_binary_copy", 0, &[]),
@@ -168,13 +167,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ("binary", "list_to_bin", 1) => ("mana_rt_list_to_binary", 0, &[]),
                 ("binary", "referenced_byte_size", 1) => ("mana_rt_byte_size", 0, &[]),
                 ("binary", "compile_pattern", 1) => ("", 0, &[]),
-                ("os", "system_time", 0) => {
-                    ("mana_rt_system_time", 0, &[(1_000_000_000u64 << 3) | 0b001])
-                }
+                ("os", "system_time", 0) => (
+                    "mana_rt_system_time",
+                    0,
+                    &[(1_000_000_000u64 << 3) | TAG_SMALL],
+                ),
                 ("os", "system_time", 1) => ("mana_rt_system_time", 0, &[]),
                 ("os", "getenv", 1) => ("mana_rt_os_getenv", 0, &[]),
                 // TODO(port): System.cmd uses Erlang ports.
-                ("Elixir.System", "cmd", 2) => ("mana_rt_system_cmd", 0, &[NIL_C]),
+                ("Elixir.System", "cmd", 2) => ("mana_rt_system_cmd", 0, &[NIL]),
                 ("Elixir.System", "cmd", 3) => ("mana_rt_system_cmd", 0, &[]),
                 // TODO(bitstring): Float.round/ceil/floor decompose IEEE
                 // bits with sub-byte segments.

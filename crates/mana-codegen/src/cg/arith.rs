@@ -121,7 +121,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("+", Some(b)) => {
                 let b1 = self
                     .builder
-                    .build_int_sub(b, self.i64t.const_int(1, false), "add.b")
+                    .build_int_sub(b, self.i64t.const_int(TAG_SMALL, false), "add.b")
                     .map_err(be)?;
                 let (v, o) = ovf(a, b1, "llvm.sadd.with.overflow")?;
                 to_slow(o, "add.k")?;
@@ -130,7 +130,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("-", Some(b)) => {
                 let b1 = self
                     .builder
-                    .build_int_sub(b, self.i64t.const_int(1, false), "sub.b")
+                    .build_int_sub(b, self.i64t.const_int(TAG_SMALL, false), "sub.b")
                     .map_err(be)?;
                 let (v, o) = ovf(a, b1, "llvm.ssub.with.overflow")?;
                 to_slow(o, "sub.k")?;
@@ -140,12 +140,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let ua = self.untag_int(a)?;
                 let b8 = self
                     .builder
-                    .build_xor(b, self.i64t.const_int(1, false), "mul.b")
+                    .build_xor(b, self.i64t.const_int(TAG_SMALL, false), "mul.b")
                     .map_err(be)?;
                 let (v, o) = ovf(ua, b8, "llvm.smul.with.overflow")?;
                 to_slow(o, "mul.k")?;
                 self.builder
-                    .build_or(v, self.i64t.const_int(1, false), "mul.t")
+                    .build_or(v, self.i64t.const_int(TAG_SMALL, false), "mul.t")
                     .map_err(be)?
             }
             ("div", Some(b)) => {
@@ -292,7 +292,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .into_int_value();
         let viewbit = self
             .builder
-            .build_and(header, self.i64t.const_int(8, false), "bba.vb")
+            .build_and(header, self.i64t.const_int(SUBBIN_BIT, false), "bba.vb")
             .map_err(be)?;
         let is_view = self
             .builder

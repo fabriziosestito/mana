@@ -252,11 +252,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 .map_err(be)?;
             let k2 = s
                 .builder
-                .build_or(k, s.i64t.const_int(8, false), "bl.k2")
+                .build_or(k, s.i64t.const_int(SUBBIN_BIT, false), "bl.k2")
                 .map_err(be)?;
             let is_bin = s
                 .builder
-                .build_int_compare(IntPredicate::EQ, k2, s.i64t.const_int(13, false), "bl.bin")
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    k2,
+                    s.i64t.const_int(KIND_SUBBIN, false),
+                    "bl.bin",
+                )
                 .map_err(be)?;
             let len = s
                 .builder

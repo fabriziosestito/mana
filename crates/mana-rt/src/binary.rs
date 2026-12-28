@@ -678,7 +678,7 @@ pub extern "C" fn mana_rt_binary_match(ctx: *mut ProcCtx, bin: u64, pat: u64, mo
         }
         t as u64
     }
-    if mode == 0 {
+    if mode == BIN_MATCH_FIRST {
         return match bin_search(&hay, &pref, 0) {
             Some((at, len)) => mk_pair(ctx, at, len),
             None => find_atom("nomatch").expect("nomatch atom compiled in"),

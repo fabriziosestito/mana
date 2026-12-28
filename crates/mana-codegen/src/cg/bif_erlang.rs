@@ -68,16 +68,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     _ => IntPredicate::NE,
                 };
                 let (a, b) = (argv[0], argv[1]);
-                let one = self.i64t.const_int(1, false);
+                let small = self.i64t.const_int(TAG_SMALL, false);
                 let ta = self.tag_of(a)?;
                 let tb = self.tag_of(b)?;
                 let sa = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, ta, one, "sa")
+                    .build_int_compare(IntPredicate::EQ, ta, small, "sa")
                     .map_err(be)?;
                 let sb = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, tb, one, "sb")
+                    .build_int_compare(IntPredicate::EQ, tb, small, "sb")
                     .map_err(be)?;
                 let both = self.builder.build_and(sa, sb, "both.small").map_err(be)?;
                 let fast = self.ctx.append_basic_block(f, "cmp.fast");
@@ -347,7 +347,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let tag = self.tag_of(argv[0])?;
                 let small = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, tag, self.i64t.const_int(1, false), "ii.s")
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        tag,
+                        self.i64t.const_int(TAG_SMALL, false),
+                        "ii.s",
+                    )
                     .map_err(be)?;
                 let isbig = self.kind_test(f, argv[0], |s, header| {
                     let k = s
@@ -355,7 +360,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .build_and(header, s.i64t.const_int(0xff, false), "k")
                         .map_err(be)?;
                     s.builder
-                        .build_int_compare(IntPredicate::EQ, k, s.i64t.const_int(3, false), "k.big")
+                        .build_int_compare(
+                            IntPredicate::EQ,
+                            k,
+                            s.i64t.const_int(KIND_BIGNUM, false),
+                            "k.big",
+                        )
                         .map_err(be)
                 })?;
                 let c = self.builder.build_or(small, isbig, "isint").map_err(be)?;
@@ -363,14 +373,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             ("is_atom", 1) | ("is_pid", 1) | ("is_reference", 1) => {
                 let want: u64 = match name {
-                    "is_atom" => 2,
-                    "is_pid" => 0b0110,
-                    _ => 0b1110,
+                    "is_atom" => TAG_ATOM,
+                    "is_pid" => PID_TAG4,
+                    _ => REF_TAG4,
                 };
                 let mask: u64 = if name == "is_pid" || name == "is_reference" {
                     0xF
                 } else {
-                    7
+                    TAG_MASK
                 };
                 let m = self
                     .builder
@@ -394,7 +404,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .build_int_compare(
                         IntPredicate::EQ,
                         tag,
-                        self.i64t.const_int(0b100, false),
+                        self.i64t.const_int(TAG_CONS, false),
                         "il.c",
                     )
                     .map_err(be)?;
@@ -470,7 +480,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let tag = self.tag_of(argv[0])?;
                 let small = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, tag, self.i64t.const_int(1, false), "n.s")
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        tag,
+                        self.i64t.const_int(TAG_SMALL, false),
+                        "n.s",
+                    )
                     .map_err(be)?;
                 let isf = self.kind_test(f, argv[0], |s, header| {
                     let k = s
@@ -488,7 +503,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .map_err(be)?;
                     let bg = s
                         .builder
-                        .build_int_compare(IntPredicate::EQ, k, s.i64t.const_int(3, false), "k.b")
+                        .build_int_compare(
+                            IntPredicate::EQ,
+                            k,
+                            s.i64t.const_int(KIND_BIGNUM, false),
+                            "k.b",
+                        )
                         .map_err(be)?;
                     s.builder.build_or(f1, bg, "k.n").map_err(be)
                 })?;
@@ -503,10 +523,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .map_err(be)?;
                     let k2 = s
                         .builder
-                        .build_or(k, s.i64t.const_int(8, false), "k2")
+                        .build_or(k, s.i64t.const_int(SUBBIN_BIT, false), "k2")
                         .map_err(be)?;
                     s.builder
-                        .build_int_compare(IntPredicate::EQ, k2, s.i64t.const_int(13, false), "k.b")
+                        .build_int_compare(
+                            IntPredicate::EQ,
+                            k2,
+                            s.i64t.const_int(KIND_SUBBIN, false),
+                            "k.b",
+                        )
                         .map_err(be)
                 })?;
                 self.bool_term(c)
@@ -696,7 +721,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let base = if argv.len() == 2 {
                     argv[1]
                 } else {
-                    self.i64t.const_int((10 << 3) | 1, false)
+                    self.i64t.const_int((10 << 3) | TAG_SMALL, false)
                 };
                 let call = self
                     .builder
@@ -721,7 +746,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let base = if argv.len() == 2 {
                     argv[1]
                 } else {
-                    self.i64t.const_int((10 << 3) | 1, false)
+                    self.i64t.const_int((10 << 3) | TAG_SMALL, false)
                 };
                 let call = self
                     .builder
@@ -953,7 +978,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let ti = self.tag_of(i)?;
                 let i_ok = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, ti, self.i64t.const_int(1, false), "el.i")
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        ti,
+                        self.i64t.const_int(TAG_SMALL, false),
+                        "el.i",
+                    )
                     .map_err(be)?;
                 let is_tup = self.kind_test(f, t, |s, header| {
                     let k = s
@@ -1044,7 +1074,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .build_int_compare(
                         IntPredicate::EQ,
                         tag,
-                        self.i64t.const_int(0b100, false),
+                        self.i64t.const_int(TAG_CONS, false),
                         "ht.c",
                     )
                     .map_err(be)?;
