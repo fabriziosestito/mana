@@ -224,6 +224,10 @@ pub(crate) fn ets_match_term(pat: u64, val: u64, caps: &mut Vec<(i64, u64)>) -> 
         }
         if b.len() >= 2 && b[0] == b'$' && b[1..].iter().all(|c| c.is_ascii_digit()) {
             let n: i64 = std::str::from_utf8(&b[1..]).unwrap().parse().unwrap_or(0);
+            // A variable that occurs twice must match the same term.
+            if let Some(&(_, bound)) = caps.iter().find(|&&(cn, _)| cn == n) {
+                return mana_rt_eq_exact(bound, val) == 1;
+            }
             caps.push((n, val));
             return true;
         }
@@ -245,6 +249,12 @@ pub(crate) fn ets_match_term(pat: u64, val: u64, caps: &mut Vec<(i64, u64)>) -> 
                 return true;
             }
         }
+    }
+    if let (Some((pp, pn)), Some((vp, vn))) = (map_parts(pat), map_parts(val)) {
+        return (0..pn).all(|i| unsafe {
+            map_index(vp, vn, *pp.add(1 + i))
+                .is_ok_and(|j| ets_match_term(*pp.add(1 + pn + i), *vp.add(1 + vn + j), caps))
+        });
     }
     if pat & TAG_MASK == TAG_CONS && val & TAG_MASK == TAG_CONS {
         unsafe {
@@ -281,31 +291,18 @@ pub extern "C" fn mana_rt_ets_match(ctx: *mut ProcCtx, tab: u64, pattern: u64) -
             matches.push(caps.into_iter().map(|(_, v)| v).collect());
         }
     }
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 2, NIL, NIL];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    let mut roots = Roots::new(ctx);
+    let out = roots.push(NIL);
     for caps in matches.iter().rev() {
-        let mut inner = NIL;
+        let inner = roots.push(NIL);
         for &v in caps.iter().rev() {
-            let cell = alloc_nursery(ctx, 2);
-            unsafe {
-                *cell = v;
-                *cell.add(1) = inner;
-            }
-            inner = cell as u64 | TAG_CONS;
+            roots.prepend(inner, v);
         }
-        fr[3] = inner;
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = fr[3];
-            *cell.add(1) = fr[2];
-        }
-        fr[2] = cell as u64 | TAG_CONS;
+        let inner_list = roots.get(inner);
+        roots.truncate(inner);
+        roots.prepend(out, inner_list);
     }
-    let out = fr[2];
-    ctx.roots_head = saved;
-    out
+    roots.get(out)
 }
 
 pub(crate) static ETS_TABLES: std::sync::Mutex<Vec<(u64, u8)>> = std::sync::Mutex::new(Vec::new());
@@ -328,6 +325,7 @@ pub(crate) fn ets_kind(tab: u64) -> u8 {
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_new(_ctx: *mut ProcCtx, name: u64, opts: u64) -> u64 {
     let mut kind = ETS_SET;
+    let mut named = false;
     let mut cur = opts;
     while cur & TAG_MASK == TAG_CONS {
         let p = (cur & !TAG_MASK) as *const u64;
@@ -337,11 +335,17 @@ pub extern "C" fn mana_rt_ets_new(_ctx: *mut ProcCtx, name: u64, opts: u64) -> u
             match atom_bytes(opt) {
                 b"bag" => kind = ETS_BAG,
                 b"duplicate_bag" => kind = ETS_DUP_BAG,
+                b"named_table" => named = true,
                 _ => {}
             }
         }
     }
     let mut tabs = ETS_TABLES.lock().unwrap();
+    if !named {
+        let tid = make_ref_term();
+        tabs.push((tid, kind));
+        return tid;
+    }
     match tabs
         .iter()
         .position(|&(t, _)| mana_rt_eq_exact(t, name) == 1)
@@ -493,234 +497,293 @@ pub extern "C" fn mana_rt_ets_take(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64
     out
 }
 
-pub(crate) fn ets_select_matches(
-    spec: u64,
-    tab: u64,
-    out_heads: &mut Vec<u64>,
-) -> Result<usize, ()> {
-    let mut heads: Vec<u64> = Vec::new();
+/// The result expression of a match spec clause. `Lit` holds an index into the
+/// root frame.
+enum MatchBody {
+    Object,
+    AllCaptures,
+    Capture(i64),
+    Lit(usize),
+    Tuple(Vec<MatchBody>),
+    Cons(Box<MatchBody>, Box<MatchBody>),
+    Map(Vec<(MatchBody, MatchBody)>),
+}
+
+struct MatchClause {
+    head: usize,
+    body: MatchBody,
+}
+
+/// Reads a match spec. Roots every term that it keeps. TODO(ets): guards and
+/// the functions of the match spec language.
+fn parse_match_spec(roots: &mut Roots, spec: u64) -> Result<Vec<MatchClause>, ()> {
+    let mut clauses = Vec::new();
     let mut cur = spec;
-    while cur & TAG_MASK == TAG_CONS {
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return Err(());
+        }
         let p = (cur & !TAG_MASK) as *const u64;
         let clause = unsafe { *p };
         cur = unsafe { *p.add(1) };
-        if clause & TAG_MASK != TAG_BOXED || clause == 0 {
+        let Some(&[head, guards, body]) = tuple_elems(clause) else {
+            return Err(());
+        };
+        if guards != NIL {
             return Err(());
         }
-        unsafe {
-            let cp = clause as *const u64;
-            if *cp != (3 << 8) | KIND_TUPLE {
-                return Err(());
-            }
-            if *cp.add(2) != NIL {
-                return Err(()); // TODO(ets): guards
-            }
-            heads.push(*cp.add(1));
+        let mut caps = Vec::new();
+        ets_match_vars(head, &mut caps);
+        // The value of a body is its last expression.
+        let mut last = None;
+        let mut exprs = body;
+        while exprs & TAG_MASK == TAG_CONS {
+            let p = (exprs & !TAG_MASK) as *const u64;
+            last = Some(parse_match_body(roots, unsafe { *p }, &caps)?);
+            exprs = unsafe { *p.add(1) };
         }
+        if exprs != NIL {
+            return Err(());
+        }
+        clauses.push(MatchClause {
+            head: roots.push(head),
+            body: last.ok_or(())?,
+        });
     }
-    let guard = ETS_STORE.lock().unwrap();
-    let mut count = 0usize;
-    if let Some(rows) = guard.as_ref() {
-        for &(t, _, v) in rows {
-            if t != tab {
-                continue;
+    Ok(clauses)
+}
+
+pub(crate) fn tuple_elems(t: u64) -> Option<&'static [u64]> {
+    if t & TAG_MASK != TAG_BOXED || t == 0 {
+        return None;
+    }
+    let p = t as *const u64;
+    let header = unsafe { *p };
+    (header & 0xff == KIND_TUPLE)
+        .then(|| unsafe { std::slice::from_raw_parts(p.add(1), (header >> 8) as usize) })
+}
+
+/// The number of a match variable such as '$1'.
+fn match_var(t: u64) -> Option<i64> {
+    if t & TAG_MASK != TAG_ATOM {
+        return None;
+    }
+    let digits = atom_bytes(t).strip_prefix(b"$")?;
+    if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    std::str::from_utf8(digits).unwrap().parse().ok()
+}
+
+fn ets_match_vars(pat: u64, out: &mut Vec<i64>) {
+    if let Some(n) = match_var(pat) {
+        out.push(n);
+    } else if let Some(elems) = tuple_elems(pat) {
+        elems.iter().for_each(|&e| ets_match_vars(e, out));
+    } else if let Some((p, n)) = map_parts(pat) {
+        (0..n).for_each(|i| ets_match_vars(unsafe { *p.add(1 + n + i) }, out));
+    } else if pat & TAG_MASK == TAG_CONS {
+        let p = (pat & !TAG_MASK) as *const u64;
+        ets_match_vars(unsafe { *p }, out);
+        ets_match_vars(unsafe { *p.add(1) }, out);
+    }
+}
+
+fn parse_match_body(roots: &mut Roots, t: u64, vars: &[i64]) -> Result<MatchBody, ()> {
+    if let Some(n) = match_var(t) {
+        return if vars.contains(&n) {
+            Ok(MatchBody::Capture(n))
+        } else {
+            Err(())
+        };
+    }
+    if t & TAG_MASK == TAG_ATOM {
+        return Ok(match atom_bytes(t) {
+            b"$_" => MatchBody::Object,
+            b"$$" => MatchBody::AllCaptures,
+            _ => MatchBody::Lit(roots.push(t)),
+        });
+    }
+    if let Some(elems) = tuple_elems(t) {
+        return match elems {
+            &[inner] => {
+                let elems = tuple_elems(inner).ok_or(())?;
+                let parts: Result<_, _> = elems
+                    .iter()
+                    .map(|&e| parse_match_body(roots, e, vars))
+                    .collect();
+                Ok(MatchBody::Tuple(parts?))
             }
-            for &h in &heads {
-                let mut caps = Vec::new();
-                if ets_match_term(h, v, &mut caps) {
-                    count += 1;
-                    out_heads.push(v);
-                    break;
+            &[tag, value] if tag & TAG_MASK == TAG_ATOM && atom_bytes(tag) == b"const" => {
+                Ok(MatchBody::Lit(roots.push(value)))
+            }
+            _ => Err(()),
+        };
+    }
+    if t & TAG_MASK == TAG_CONS && t != NIL {
+        let p = (t & !TAG_MASK) as *const u64;
+        let (h, tl) = unsafe { (*p, *p.add(1)) };
+        return Ok(MatchBody::Cons(
+            Box::new(parse_match_body(roots, h, vars)?),
+            Box::new(parse_match_body(roots, tl, vars)?),
+        ));
+    }
+    if let Some((p, n)) = map_parts(t) {
+        let mut pairs = Vec::with_capacity(n);
+        for i in 0..n {
+            let (k, v) = unsafe { (*p.add(1 + i), *p.add(1 + n + i)) };
+            pairs.push((
+                parse_match_body(roots, k, vars)?,
+                parse_match_body(roots, v, vars)?,
+            ));
+        }
+        return Ok(MatchBody::Map(pairs));
+    }
+    Ok(MatchBody::Lit(roots.push(t)))
+}
+
+/// Builds the result term. The captures and the object live in the table, so
+/// the GC does not move them. The result is not rooted.
+fn build_match_body(roots: &mut Roots, body: &MatchBody, caps: &[(i64, u64)], obj: u64) -> u64 {
+    let base = roots.len();
+    let out = match body {
+        MatchBody::Object => obj,
+        MatchBody::Capture(n) => caps.iter().find(|&&(cn, _)| cn == *n).unwrap().1,
+        MatchBody::Lit(i) => roots.get(*i),
+        MatchBody::AllCaptures => {
+            let list = roots.push(NIL);
+            for &(_, v) in caps.iter().rev() {
+                roots.prepend(list, v);
+            }
+            roots.get(list)
+        }
+        MatchBody::Cons(h, t) => {
+            let head = build_match_body(roots, h, caps, obj);
+            let head = roots.push(head);
+            let tail = build_match_body(roots, t, caps, obj);
+            let tail = roots.push(tail);
+            roots.cons(head, tail)
+        }
+        MatchBody::Tuple(elems) => {
+            for e in elems {
+                let v = build_match_body(roots, e, caps, obj);
+                roots.push(v);
+            }
+            let t = alloc_nursery(roots.ctx, 1 + elems.len());
+            unsafe {
+                *t = ((elems.len() as u64) << 8) | KIND_TUPLE;
+                for i in 0..elems.len() {
+                    *t.add(1 + i) = roots.get(base + i);
                 }
             }
+            t as u64
         }
-    }
-    Ok(count)
+        MatchBody::Map(pairs) => {
+            for (k, v) in pairs {
+                let k = build_match_body(roots, k, caps, obj);
+                roots.push(k);
+                let v = build_match_body(roots, v, caps, obj);
+                roots.push(v);
+            }
+            let n = pairs.len();
+            let m = alloc_nursery(roots.ctx, 1 + 2 * n);
+            unsafe {
+                *m = ((n as u64) << 8) | KIND_MAP;
+                for i in 0..n {
+                    *m.add(1 + i) = roots.get(base + 2 * i);
+                    *m.add(1 + n + i) = roots.get(base + 2 * i + 1);
+                }
+            }
+            mana_rt_map_norm(m as u64)
+        }
+    };
+    roots.truncate(base);
+    out
+}
+
+/// The first clause that matches `row`, with its captures in order.
+fn match_row<'c>(
+    roots: &Roots,
+    clauses: &'c [MatchClause],
+    row: u64,
+) -> Option<(&'c MatchBody, Vec<(i64, u64)>)> {
+    clauses.iter().find_map(|c| {
+        let mut caps = Vec::new();
+        ets_match_term(roots.get(c.head), row, &mut caps).then(|| {
+            caps.sort_by_key(|&(n, _)| n);
+            (&c.body, caps)
+        })
+    })
+}
+
+/// select_count and select_delete take a row only if the body gives `true`.
+fn row_selected(roots: &Roots, clauses: &[MatchClause], row: u64) -> bool {
+    let value = match match_row(roots, clauses, row) {
+        Some((MatchBody::Lit(i), _)) => roots.get(*i),
+        Some((MatchBody::Capture(n), caps)) => caps.iter().find(|&&(cn, _)| cn == *n).unwrap().1,
+        _ => return false,
+    };
+    value == known().true_a
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_select_count(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let mut hits = Vec::new();
-    match ets_select_matches(spec, tab, &mut hits) {
-        Ok(n) => ((n as u64) << 3) | TAG_SMALL,
-        Err(()) => raise_badarg(ctx),
-    }
+    let mut roots = Roots::new(ctx);
+    let Ok(clauses) = parse_match_spec(&mut roots, spec) else {
+        return raise_badarg(roots.ctx);
+    };
+    let guard = ETS_STORE.lock().unwrap();
+    let n = guard
+        .iter()
+        .flatten()
+        .filter(|&&(t, _, v)| t == tab && row_selected(&roots, &clauses, v))
+        .count();
+    ((n as u64) << 3) | TAG_SMALL
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_select_delete(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let mut hits: Vec<u64> = Vec::new();
-    let n = match ets_select_matches(spec, tab, &mut hits) {
-        Ok(n) => n,
-        Err(()) => return raise_badarg(ctx),
+    let mut roots = Roots::new(ctx);
+    let Ok(clauses) = parse_match_spec(&mut roots, spec) else {
+        return raise_badarg(roots.ctx);
     };
+    let mut n = 0u64;
     let mut guard = ETS_STORE.lock().unwrap();
     if let Some(rows) = guard.as_mut() {
-        rows.retain(|&(t, _, v)| !(t == tab && hits.iter().any(|&h| mana_rt_eq_exact(h, v) == 1)));
+        rows.retain(|&(t, _, v)| {
+            let gone = t == tab && row_selected(&roots, &clauses, v);
+            n += gone as u64;
+            !gone
+        });
     }
-    ((n as u64) << 3) | TAG_SMALL
-}
-
-/// Match-spec body term substitution. '$N' becomes the capture. '$_' becomes
-/// the object. '$$' becomes the list of all captures. {X}, an arity-1 tuple,
-/// is the tuple escape of X.
-pub(crate) fn ets_subst_body(ctx: &mut ProcCtx, body: u64, caps: &[(i64, u64)], obj: u64) -> u64 {
-    if body & TAG_MASK == TAG_ATOM {
-        let b = atom_bytes(body);
-        if b == b"$_" {
-            return obj;
-        }
-        if b == b"$$" {
-            let mut list = NIL;
-            let mut sorted: Vec<&(i64, u64)> = caps.iter().collect();
-            sorted.sort_by_key(|&&(n, _)| n);
-            for &&(_, v) in sorted.iter().rev() {
-                let cell = alloc_nursery(ctx, 2);
-                unsafe {
-                    *cell = v;
-                    *cell.add(1) = list;
-                }
-                list = cell as u64 | TAG_CONS;
-            }
-            return list;
-        }
-        if b.len() >= 2 && b[0] == b'$' && b[1..].iter().all(|c| c.is_ascii_digit()) {
-            let n: i64 = std::str::from_utf8(&b[1..]).unwrap().parse().unwrap_or(0);
-            if let Some(&(_, v)) = caps.iter().find(|&&(cn, _)| cn == n) {
-                return v;
-            }
-        }
-        return body;
-    }
-    if body & TAG_MASK == TAG_BOXED && body != 0 {
-        unsafe {
-            let p = body as *const u64;
-            if *p & 0xff == KIND_TUPLE && (*p >> 8) == 1 {
-                let inner = *p.add(1);
-                if inner & TAG_MASK == TAG_BOXED
-                    && inner != 0
-                    && *(inner as *const u64) & 0xff == KIND_TUPLE
-                {
-                    let ip = inner as *const u64;
-                    let n = (*ip >> 8) as usize;
-                    let saved = ctx.roots_head;
-                    let mut fields: Vec<u64> = Vec::with_capacity(n);
-                    let mut fr = vec![0u64; 2 + n];
-                    fr[0] = saved;
-                    fr[1] = n as u64;
-                    ctx.roots_head = fr.as_ptr() as u64;
-                    for i in 0..n {
-                        let ip = inner as *const u64;
-                        let fv = ets_subst_body(ctx, *ip.add(1 + i), caps, obj);
-                        fr[2 + i] = fv;
-                        fields.push(0);
-                    }
-                    let t = alloc_nursery(ctx, 1 + n);
-                    unsafe {
-                        *t = ((n as u64) << 8) | KIND_TUPLE;
-                        for i in 0..n {
-                            *t.add(1 + i) = fr[2 + i];
-                        }
-                    }
-                    let _ = fields;
-                    ctx.roots_head = saved;
-                    return t as u64;
-                }
-            }
-        }
-    }
-    body
+    (n << 3) | TAG_SMALL
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_select(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let mut clauses: Vec<(u64, u64)> = Vec::new();
-    let mut cur = spec;
-    while cur & TAG_MASK == TAG_CONS {
-        let p = (cur & !TAG_MASK) as *const u64;
-        let clause = unsafe { *p };
-        cur = unsafe { *p.add(1) };
-        if clause & TAG_MASK != TAG_BOXED || clause == 0 {
-            return raise_badarg(ctx);
-        }
-        unsafe {
-            let cp = clause as *const u64;
-            if *cp != (3 << 8) | KIND_TUPLE {
-                return raise_badarg(ctx);
-            }
-            let guards = *cp.add(2);
-            if guards != NIL {
-                return raise_badarg(ctx); // TODO(ets): guards
-            }
-            let body_list = *cp.add(3);
-            if body_list & TAG_MASK != TAG_CONS {
-                return raise_badarg(ctx);
-            }
-            let bp = (body_list & !TAG_MASK) as *const u64;
-            clauses.push((*cp.add(1), *bp));
-        }
-    }
-    let rows: Vec<u64> = {
+    let mut roots = Roots::new(ctx);
+    let Ok(clauses) = parse_match_spec(&mut roots, spec) else {
+        return raise_badarg(roots.ctx);
+    };
+    // Match under the lock, and allocate after it.
+    let hits: Vec<_> = {
         let guard = ETS_STORE.lock().unwrap();
         guard
-            .as_ref()
-            .map(|rows| {
-                rows.iter()
-                    .filter(|(t, _, _)| mana_rt_eq_exact(*t, tab) == 1)
-                    .map(|&(_, _, v)| v)
-                    .collect()
-            })
-            .unwrap_or_default()
+            .iter()
+            .flatten()
+            .filter(|&&(t, _, _)| t == tab)
+            .filter_map(|&(_, _, v)| match_row(&roots, &clauses, v).map(|(b, caps)| (b, caps, v)))
+            .collect()
     };
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 2, NIL, NIL];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    let mut results: Vec<u64> = Vec::new();
-    for row in rows {
-        for &(head, body) in &clauses {
-            let mut caps = Vec::new();
-            if ets_match_term(head, row, &mut caps) {
-                caps.sort_by_key(|&(n, _)| n);
-                results.push(ets_subst_body(ctx, body, &caps, row));
-                break;
-            }
-        }
-        while let Some(r) = results.pop() {
-            fr[3] = r;
-            let cell = alloc_nursery(ctx, 2);
-            unsafe {
-                *cell = fr[3];
-                *cell.add(1) = fr[2];
-            }
-            fr[2] = cell as u64 | TAG_CONS;
-        }
+    let out = roots.push(NIL);
+    for (body, caps, row) in hits.iter().rev() {
+        let v = build_match_body(&mut roots, body, caps, *row);
+        roots.prepend(out, v);
     }
-    let mut out = NIL;
-    fr[3] = NIL;
-    let mut cur = fr[2];
-    while cur & TAG_MASK == TAG_CONS {
-        let p = (cur & !TAG_MASK) as *const u64;
-        let v = unsafe { *p };
-        cur = unsafe { *p.add(1) };
-        fr[2] = cur;
-        let mut fr3 = [0u64, 2, v, out];
-        fr3[0] = ctx.roots_head;
-        ctx.roots_head = fr3.as_ptr() as u64;
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = fr3[2];
-            *cell.add(1) = fr3[3];
-        }
-        ctx.roots_head = fr3[0];
-        out = cell as u64 | TAG_CONS;
-        fr[3] = out;
-    }
-    ctx.roots_head = saved;
-    out
+    roots.get(out)
 }
 
 #[no_mangle]
