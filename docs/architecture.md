@@ -1,8 +1,8 @@
 # Architecture
 
 This document explains the design choices of manallvm and the reasons for
-them. It describes the system as it is today. For contributor rules and the
-module map of each crate, read `AGENTS.md`.
+them. It describes the system as it is today. For contributor rules, read
+`AGENTS.md`. The crate docs hold the module maps.
 
 ## What manallvm is
 
@@ -197,8 +197,8 @@ O(live heap) per collection, so it is off by default, like the verifiers
 of Go (`gccheckmark`), HotSpot (`VerifyAfterGC`), and SpiderMonkey (zeal
 mode 15).
 
-The invariants that these checks catch, and the remaining gaps against the
-Go runtime, are listed in `AGENTS.md`, section "Memory safety".
+The invariants that these checks catch are listed in `AGENTS.md`, section
+"Runtime and GC rules".
 
 ## BIF cuts
 
