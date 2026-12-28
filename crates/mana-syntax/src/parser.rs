@@ -605,7 +605,7 @@ impl Parser {
             let value = parse_value(self)?;
             self.expect(Tok::Gt)?;
             self.expect(Tok::LParen)?;
-            let spec = self.parse_comma_exprs(Tok::RParen)?;
+            let spec = self.parse_bin_spec()?;
             if wrapped {
                 self.skip_annotation()?;
                 self.expect(Tok::RParen)?;
@@ -617,6 +617,23 @@ impl Parser {
         }
         self.expect(Tok::BinClose)?;
         Ok(segs)
+    }
+
+    fn parse_bin_spec(&mut self) -> PResult<BinSpec> {
+        let args = self.parse_comma_exprs(Tok::RParen)?;
+        let [size, unit, ty, flags] = <[Expr; 4]>::try_from(args).map_err(|args| {
+            format!(
+                "line {}: bitstring segment spec has {} args, want 4",
+                self.line(),
+                args.len()
+            )
+        })?;
+        Ok(BinSpec {
+            size,
+            unit,
+            ty,
+            flags,
+        })
     }
 
     fn parse_var_list(&mut self) -> PResult<Vec<String>> {
@@ -878,5 +895,27 @@ end
 "#;
         let m = parse_module(src).expect("parse");
         assert_eq!(m.definitions.len(), 1);
+    }
+
+    #[test]
+    fn names_the_binary_segment_arguments() {
+        let module = |spec: &str| {
+            format!(
+                "module 'm' ['f'/1]\n    attributes []\n'f'/1 =\n    fun (V) -> #{{#<V>({})}}#\nend\n",
+                spec
+            )
+        };
+        let m = parse_module(&module("8,1,'integer',['unsigned'|['big']]")).expect("parse");
+        let Expr::Binary(segs) = &m.definitions[0].1.body else {
+            panic!("not a binary: {:?}", m.definitions[0].1.body);
+        };
+        let spec = &segs[0].spec;
+        assert_eq!(spec.size, Expr::Lit(Literal::Int(8)));
+        assert_eq!(spec.unit, Expr::Lit(Literal::Int(1)));
+        assert_eq!(spec.ty, Expr::Lit(Literal::Atom("integer".into())));
+        assert!(matches!(spec.flags, Expr::Cons(..)));
+
+        let err = parse_module(&module("8,1,'integer'")).unwrap_err();
+        assert!(err.contains("has 3 args, want 4"), "{}", err);
     }
 }

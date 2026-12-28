@@ -740,7 +740,8 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
             for s in segs {
                 collect_edges(&s.value, out, letrec_bound);
                 s.spec
-                    .iter()
+                    .exprs()
+                    .into_iter()
                     .for_each(|x| collect_edges(x, out, letrec_bound));
             }
         }

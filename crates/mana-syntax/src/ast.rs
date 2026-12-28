@@ -30,7 +30,27 @@ pub enum Literal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BinSegment<V> {
     pub value: V,
-    pub spec: Vec<Expr>,
+    pub spec: BinSpec,
+}
+
+/// The arguments of a segment, `#<Value>(Size, Unit, Type, Flags)`, as
+/// `erlc +to_core` prints them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BinSpec {
+    /// An integer, a variable, `'all'`, or `'undefined'` for a utf segment.
+    pub size: Expr,
+    /// An integer, or `'undefined'` for a utf segment.
+    pub unit: Expr,
+    /// An atom: `'integer'`, `'binary'`, `'float'`, `'utf8'`, and so on.
+    pub ty: Expr,
+    /// A list of atoms: signedness, then endianness.
+    pub flags: Expr,
+}
+
+impl BinSpec {
+    pub fn exprs(&self) -> [&Expr; 4] {
+        [&self.size, &self.unit, &self.ty, &self.flags]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

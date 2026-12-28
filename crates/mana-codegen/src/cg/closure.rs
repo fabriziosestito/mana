@@ -109,7 +109,10 @@ pub(crate) fn free_vars(e: &Expr, bound: &mut HashSet<String>, out: &mut BTreeSe
         Expr::Binary(segs) => {
             for s in segs {
                 free_vars(&s.value, bound, out);
-                s.spec.iter().for_each(|x| free_vars(x, bound, out));
+                s.spec
+                    .exprs()
+                    .into_iter()
+                    .for_each(|x| free_vars(x, bound, out));
             }
         }
         Expr::Map { pairs, update } => {

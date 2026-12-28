@@ -96,7 +96,10 @@ pub(crate) fn frame_prepass(e: &Expr, vars: &mut BTreeSet<String>, nodes: &mut u
         Expr::Binary(segs) => {
             for s in segs {
                 frame_prepass(&s.value, vars, nodes);
-                s.spec.iter().for_each(|x| frame_prepass(x, vars, nodes));
+                s.spec
+                    .exprs()
+                    .into_iter()
+                    .for_each(|x| frame_prepass(x, vars, nodes));
             }
         }
         Expr::Map { pairs, update } => {

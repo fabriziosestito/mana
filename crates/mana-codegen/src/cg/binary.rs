@@ -63,12 +63,12 @@ pub(crate) fn coalesce_bit_runs(
         }
         out.push(mana_syntax::BinSegment {
             value: Box::new(acc),
-            spec: vec![
-                Expr::Lit(Literal::Int((total / 8) as i64)),
-                Expr::Lit(Literal::Int(8)),
-                Expr::Lit(Literal::Atom("integer".to_string())),
-                Expr::Lit(Literal::Nil),
-            ],
+            spec: mana_syntax::BinSpec {
+                size: Expr::Lit(Literal::Int((total / 8) as i64)),
+                unit: Expr::Lit(Literal::Int(8)),
+                ty: Expr::Lit(Literal::Atom("integer".to_string())),
+                flags: Expr::Lit(Literal::Nil),
+            },
         });
         Ok(())
     };
@@ -87,14 +87,8 @@ pub(crate) fn coalesce_bit_runs(
     Ok(out)
 }
 
-pub(crate) fn parse_seg_spec(spec: &[Expr]) -> Result<SegSpec, String> {
-    if spec.len() != 4 {
-        return Err(format!(
-            "bitstring segment spec has {} args, want 4",
-            spec.len()
-        ));
-    }
-    let ty = match &spec[2] {
+pub(crate) fn parse_seg_spec(spec: &mana_syntax::BinSpec) -> Result<SegSpec, String> {
+    let ty = match &spec.ty {
         Expr::Lit(Literal::Atom(a)) => a.as_str(),
         other => {
             return Err(format!(
@@ -103,14 +97,14 @@ pub(crate) fn parse_seg_spec(spec: &[Expr]) -> Result<SegSpec, String> {
             ))
         }
     };
-    let unit = match &spec[1] {
+    let unit = match &spec.unit {
         Expr::Lit(Literal::Int(u)) => *u,
         // A utf8/utf16/utf32 segment carries 'undefined' as its size and unit.
         _ if ty == "utf8" => 0,
         _ => return Err("bitstring segment unit is not a constant".into()),
     };
     let mut flags = Vec::new();
-    atom_list(&spec[3], &mut flags);
+    atom_list(&spec.flags, &mut flags);
     let little = flags.iter().any(|f| f == "little" || f == "native");
     let signed = flags.iter().any(|f| f == "signed");
     let const_bytes_of = |sz: i64| -> Result<u64, String> {
@@ -123,7 +117,7 @@ pub(crate) fn parse_seg_spec(spec: &[Expr]) -> Result<SegSpec, String> {
         }
         Ok((bits / 8) as u64)
     };
-    let kind = match (ty, &spec[0]) {
+    let kind = match (ty, &spec.size) {
         ("utf8", _) => SegKind::Utf8,
         ("integer", Expr::Lit(Literal::Int(sz))) => {
             let bits = sz * unit;
