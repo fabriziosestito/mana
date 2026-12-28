@@ -35,6 +35,7 @@ extern "C" {
     fn mana_rt_native_make_binary(ctx: *mut ProcCtx, ptr: *const u8, len: usize) -> u64;
     fn mana_rt_native_make_int(ctx: *mut ProcCtx, v: i64) -> u64;
     fn mana_rt_native_make_uint(ctx: *mut ProcCtx, v: u64) -> u64;
+    fn mana_rt_native_make_int_decimal(ctx: *mut ProcCtx, ptr: *const u8, len: usize) -> u64;
     fn mana_rt_native_make_float(ctx: *mut ProcCtx, v: f64) -> u64;
     fn mana_rt_native_make_atom(ptr: *const u8, len: usize) -> u64;
     fn mana_rt_native_raise_badarg(ctx: *mut ProcCtx) -> u64;
@@ -252,6 +253,12 @@ impl Env {
     pub fn uint(&mut self, v: u64) -> H {
         let t = unsafe { mana_rt_native_make_uint(self.ctx, v) };
         self.track(t)
+    }
+    /// An integer of any size from its decimal digits, or `None` if `digits`
+    /// is not an integer.
+    pub fn int_decimal(&mut self, digits: &[u8]) -> Option<H> {
+        let t = unsafe { mana_rt_native_make_int_decimal(self.ctx, digits.as_ptr(), digits.len()) };
+        (t != 0).then(|| self.track(t))
     }
     pub fn float(&mut self, v: f64) -> H {
         let t = unsafe { mana_rt_native_make_float(self.ctx, v) };

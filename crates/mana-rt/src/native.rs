@@ -43,6 +43,19 @@ pub extern "C" fn mana_rt_native_make_uint(ctx: *mut ProcCtx, v: u64) -> u64 {
     make_int_mag(ctx, false, &[v])
 }
 
+/// Builds an integer term from ASCII decimal digits with an optional sign.
+/// Returns 0, which is not a term, if the bytes are not an integer.
+#[no_mangle]
+pub extern "C" fn mana_rt_native_make_int_decimal(
+    ctx: *mut ProcCtx,
+    ptr: *const u8,
+    len: usize,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+    parse_int_term(ctx, bytes, 10).unwrap_or(0)
+}
+
 /// Builds a boxed float term.
 #[no_mangle]
 pub extern "C" fn mana_rt_native_make_float(ctx: *mut ProcCtx, v: f64) -> u64 {

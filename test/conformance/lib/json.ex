@@ -17,6 +17,9 @@ defmodule Conf.Json do
     IO.puts(inspect(json.decode!(~s([1,2.5,-3,"x",{"k":"v"}]))))
     IO.puts(inspect(json.decode!(~s({"unicode":"héllo","empty":{},"nil":null}))))
 
+    # Integers past 64 bits stay exact.
+    IO.puts(inspect(json.decode!("[123456789012345678901234567890,-18446744073709551617]")))
+
     # roundtrips: decode(encode(x)) == x
     inputs = [
       %{"k" => "v", "n" => 42, "list" => [1, 2, 3]},

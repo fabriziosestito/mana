@@ -7,8 +7,7 @@
 //!   - atom :nil / :null  -> JSON null. JSON null -> :nil on decode.
 //!   - :true / :false     -> JSON booleans
 //!   - other atoms        -> their name as a JSON string
-//!   - integer / float    -> JSON number. Decode gives i64, else float.
-//!                           Encode keeps bignums exact.
+//!   - integer / float    -> JSON number. Integers of any size stay exact.
 //!   - binary             -> JSON string (UTF-8)
 //!   - proper list / nil  -> JSON array. An improper list -> {:error, ...}.
 //!   - map                -> JSON object. Keys must be atom, binary, or
@@ -42,7 +41,10 @@ pub extern "C" fn mana_json_native_decode_1(ctx: *mut ProcCtx, input: u64) -> u6
         Err(_) => return build_error(ctx, b"decode_error"),
     };
     let mut env = unsafe { Env::new(ctx) };
-    let h = value_to_term(&mut env, &value);
+    let Some(h) = value_to_term(&mut env, &value) else {
+        drop(env);
+        return build_error(ctx, b"decode_error");
+    };
     let ok = env.atom(b"ok");
     let t = env.tuple(&[ok, h]);
     env.get(t)
@@ -196,36 +198,38 @@ fn escape_str(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-fn value_to_term(env: &mut Env, v: &Value) -> H {
-    match v {
+/// `None` if a number does not fit in a finite float.
+fn value_to_term(env: &mut Env, v: &Value) -> Option<H> {
+    Some(match v {
         Value::Null => env.atom(b"nil"),
         Value::Bool(true) => env.atom(b"true"),
         Value::Bool(false) => env.atom(b"false"),
         Value::Number(n) => {
             let s = n.as_str();
-            if s.bytes().any(|c| c == b'.' || c == b'e' || c == b'E') {
-                env.float(s.parse::<f64>().unwrap_or(0.0))
-            } else if let Ok(i) = s.parse::<i64>() {
-                env.int(i)
+            if s.bytes().any(|c| matches!(c, b'.' | b'e' | b'E')) {
+                let f: f64 = s.parse().ok().filter(|f: &f64| f.is_finite())?;
+                env.float(f)
             } else {
-                env.float(s.parse::<f64>().unwrap_or(0.0))
+                env.int_decimal(s.as_bytes())?
             }
         }
         Value::String(s) => env.binary(s.as_bytes()),
         Value::Array(items) => {
-            let hs: Vec<H> = items.iter().map(|it| value_to_term(env, it)).collect();
+            let hs = items
+                .iter()
+                .map(|it| value_to_term(env, it))
+                .collect::<Option<Vec<H>>>()?;
             env.list(&hs)
         }
         Value::Object(map) => {
-            let pairs: Vec<(H, H)> = map
+            let pairs = map
                 .iter()
                 .map(|(k, val)| {
                     let kh = env.binary(k.as_bytes());
-                    let vh = value_to_term(env, val);
-                    (kh, vh)
+                    Some((kh, value_to_term(env, val)?))
                 })
-                .collect();
+                .collect::<Option<Vec<(H, H)>>>()?;
             env.map(&pairs)
         }
-    }
+    })
 }
