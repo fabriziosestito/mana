@@ -9,7 +9,30 @@ defmodule Conf.Format do
     for {f, args} <- formats(), do: show(f, args)
     :io.format(~c"~w ~s~n", [1, ~c"two"])
     :io.format(~c"plain~n")
+    put_chars()
     :ok
+  end
+
+  # Data that is not text prints nothing.
+  defp put_chars do
+    for data <- [
+          <<255>>,
+          [<<255>>],
+          ["a", <<255>>],
+          <<"ab", 0xC3>>,
+          [255, ?\n],
+          [0xD800],
+          [:x],
+          :x,
+          [<<0xC3>>, <<0xA9>>],
+          [<<0xC3>>, 0xA9]
+        ] do
+      try do
+        :erlang.display(:io.put_chars(data))
+      rescue
+        ArgumentError -> :erlang.display(:badarg)
+      end
+    end
   end
 
   # The bytes, so a wrong encoding is visible.

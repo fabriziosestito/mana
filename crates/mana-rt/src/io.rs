@@ -23,7 +23,7 @@ pub extern "C" fn mana_rt_uncaught(ctx: *mut ProcCtx) -> ! {
 pub extern "C" fn mana_rt_io_put_chars(ctx: *mut ProcCtx, device: u64, data: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let mut out = Vec::new();
-    if chardata_flatten(data, &mut out).is_err() {
+    if chardata_flatten(data, &mut out).is_err() || std::str::from_utf8(&out).is_err() {
         return raise_badarg(ctx);
     }
     use std::io::Write;
