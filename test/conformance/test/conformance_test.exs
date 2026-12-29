@@ -55,10 +55,9 @@ defmodule ConformanceTest do
     end
   end
 
-  # Subject: compile with mana. The out dir survives across runs, together with
-  # its core-cache of dumped stdlib beams (mtime-keyed). A cold stdlib chase
-  # costs minutes. A warm one is a single manac invocation. Only the binary must
-  # be fresh.
+  # Subject: compile with mana. The out dir survives across runs, because its
+  # manifest makes the next build a single manac invocation. Only the binary
+  # must be fresh.
   defp compile(mod_str) do
     out_dir = Path.join(System.tmp_dir!(), "mana_conf_#{mod_str}")
     File.rm(Path.join(out_dir, "app"))

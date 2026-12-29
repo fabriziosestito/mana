@@ -20,8 +20,9 @@ defmodule Mix.Tasks.Mana.Compile do
   its Core Erlang, and compiles again. A manifest records the final module
   list, so the next build runs in one pass.
 
-  Output goes to `_mana/` by default. It holds the extracted `.core` files
-  (kept for debugging) and the final binary `_mana/app`.
+  Output goes to `_mana/` by default. It holds the final binary `_mana/app`.
+  The extracted `.core` files of the project and its dependencies are in
+  `mana_cores/` of the build directory.
   """
 
   use Mix.Task
@@ -95,9 +96,7 @@ defmodule Mix.Tasks.Mana.Compile do
 
     cores =
       for beam <- beams do
-        core = Path.join(out, Path.basename(beam, ".beam") <> ".core")
-        dump_if_stale(consolidated(beam, protocols), core)
-        core
+        dump(consolidated(beam, protocols), out)
       end
 
     cores = cores ++ entry_cores
@@ -411,19 +410,7 @@ defmodule Mix.Tasks.Mana.Compile do
   defp locate_and_dump(module, out, cut) do
     case locate_beam(module, cut) do
       {:ok, beam} ->
-        beam = consolidated(beam, consolidated_dir(out))
-
-        cache =
-          if String.starts_with?(beam, [Mix.Project.build_path(), out]) do
-            Path.join(out, "core-cache")
-          else
-            shared_cache_dir()
-          end
-
-        File.mkdir_p!(cache)
-        core = Path.join(cache, module <> ".core")
-        dump_if_stale(beam, core)
-        {:ok, core}
+        {:ok, dump(consolidated(beam, consolidated_dir(out)), out)}
 
       :error ->
         :error
@@ -490,6 +477,27 @@ defmodule Mix.Tasks.Mana.Compile do
       _ ->
         :error
     end
+  end
+
+  # Builds with other output directories dump the same modules, so the core file
+  # of a module is next to its beam, not in `out`.
+  defp dump(beam, out) do
+    cache =
+      cond do
+        String.starts_with?(beam, out <> "/") ->
+          Path.join(out, "core-cache")
+
+        String.starts_with?(beam, Mix.Project.build_path()) ->
+          Path.join(Mix.Project.build_path(), "mana_cores")
+
+        true ->
+          shared_cache_dir()
+      end
+
+    File.mkdir_p!(cache)
+    core = Path.join(cache, Path.basename(beam, ".beam") <> ".core")
+    dump_if_stale(beam, core)
+    core
   end
 
   defp dump_if_stale(beam, core) do
