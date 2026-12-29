@@ -7,6 +7,7 @@ defmodule Conf.Erl do
   def go do
     :conf_erl.booleans()
     :conf_erl.map_generators()
+    :conf_erl.comprehensions()
     :ok
   end
 end

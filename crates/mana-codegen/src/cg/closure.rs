@@ -171,7 +171,55 @@ pub(crate) fn pattern_vars(p: &Pattern, out: &mut Vec<String>) {
     }
 }
 
+/// The functions that `e` calls and does not define.
+fn free_funs(e: &Expr) -> Vec<FunName> {
+    let mut edges = Vec::new();
+    collect_edges(e, &mut edges, &mut HashSet::new());
+    edges
+        .into_iter()
+        .filter_map(|e| match e {
+            Edge::Local(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn has_captures(fun: &Fun, letrec_bound: &HashSet<FunName>) -> bool {
+    let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
+    let mut free = BTreeSet::new();
+    free_vars(&fun.body, &mut bound, &mut free);
+    !free.is_empty()
+        || (!letrec_bound.is_empty()
+            && free_funs(&fun.body)
+                .iter()
+                .any(|f| letrec_bound.contains(f)))
+}
+
 impl<'ctx, 'p> Cg<'ctx, 'p> {
+    /// The variables that the functions capture, and the letrec functions of
+    /// `scope` that they call. A closure of such a function is a capture too.
+    pub(crate) fn captures<'a>(
+        &self,
+        funs: impl Iterator<Item = &'a Fun>,
+        scope: &Scope<'ctx>,
+    ) -> (Vec<String>, Vec<(FunName, LetrecFun)>) {
+        let mut vars: BTreeSet<String> = BTreeSet::new();
+        let mut called: BTreeMap<FunName, LetrecFun> = BTreeMap::new();
+        for fun in funs {
+            let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
+            free_vars(&fun.body, &mut bound, &mut vars);
+            if !scope.funs.is_empty() {
+                called.extend(
+                    free_funs(&fun.body)
+                        .into_iter()
+                        .filter_map(|f| scope.funs.get(&f).cloned().map(|lf| (f, lf))),
+                );
+            }
+        }
+        vars.extend(called.values().map(|lf| lf.closure.clone()));
+        (vars.into_iter().collect(), called.into_iter().collect())
+    }
+
     pub(crate) fn compile_apply(
         &self,
         f: FunctionValue<'ctx>,
@@ -182,10 +230,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<(CallSiteValue<'ctx>, bool)> {
         match target {
             ApplyTarget::LocalFun(fname) => {
-                if let Some((lf, cl_slot)) = scope.funs.get(fname).copied() {
+                if let Some(LetrecFun { index, closure }) = scope.funs.get(fname).cloned() {
+                    let lf = self.lifted.borrow()[index];
                     let mut argv = self.eval_args(f, args, scope)?;
-                    let closure = self.reload(cl_slot)?;
-                    argv.push(closure.into());
+                    argv.push(self.read_var(scope, &closure)?.into());
                     if tail {
                         self.pop_frame()?;
                     }
@@ -413,48 +461,46 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         defs: &[(FunName, Fun)],
         scope: &Scope<'ctx>,
     ) -> CgResult<Scope<'ctx>> {
-        let mut free: BTreeSet<String> = BTreeSet::new();
-        for (_, fun) in defs {
-            let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
-            free_vars(&fun.body, &mut bound, &mut free);
-        }
-        let free: Vec<String> = free.into_iter().collect();
-
         let indices: Vec<usize> = defs
             .iter()
             .map(|(fname, fun)| {
                 self.declare_lift(&format!("{}_{}", fname.name, fname.arity), fun.params.len())
             })
             .collect();
-        let sibs: Vec<(FunName, usize)> = defs
-            .iter()
-            .map(|(fname, _)| fname.clone())
-            .zip(indices.iter().copied())
-            .collect();
-
         self.letrec_funs
             .borrow_mut()
             .extend(defs.iter().map(|(fname, _)| fname.clone()));
 
-        let first = self.lifted.borrow()[indices[0]];
-        let closure = self.make_closure(first, defs[0].1.params.len(), &free, scope)?;
-        let cl_slot = self.spill(closure)?;
+        // The group shadows functions of the same name around it.
+        let mut outer = scope.clone();
+        for (fname, _) in defs {
+            outer.funs.remove(fname);
+        }
+        let (captures, mut funs) = self.captures(defs.iter().map(|(_, fun)| fun), &outer);
+        let closure = format!("closure${}", indices[0]);
+        funs.extend(defs.iter().zip(&indices).map(|((fname, _), &index)| {
+            let closure = closure.clone();
+            (fname.clone(), LetrecFun { index, closure })
+        }));
 
-        for ((_, fun), idx) in defs.iter().zip(indices.iter()) {
+        let first = self.lifted.borrow()[indices[0]];
+        let term = self.make_closure(first, defs[0].1.params.len(), &captures, scope)?;
+        let slot = self.spill(term)?;
+
+        for ((_, fun), &f_index) in defs.iter().zip(&indices) {
             self.pending.borrow_mut().push(Lift {
-                f_index: *idx,
+                f_index,
                 params: fun.params.clone(),
-                captures: free.clone(),
-                sibs: sibs.clone(),
+                captures: captures.clone(),
+                own_closure: Some(closure.clone()),
+                funs: funs.clone(),
                 body: fun.body.clone(),
             });
         }
 
         let mut inner = scope.clone();
-        for (fname, idx) in &sibs {
-            let lf = self.lifted.borrow()[*idx];
-            inner.funs.insert(fname.clone(), (lf, cl_slot));
-        }
+        inner.vars.insert(closure, Binding::Slot(slot));
+        inner.funs.extend(funs);
         Ok(inner)
     }
 

@@ -135,22 +135,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .map_err(be)
             }
             Expr::Fun(fun) => {
-                let free: Vec<String> = {
-                    let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
-                    let mut out = BTreeSet::new();
-                    free_vars(&fun.body, &mut bound, &mut out);
-                    out.into_iter().collect()
-                };
+                let (captures, funs) = self.captures(std::iter::once(&**fun), scope);
                 let lifted = self.declare_lift("fun", fun.params.len());
                 self.pending.borrow_mut().push(Lift {
                     f_index: lifted,
                     params: fun.params.clone(),
-                    captures: free.clone(),
-                    sibs: Vec::new(),
+                    captures: captures.clone(),
+                    own_closure: None,
+                    funs,
                     body: fun.body.clone(),
                 });
                 let fv = self.lifted.borrow()[lifted];
-                self.make_closure(fv, fun.params.len(), &free, scope)
+                self.make_closure(fv, fun.params.len(), &captures, scope)
             }
             Expr::FunRef { module, fun } => {
                 if module.is_none() && scope.funs.contains_key(fun) {

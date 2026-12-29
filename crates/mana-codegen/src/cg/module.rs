@@ -421,18 +421,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.handlers.borrow_mut().clear();
             self.propagate_bb.set(None);
 
-            let closure_slot_name = "closure$".to_string();
             let mut var_names: Vec<String> = l.params.clone();
-            var_names.extend(l.captures.iter().cloned());
-            if !l.sibs.is_empty() {
-                var_names.push(closure_slot_name.clone());
-            }
-            let sib_names: Vec<FunName> = l.sibs.iter().map(|(n, _)| n.clone()).collect();
+            var_names.extend(l.captures.iter().chain(&l.own_closure).cloned());
+            let letrec_names: Vec<FunName> = l.funs.iter().map(|(n, _)| n.clone()).collect();
             let n = l.params.len() + 1;
             let vals: Vec<IntValue> = (0..n)
                 .map(|i| self.param_at(f, i, n))
                 .collect::<CgResult<_>>()?;
-            self.setup_frame(&l.body, &var_names, &sib_names)?;
+            self.setup_frame(&l.body, &var_names, &letrec_names)?;
 
             let mut scope = Scope::default();
             for (i, p) in l.params.iter().enumerate() {
@@ -453,16 +449,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     self.bind_var(&mut scope, cap, v)?;
                 }
             }
-            if !l.sibs.is_empty() && self.framed() {
-                self.bind_var(&mut scope, &closure_slot_name, closure)?;
-                let Binding::Slot(cl_slot) = scope.vars[&closure_slot_name] else {
-                    unreachable!("framed bind produced a register");
-                };
-                for (fname, idx) in &l.sibs {
-                    let sib = self.lifted.borrow()[*idx];
-                    scope.funs.insert(fname.clone(), (sib, cl_slot));
-                }
+            if let Some(name) = &l.own_closure {
+                self.bind_var(&mut scope, name, closure)?;
             }
+            scope.funs.extend(l.funs.iter().cloned());
             self.emit_reduction_check(f)?;
             let r = self.compile_tail(f, &l.body, &mut scope);
             self.patch_frame();

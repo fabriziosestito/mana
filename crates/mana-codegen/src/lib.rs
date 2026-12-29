@@ -58,7 +58,7 @@
 //! (see NREG).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use inkwell::basic_block::BasicBlock;
@@ -132,14 +132,27 @@ pub(crate) enum Binding<'ctx> {
 #[derive(Clone, Default)]
 pub(crate) struct Scope<'ctx> {
     pub(crate) vars: HashMap<String, Binding<'ctx>>,
-    pub(crate) funs: HashMap<FunName, (FunctionValue<'ctx>, u64)>,
+    pub(crate) funs: HashMap<FunName, LetrecFun>,
+}
+
+/// A letrec function. Its body reads the free variables of the group from the
+/// closure of the group.
+#[derive(Clone)]
+pub(crate) struct LetrecFun {
+    /// Index into `Cg::lifted`.
+    pub(crate) index: usize,
+    /// The variable that holds the closure.
+    pub(crate) closure: String,
 }
 
 pub(crate) struct Lift {
     pub(crate) f_index: usize,
     pub(crate) params: Vec<String>,
     pub(crate) captures: Vec<String>,
-    pub(crate) sibs: Vec<(FunName, usize)>,
+    /// The variable for the closure of the function itself.
+    pub(crate) own_closure: Option<String>,
+    /// The letrec functions that the body can call.
+    pub(crate) funs: Vec<(FunName, LetrecFun)>,
     pub(crate) body: Expr,
 }
 

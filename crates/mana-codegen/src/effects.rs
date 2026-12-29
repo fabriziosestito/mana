@@ -682,12 +682,7 @@ pub(crate) fn expr_may_gc(
         | Expr::Map { .. }
         | Expr::CallDyn { .. } => true,
         Expr::FunRef { .. } => false,
-        Expr::Fun(fun) => {
-            let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
-            let mut out = BTreeSet::new();
-            free_vars(&fun.body, &mut bound, &mut out);
-            !out.is_empty()
-        }
+        Expr::Fun(fun) => has_captures(fun, letrec_bound),
         Expr::Binary(segs) => !binary_all_const(segs),
         Expr::Apply { target, args } => {
             let target_gc = match target {
@@ -921,10 +916,7 @@ pub(crate) fn cond_may_gc(
         | Expr::CallDyn { .. } => *base = true,
         Expr::FunRef { .. } => {}
         Expr::Fun(fun) => {
-            let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
-            let mut out = BTreeSet::new();
-            free_vars(&fun.body, &mut bound, &mut out);
-            if !out.is_empty() {
+            if has_captures(fun, letrec_bound) {
                 *base = true;
             }
         }

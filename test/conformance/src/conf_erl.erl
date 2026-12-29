@@ -1,6 +1,6 @@
 %% The Erlang part of Conf.Erl.
 -module(conf_erl).
--export([booleans/0, map_generators/0]).
+-export([booleans/0, map_generators/0, comprehensions/0]).
 
 %% 'not', 'and', 'or', and 'xor' take only booleans. In a guard, another operand
 %% makes the clause fail.
@@ -49,6 +49,20 @@ map_generators() ->
     {_, _, Rest} = maps:next(maps:iterator(#{x => 1})),
     show([K || K := _ <- Rest]),
     show([catcher(fun() -> [K || K := _ <- X] end) || X <- [[], none, 1, [0 | b], {a, b, c}]]).
+
+%% The loop of an inner generator calls the loop of an outer one.
+comprehensions() ->
+    L = [1, 2, 3],
+    show([{X, Y} || X <- L, X > 1, Y <- [a, b]]),
+    show([{X, Y, Z} || X <- L, Y <- lists:seq(1, X), Z <- [X * Y], Z rem 2 =:= 0]),
+    show([[{X, Y, Z} || Y <- L, Z <- L, Y < Z] || X <- L, X =/= 2]),
+    show([{A, B, C, D} || A <- [1, 2], B <- [A, 3], C <- [B, 4], D <- [A + B + C]]),
+    show(<< <<X, Y>> || X <- L, <<Y>> <= <<"ab">> >>),
+    show([X + Y || <<X>> <= <<1, 2>>, Y <- L, X =/= Y]),
+    show(lists:sum([F(Y) || X <- lists:seq(1, 50), F <- [fun(Z) -> Z * X end], Y <- lists:seq(1, 50)])),
+    show([catcher(fun() -> {X, Y} end) || X <- L, Y <- [hd([X])], is_integer(Y)]),
+    show(length([{X, [Y], integer_to_list(X * Y)} || X <- lists:seq(1, 80), Y <- lists:seq(1, 80), X < Y])),
+    show(catcher(fun() -> [{X, Y} || X <- L, Y <- X] end)).
 
 catcher(F) ->
     try F() catch Class:Reason -> {Class, Reason} end.
