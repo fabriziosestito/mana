@@ -1,19 +1,102 @@
 use super::*;
 use std::collections::{BTreeMap, HashMap};
+use std::os::unix::ffi::OsStringExt;
+
+/// The variables that Erlang code reads and that ports pass on. As on BEAM, a
+/// change does not reach the environment of the C libraries.
+pub(crate) fn os_env() -> std::sync::MutexGuard<'static, BTreeMap<Vec<u8>, Vec<u8>>> {
+    static ENV: std::sync::LazyLock<std::sync::Mutex<BTreeMap<Vec<u8>, Vec<u8>>>> =
+        std::sync::LazyLock::new(|| {
+            let vars = std::env::vars_os().map(|(k, v)| (k.into_vec(), v.into_vec()));
+            std::sync::Mutex::new(vars.collect())
+        });
+    ENV.lock().unwrap()
+}
+
+/// The bytes of a charlist that can cross the system interface.
+fn env_text(t: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let is_list = t == NIL || t & TAG_MASK == TAG_CONS;
+    (is_list && chardata_flatten(t, &mut bytes).is_ok() && !bytes.contains(&0)).then_some(bytes)
+}
 
 #[no_mangle]
 pub extern "C" fn mana_rt_os_getenv(ctx: *mut ProcCtx, name: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let mut bytes = Vec::new();
-    if chardata_flatten(name, &mut bytes).is_err() {
-        return raise_badarg(ctx);
-    }
-    let Ok(name) = String::from_utf8(bytes) else {
+    let Some(name) = env_text(name) else {
         return raise_badarg(ctx);
     };
-    match std::env::var(&name) {
-        Ok(v) => bytes_to_byte_list(ctx, v.as_bytes()),
-        Err(_) => known().false_a,
+    let value = os_env().get(&name).cloned();
+    match value {
+        Some(v) => os_text_to_list(ctx, &v),
+        None => known().false_a,
+    }
+}
+
+/// Unsets the variable when `value` is 0.
+#[no_mangle]
+pub extern "C" fn mana_rt_os_putenv(ctx: *mut ProcCtx, name: u64, value: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(name) = env_text(name).filter(|n| !n.contains(&b'=')) else {
+        return raise_badarg(ctx);
+    };
+    if value == 0 {
+        os_env().remove(&name);
+        return known().true_a;
+    }
+    let Some(value) = env_text(value) else {
+        return raise_badarg(ctx);
+    };
+    os_env().insert(name, value);
+    known().true_a
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_os_env(ctx: *mut ProcCtx) -> u64 {
+    let vars = os_env().clone();
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let list = roots.push(NIL);
+    let (name, value) = (roots.push(NIL), roots.push(NIL));
+    for (k, v) in vars.iter().rev() {
+        let t = os_text_to_list(roots.ctx, k);
+        roots.set(name, t);
+        let t = os_text_to_list(roots.ctx, v);
+        roots.set(value, t);
+        let pair = alloc_nursery(roots.ctx, 3);
+        unsafe {
+            *pair = (2 << 8) | KIND_TUPLE;
+            *pair.add(1) = roots.get(name);
+            *pair.add(2) = roots.get(value);
+        }
+        roots.prepend(list, pair as u64);
+    }
+    roots.get(list)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_os_getpid(ctx: *mut ProcCtx) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    bytes_to_charlist(ctx, std::process::id().to_string().as_bytes())
+}
+
+/// `init:get_plain_arguments/0`
+#[no_mangle]
+pub extern "C" fn mana_rt_plain_arguments(ctx: *mut ProcCtx) -> u64 {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let list = roots.push(NIL);
+    for arg in args.into_iter().rev() {
+        let arg = os_text_to_list(roots.ctx, &arg.into_vec());
+        roots.prepend(list, arg);
+    }
+    roots.get(list)
+}
+
+/// Codepoints, or bytes if the text is not UTF-8.
+fn os_text_to_list(ctx: &mut ProcCtx, text: &[u8]) -> u64 {
+    match std::str::from_utf8(text) {
+        Ok(_) => utf8_to_codepoint_list(ctx, text),
+        Err(_) => bytes_to_charlist(ctx, text),
     }
 }
 

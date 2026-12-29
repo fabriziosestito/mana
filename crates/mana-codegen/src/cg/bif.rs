@@ -44,10 +44,24 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if module == "init" {
             // A native binary has no emulator flags.
-            self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            return match name {
-                "get_arguments" => Ok(self.nil()),
-                _ => self.atom_term("error"),
+            return match (name, args.len()) {
+                ("get_arguments", 0) => Ok(self.nil()),
+                ("get_plain_arguments", 0) => {
+                    let args = self
+                        .builder
+                        .build_call(
+                            self.rt_p_i64("mana_rt_plain_arguments"),
+                            &[self.ctx_val().into()],
+                            "plain.args",
+                        )
+                        .map_err(be)?;
+                    Ok(call_result(args)?.into_int_value())
+                }
+                ("get_argument", 1) => {
+                    self.compile_value(f, &args[0], scope)?;
+                    self.atom_term("error")
+                }
+                _ => self.emit_missing_call_abort(f, module, name, args.len()),
             };
         }
         if module == "io" {

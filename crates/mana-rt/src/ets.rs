@@ -1025,13 +1025,11 @@ pub extern "C" fn mana_rt_ets_select(ctx: *mut ProcCtx, tab: u64, spec: u64) -> 
     roots.get(out)
 }
 
-/// Seeds the table `elixir_config` with the URI scheme to default-port entries
-/// that `elixir:start/2` inserts on BEAM, for example `{{uri, <<"http">>}, 80}`.
-/// The closed world never boots the :elixir application, and URI.default_port/1
-/// reads this table. Without it, any HTTP request whose Host header omits a port
-/// crashes in the response path.
+/// Creates the table `elixir_config` with the entries that `elixir:start/2` and
+/// the command line insert on BEAM. The closed world never boots the :elixir
+/// application, and `URI.default_port/1` and `System.argv/0` read this table.
 #[no_mangle]
-pub extern "C" fn mana_rt_seed_uri_defaults(ctx: *mut ProcCtx) {
+pub extern "C" fn mana_rt_seed_elixir_config(ctx: *mut ProcCtx) {
     let ctx = unsafe { &mut *ctx };
     let uri = atom_intern(b"uri");
     let defaults: &[(&[u8], i64)] = &[
@@ -1056,6 +1054,21 @@ pub extern "C" fn mana_rt_seed_uri_defaults(ctx: *mut ProcCtx) {
         let port = ((port << 3) as u64) | TAG_SMALL;
         let row = [(2 << 8) | KIND_TUPLE, key.as_ptr() as u64, port];
         mana_rt_ets_insert(ctx, tab, row.as_ptr() as u64, 0);
+    }
+    let mut roots = Roots::new(ctx);
+    let argv = roots.push(NIL);
+    for arg in std::env::args_os().skip(1).collect::<Vec<_>>().iter().rev() {
+        let arg = bytes_to_new_bin(roots.ctx, arg.as_encoded_bytes());
+        roots.prepend(argv, arg);
+    }
+    let settings: [(&[u8], u64); 3] = [
+        (b"argv", roots.get(argv)),
+        (b"no_halt", known().false_a),
+        (b"at_exit", NIL),
+    ];
+    for (key, value) in settings {
+        let row = [(2 << 8) | KIND_TUPLE, atom_intern(key), value];
+        mana_rt_ets_insert(roots.ctx, tab, row.as_ptr() as u64, 0);
     }
 }
 

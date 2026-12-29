@@ -215,7 +215,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     &[(1_000_000_000u64 << 3) | TAG_SMALL],
                 ),
                 ("os", "system_time", 1) => ("mana_rt_system_time", 0, &[]),
+                ("os", "env", 0) => ("mana_rt_os_env", 0, &[]),
                 ("os", "getenv", 1) => ("mana_rt_os_getenv", 0, &[]),
+                ("os", "putenv", 2) => ("mana_rt_os_putenv", 0, &[]),
+                ("os", "unsetenv", 1) => ("mana_rt_os_putenv", 0, &[0]),
+                ("os", "getpid", 0) => ("mana_rt_os_getpid", 0, &[]),
                 // TODO(port): System.cmd uses Erlang ports.
                 ("Elixir.System", "cmd", 2) => ("mana_rt_system_cmd", 0, &[NIL]),
                 ("Elixir.System", "cmd", 3) => ("mana_rt_system_cmd", 0, &[]),
@@ -546,11 +550,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .build_call(self.rt_register_atoms(), &atom_args, "")
             .map_err(be)?;
 
-        // Seed the table in elixir_config that maps URI schemes to default
-        // ports. BEAM does this in elixir:start/2.
         self.builder
             .build_call(
-                self.rt_p_void("mana_rt_seed_uri_defaults"),
+                self.rt_p_void("mana_rt_seed_elixir_config"),
                 &[ctx.into()],
                 "",
             )
