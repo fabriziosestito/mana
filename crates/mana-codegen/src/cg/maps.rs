@@ -281,7 +281,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("update", 3) => {
-                let callee = self.rt_fn("mana_rt_map_update_exact", || {
+                let callee = self.rt_fn("mana_rt_maps_update", || {
                     self.i64t.fn_type(
                         &[
                             BasicMetadataTypeEnum::PointerType(self.ptrt),

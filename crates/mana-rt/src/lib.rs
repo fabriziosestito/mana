@@ -84,9 +84,11 @@
 //!   and `decode_packet.rs` hold sockets, files, and packet decoding.
 //! * `port.rs` holds the ports, which run external programs.
 //! * `system.rs` holds time, timers, and system info. `ets.rs` holds ets,
-//!   persistent_term, and the application env. `apply.rs` holds the export
-//!   table, apply, and the code BIFs. `entry.rs` holds the start and the end of the
-//!   program. `native.rs` holds the ABI for
+//!   persistent_term, and the application env. `atomics.rs` holds atomics and
+//!   counters. `apply.rs` holds the export table, apply, and the code BIFs.
+//!   `entry.rs` holds the start and the end of the program. `os_signal.rs`
+//!   holds the signals of the operating system. `stacktrace.rs` holds the
+//!   function that raised an error. `native.rs` holds the ABI for
 //!   `Mana.Native` packages.
 //!
 //! TODO(stacks): process stacks are fixed (`ROOT_STACK_BYTES`, `STACK_BYTES`).
@@ -134,6 +136,7 @@ mod re;
 mod reactor;
 mod sched;
 mod signals;
+mod stacktrace;
 mod system;
 mod tcp;
 mod term;
@@ -162,6 +165,7 @@ pub(crate) use promoted::*;
 pub(crate) use reactor::*;
 pub(crate) use sched::*;
 pub(crate) use signals::*;
+pub(crate) use stacktrace::*;
 pub(crate) use system::*;
 pub(crate) use tcp::*;
 pub(crate) use term::*;

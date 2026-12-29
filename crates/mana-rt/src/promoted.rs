@@ -114,6 +114,19 @@ pub(crate) fn shared_tuple(ctx: &mut ProcCtx, items: &[Promoted]) -> Promoted {
     Promoted(p as u64)
 }
 
+pub(crate) fn shared_list(ctx: &mut ProcCtx, items: &[Promoted]) -> Promoted {
+    let mut tail = NIL;
+    for item in items.iter().rev() {
+        let cell = alloc_shared(ctx, 2);
+        unsafe {
+            *cell = item.0;
+            *cell.add(1) = tail;
+        }
+        tail = cell as u64 | TAG_CONS;
+    }
+    Promoted(tail)
+}
+
 pub(crate) fn shared_bin(ctx: &mut ProcCtx, bytes: &[u8]) -> Promoted {
     let words = 1 + bytes.len().div_ceil(8);
     let p = alloc_shared(ctx, words);

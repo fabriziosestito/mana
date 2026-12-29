@@ -202,6 +202,7 @@ pub struct ProcCtx {
     /// `(address, is_cons)` of the eternal terms allocated since the last minor
     /// collection. Only these can have young fields.
     pub(crate) fresh_eternals: Vec<(usize, bool)>,
+    pub(crate) error_site: Option<ErrorSite>,
 }
 
 const _: () = {
@@ -289,6 +290,7 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
         homed: Vec::new(),
         retired: VecDeque::new(),
         fresh_eternals: Vec::new(),
+        error_site: None,
     }));
     global.scheds[sched_id]
         .ctx_addr
@@ -502,6 +504,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         ctx.roots_head = p.saved_roots;
         ctx.exc_class = p.saved_exc_class;
         ctx.exc_reason = p.saved_exc_reason;
+        ctx.error_site = None;
         ctx.reductions = REDUCTIONS_PER_SLICE;
         ctx.current = pid;
         ctx.current_cell = (cell as *const ProcessCell) as usize;

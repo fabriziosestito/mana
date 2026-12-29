@@ -129,6 +129,7 @@ pub(crate) fn walk_proc_shared_roots(p: &mut Process, mut f: impl FnMut(*mut u64
 }
 
 pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
+    ctx.error_site = None;
     let g = ctx.global;
     let used_before = g.old_used.load(Ordering::Relaxed);
     let mut worklist: Vec<u64> = Vec::new();
@@ -402,6 +403,7 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
                 frame = *frame as *mut u64;
             }
             octx.exc_class = forward_major(octx.exc_class, from, &mut top, &mut worklist);
+            octx.error_site = None;
             octx.exc_reason = forward_major(octx.exc_reason, from, &mut top, &mut worklist);
         }
         {

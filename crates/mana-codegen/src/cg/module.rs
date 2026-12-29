@@ -300,6 +300,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     pub(crate) fn compile_fn(&self, fname: &FunName, fun: &Fun) -> CgResult<()> {
+        self.cur_fun.replace(Some(fname.clone()));
         let f = self.fns.borrow()[fname];
         let entry = self.ctx.append_basic_block(f, "entry");
         self.builder.position_at_end(entry);
@@ -448,6 +449,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     pub(crate) fn compile_lift(&self, f: FunctionValue<'ctx>, l: &Lift) -> CgResult<()> {
+        self.cur_fun.replace(None);
         {
             let entry = self.ctx.append_basic_block(f, "entry");
             self.builder.position_at_end(entry);

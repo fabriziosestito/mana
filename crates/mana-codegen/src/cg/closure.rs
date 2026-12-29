@@ -561,6 +561,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let saved_memset = self.frame_memset.get();
             let saved_len_store = self.frame_len_store.get();
             let saved_skip = self.frame_skip.get();
+            let saved_fun = self.cur_fun.take();
 
             let entry = self.ctx.append_basic_block(shim, "entry");
             self.builder.position_at_end(entry);
@@ -587,6 +588,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.frame_memset.set(saved_memset);
             self.frame_len_store.set(saved_len_store);
             self.frame_skip.set(saved_skip);
+            self.cur_fun.replace(saved_fun);
             if let Err(e) = r {
                 let msg = format!("fun {}:{}/{}: {}", target_mod, fname.name, fname.arity, e);
                 self.warn(format!("{} stubbed", msg));

@@ -468,8 +468,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = self.call_apply3(&rooted)?;
                 self.check_exc(f, v)
             }
-            // TODO(stacktraces): stacktraces are not built.
-            Expr::PrimOp { name, .. } if name == "build_stacktrace" => Ok(self.nil()),
+            Expr::PrimOp { name, .. } if name == "build_stacktrace" => {
+                let build = self.rt_fn("mana_rt_build_stacktrace", || self.c_fn_type(0));
+                let call = self
+                    .builder
+                    .build_call(build, &[self.ctx_val().into()], "stacktrace")
+                    .map_err(be)?;
+                Ok(call_result(call)?.into_int_value())
+            }
             // The writable-binary accumulator seed for <<acc/binary, ...>>
             // append loops (for example Base.decode64). The argument is only a
             // capacity hint.

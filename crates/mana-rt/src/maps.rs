@@ -142,7 +142,11 @@ pub extern "C" fn mana_rt_map_get(ctx: *mut ProcCtx, key: u64, m: u64) -> u64 {
     };
     match map_index(p, n, key) {
         Ok(i) => unsafe { *p.add(1 + n + i) },
-        Err(_) => raise_map_err(ctx, false, key),
+        Err(_) => {
+            raise_map_err(ctx, false, key);
+            note_error_site(ctx, "maps", "get", &[key, m]);
+            EXC_SENTINEL
+        }
     }
 }
 
@@ -220,6 +224,16 @@ pub extern "C" fn mana_rt_map_from_list(ctx: *mut ProcCtx, list: u64) -> u64 {
         }
     }
     mana_rt_map_norm(newp as u64)
+}
+
+/// `maps:update/3`. The stacktrace of a map update has no such frame.
+#[no_mangle]
+pub extern "C" fn mana_rt_maps_update(ctx: *mut ProcCtx, key: u64, val: u64, m: u64) -> u64 {
+    let updated = mana_rt_map_update_exact(ctx, key, val, m);
+    if updated == EXC_SENTINEL && map_parts(m).is_some() {
+        note_error_site(unsafe { &mut *ctx }, "maps", "update", &[key, val, m]);
+    }
+    updated
 }
 
 #[no_mangle]

@@ -144,7 +144,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if name == "error" && args.len() == 3 {
             // TODO(stacktraces): error/3 drops the error_info options.
-            self.compile_raise(f, "error", &args[..1], scope)?;
+            self.compile_raise(f, "error", &args[..2], scope)?;
             return Ok(self.i64t.get_undef());
         }
         if name == "nif_error" {

@@ -205,7 +205,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
 - `Logger` and `logger` calls do nothing (`TODO(logger)`).
 - `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`).
-- Stacktraces are not built (`TODO(stacktraces)`).
+- A stacktrace has at most one frame: the function that raised, with its arguments (`TODO(stacktraces)`). Elixir reads the map of a `KeyError` from it. Most errors have no frame.
 - ETS supports part of the match spec language and part of the functions of `ets` (`TODO(ets)`).
 - Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
 - There is no distribution.

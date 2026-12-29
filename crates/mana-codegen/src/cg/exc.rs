@@ -99,6 +99,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bind_var(scope, &evars[1], reason)
             }
             3 => {
+                let callee = self.rt_fn("mana_rt_catch", || {
+                    self.ctx
+                        .void_type()
+                        .fn_type(&[BasicMetadataTypeEnum::PointerType(self.ptrt)], false)
+                });
+                self.builder
+                    .build_call(callee, &[self.ctx_val().into()], "")
+                    .map_err(be)?;
                 self.bind_var(scope, &evars[0], class)?;
                 self.bind_var(scope, &evars[1], reason)?;
                 self.bind_var(scope, &evars[2], class)
@@ -220,8 +228,31 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             };
             Ok((class, reason))
         })();
+        let caller = self.cur_fun.borrow().clone();
+        let mut letrec = self.letrec_funs.borrow().clone();
+        let args = match (name, args, caller) {
+            // The reason is in no root, so the arguments must not collect.
+            ("error", [_, args, ..], Some(caller))
+                if !raise_arg_may_gc(args, &self.module_name, self.gc_set, &mut letrec) =>
+            {
+                Some((self.compile_value(f, args, scope), caller))
+            }
+            _ => None,
+        };
         self.eternal_alloc.set(was);
         let (class, reason) = result?;
+        if let Some((args, caller)) = args {
+            let callee = self.rt_fn("mana_rt_note_error_args", || {
+                let mut params = vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
+                params.resize(5, BasicMetadataTypeEnum::IntType(self.i64t));
+                self.ctx.void_type().fn_type(&params, false)
+            });
+            let module = self.atom_term(&self.module_name)?;
+            let function = self.atom_term(&caller.name)?;
+            let mut argv: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+            argv.extend([reason, module, function, args?].map(BasicMetadataValueEnum::from));
+            self.builder.build_call(callee, &argv, "").map_err(be)?;
+        }
         self.emit_raise(f, class, reason)
     }
 }

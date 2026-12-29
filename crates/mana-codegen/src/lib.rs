@@ -170,6 +170,8 @@ pub(crate) struct Cg<'ctx, 'p> {
     /// The letrec functions of the module. A call of one may collect.
     pub(crate) letrec_funs: RefCell<HashSet<FunName>>,
     pub(crate) module_name: String,
+    /// `None` in a lifted function.
+    pub(crate) cur_fun: RefCell<Option<FunName>>,
     pub(crate) gc_set: &'p GcSet,
     pub(crate) raise_set: &'p GcSet,
     pub(crate) tbaa_kind: u32,
@@ -339,6 +341,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             servers: RefCell::new(Vec::new()),
             handlers: RefCell::new(Vec::new()),
             propagate_bb: Cell::new(None),
+            cur_fun: Default::default(),
             var_slots: Default::default(),
             next_slot: Cell::new(0),
             slot_cap: Cell::new(0),
