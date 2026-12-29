@@ -154,6 +154,8 @@ pub(crate) struct Cg<'ctx, 'p> {
     pub(crate) lifted: RefCell<Vec<FunctionValue<'ctx>>>,
     pub(crate) pending: RefCell<Vec<Lift>>,
     pub(crate) lift_counter: Cell<u32>,
+    /// The letrec functions of the module. A call of one may collect.
+    pub(crate) letrec_funs: RefCell<HashSet<FunName>>,
     pub(crate) module_name: String,
     pub(crate) gc_set: &'p GcSet,
     pub(crate) raise_set: &'p GcSet,
@@ -302,6 +304,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             lifted: Default::default(),
             pending: Default::default(),
             lift_counter: Cell::new(0),
+            letrec_funs: RefCell::default(),
             module_name: module_name.to_string(),
             gc_set,
             raise_set,

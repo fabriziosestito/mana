@@ -432,6 +432,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .zip(indices.iter().copied())
             .collect();
 
+        self.letrec_funs
+            .borrow_mut()
+            .extend(defs.iter().map(|(fname, _)| fname.clone()));
+
         let first = self.lifted.borrow()[indices[0]];
         let closure = self.make_closure(first, defs[0].1.params.len(), &free, scope)?;
         let cl_slot = self.spill(closure)?;

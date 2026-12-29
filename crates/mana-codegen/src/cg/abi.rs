@@ -189,7 +189,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     pub(crate) fn expr_gc(&self, e: &Expr) -> bool {
-        let mut letrec = HashSet::new();
+        let mut letrec = self.letrec_funs.borrow_mut();
         expr_may_gc(e, &self.module_name, self.gc_set, &mut letrec)
     }
 
