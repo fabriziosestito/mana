@@ -87,8 +87,9 @@
 //!   `compare.rs` holds term order, equality, and the list and tuple BIFs.
 //!   `maps.rs`, `binary.rs`, `convert.rs`, `io.rs`, `etf.rs`, `re.rs`,
 //!   `crypto.rs`, and `codec.rs` (zlib) hold the other data BIFs.
-//! * `reactor.rs` holds the mio thread. `tcp.rs`, `file.rs`, `prim_file.rs`,
-//!   and `decode_packet.rs` hold sockets, files, and packet decoding.
+//! * `reactor.rs` holds the mio thread. `tcp.rs` and `inet_opts.rs` hold
+//!   sockets and their options. `file.rs`, `prim_file.rs`, and
+//!   `decode_packet.rs` hold files and packet decoding.
 //! * `port.rs` holds the ports, which run external programs.
 //! * `system.rs` holds time and timers. `stats.rs` holds `statistics/1` and
 //!   `system_info/1`. `ets.rs` holds ets and persistent_term, and
@@ -135,6 +136,7 @@ mod gc;
 mod gc_verify;
 mod group_leader;
 mod handles;
+mod inet_opts;
 mod io;
 mod maps;
 mod match_spec;
@@ -172,6 +174,7 @@ pub(crate) use gc::*;
 pub(crate) use gc_verify::*;
 pub(crate) use group_leader::*;
 pub(crate) use handles::*;
+pub(crate) use inet_opts::*;
 pub(crate) use io::*;
 pub(crate) use maps::*;
 pub(crate) use match_spec::*;

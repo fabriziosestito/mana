@@ -145,7 +145,12 @@ pub(crate) fn shared_bin(ctx: &mut ProcCtx, bytes: &[u8]) -> Promoted {
 }
 
 pub(crate) fn shared_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> Promoted {
-    let mut tail = NIL;
+    shared_bytes_onto(ctx, bytes, Promoted(NIL))
+}
+
+/// The list of the bytes with `tail` as its tail.
+pub(crate) fn shared_bytes_onto(ctx: &mut ProcCtx, bytes: &[u8], tail: Promoted) -> Promoted {
+    let mut tail = tail.0;
     for &b in bytes.iter().rev() {
         let cell = alloc_shared(ctx, 2);
         unsafe {

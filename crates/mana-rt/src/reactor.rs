@@ -2,10 +2,20 @@
 //! syscalls (TODO(io-pool)).
 
 use super::*;
+use std::os::fd::AsRawFd;
 
 pub(crate) enum SockSource {
     Listener(mio::net::TcpListener),
     Stream(mio::net::TcpStream),
+}
+
+impl SockSource {
+    pub(crate) fn fd(&self) -> std::os::fd::RawFd {
+        match self {
+            SockSource::Listener(l) => l.as_raw_fd(),
+            SockSource::Stream(s) => s.as_raw_fd(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -13,6 +23,8 @@ pub(crate) enum ActiveMode {
     Passive,
     Once,
     Always,
+    /// Passive after this many messages.
+    Count(u16),
 }
 
 pub(crate) struct SockEntry {
@@ -26,33 +38,28 @@ pub(crate) struct SockEntry {
     /// edge is missed.
     pub(crate) registered: bool,
     pub(crate) owner: usize,
-    pub(crate) active: ActiveMode,
     /// A scheduler is in `active_pump` for this socket. A second pump would
     /// reorder the messages.
     pub(crate) pumping: bool,
-    pub(crate) binary: bool,
     /// A send in progress. The others wait, so that no two sends mix.
     pub(crate) writer: Option<usize>,
-    /// Close the socket when the peer closes its side.
-    pub(crate) exit_on_close: bool,
+    pub(crate) opts: SockOpts,
     pub(crate) rbuf: Vec<u8>,
     pub(crate) recv_oct: u64,
     pub(crate) send_oct: u64,
 }
 
 impl SockEntry {
-    pub(crate) fn new(source: SockSource, owner: usize, opts: TcpOpts) -> SockEntry {
+    pub(crate) fn new(source: SockSource, owner: usize, opts: SockOpts) -> SockEntry {
         SockEntry {
             source,
             read_waiters: Vec::new(),
             write_waiters: Vec::new(),
             registered: false,
             owner,
-            active: opts.active,
             pumping: false,
-            binary: opts.binary,
             writer: None,
-            exit_on_close: opts.exit_on_close,
+            opts,
             rbuf: Vec::new(),
             recv_oct: 0,
             send_oct: 0,
@@ -108,7 +115,7 @@ impl Armed {
     }
 }
 
-/// Lock order: the state of a process, then `SOCKETS`.
+/// Lock order: the state of a process, `SOCKETS`, the old space.
 pub(crate) static SOCKETS: std::sync::Mutex<Handles<SockEntry>> =
     std::sync::Mutex::new(Handles::new());
 
@@ -188,7 +195,7 @@ pub(crate) fn reactor_thread(notifier: Notifier) {
             let closed = ev.is_read_closed() || ev.is_write_closed() || ev.is_error();
             if ev.is_readable() || closed {
                 woke |= entry.wake_waiters(idx, true);
-                if entry.active != ActiveMode::Passive {
+                if entry.opts.active != ActiveMode::Passive {
                     IO_ACTIVE.push(idx);
                     woke = true;
                 }

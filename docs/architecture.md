@@ -212,7 +212,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - Compressed bytes differ, and deflate always uses a 32K window.
 - Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
 - `Logger` and `logger` calls do nothing (`TODO(logger)`).
-- `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`).
+- `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`). The rare options of a socket, such as `bind_to_device` and `tclass`, raise an error that names the option. A send waits until the kernel has all of the data, so `delay_send` and the watermarks are stored but have no effect. After a timeout with `send_timeout_close`, the next send gives `closed` instead of `enotconn`, and `getopts` gives `einval`.
 - A stacktrace has at most one frame: the function that raised, with its arguments (`TODO(stacktraces)`). Elixir reads the map of a `KeyError` from it. Most errors have no frame.
 - `select_delete` and `select_replace` of ETS are atomic for each row, not for the table. `ets:info/2` does not support `stats`.
 - `process_info` gives `undefined` for the current function. It does not support `backtrace` and `garbage_collection_info`. It raises an error that names the item, and so do `statistics` and `system_info` for the items that have no meaning here.
