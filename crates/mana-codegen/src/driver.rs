@@ -385,7 +385,8 @@ pub(crate) fn action_key(
     if entry_here.is_some() {
         h.update(b"natives\0");
         for (tm, tf) in dyn_natives {
-            h.update(format!("{}:{}/{}\0", tm, tf.name, tf.arity).as_bytes());
+            let native = native_fn(tm, &tf.name, tf.arity);
+            h.update(format!("{}:{}/{} {:?}\0", tm, tf.name, tf.arity, native).as_bytes());
             dep_lines.extend(native_edges(tm, tf).iter().filter_map(&dep_line));
         }
     }

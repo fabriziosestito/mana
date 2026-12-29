@@ -171,7 +171,7 @@ pub(crate) fn reachable_funs(
                 }
             }
             for (pm, pf) in &fun.arg_pairs {
-                if is_bif_module(pm) {
+                if is_bif_module(pm) || is_native_module(pm) {
                     dyn_called.insert((pm.clone(), pf.clone()));
                 }
                 if let Some(target) = mod_by_name.get(pm.as_str()) {
@@ -297,9 +297,8 @@ pub(crate) fn reachable_funs(
                     continue
                 }
                 Edge::Remote(m, f) | Edge::Compiled(m, f) => (m, f),
-                Edge::RemoteAnyArity(m, _) if is_native_module(&m) => continue,
                 Edge::RemoteAnyArity(m, fa) => {
-                    if is_bif_module(&m) {
+                    if is_bif_module(&m) || is_native_module(&m) {
                         dyn_called.insert((m.clone(), fa.clone()));
                     }
                     if let Some(target) = mod_by_name.get(m.as_str()) {
@@ -308,7 +307,8 @@ pub(crate) fn reachable_funs(
                                 work.push((m.clone(), df.name.clone()));
                             }
                         }
-                    } else if !is_bif_module(&m) || is_partial_module(&m) {
+                    } else if !(is_bif_module(&m) || is_native_module(&m)) || is_partial_module(&m)
+                    {
                         missing_dyn.insert(m);
                     }
                     continue;
@@ -341,21 +341,13 @@ pub(crate) fn reachable_funs(
             (named && atoms_seen.contains(m))
                 || dyn_called.contains(&(m.to_string(), name.to_string()))
         };
-        for (m, funs) in NATIVE_FUNS {
-            for (name, arities) in *funs {
-                for &arity in arities.iter().filter(|&&a| dynamic(m, name, a)) {
-                    let f = FunName {
-                        name: name.to_string(),
-                        arity,
-                    };
-                    if dyn_natives.insert((m.to_string(), f.clone())) {
-                        edges.extend(
-                            native_edges(m, &f)
-                                .into_iter()
-                                .map(|e| (e, m.to_string(), f.clone())),
-                        );
-                    }
-                }
+        for (m, f) in native_funs().filter(|(m, f)| dynamic(m, &f.name, f.arity)) {
+            if dyn_natives.insert((m.clone(), f.clone())) {
+                edges.extend(
+                    native_edges(&m, &f)
+                        .into_iter()
+                        .map(|e| (e, m.clone(), f.clone())),
+                );
             }
         }
         for m in PARTIAL_MODULES {

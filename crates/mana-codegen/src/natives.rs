@@ -27,6 +27,24 @@ pub(crate) fn native_arities(module: &str, name: &str) -> &'static [usize] {
         .map_or(&[], |(_, arities)| arities)
 }
 
+/// The native functions of the runtime and of the native packages.
+pub(crate) fn native_funs() -> impl Iterator<Item = (String, FunName)> {
+    let runtime = NATIVE_FUNS.iter().flat_map(|(module, funs)| {
+        funs.iter()
+            .flat_map(move |(name, arities)| arities.iter().map(move |&a| (*module, *name, a)))
+    });
+    let packages = NATIVE_MODULES.get().into_iter().flat_map(|manifest| {
+        manifest
+            .fns
+            .keys()
+            .map(|(module, name, arity)| (module.as_str(), name.as_str(), *arity))
+    });
+    runtime.chain(packages).map(|(module, name, arity)| {
+        let name = name.to_string();
+        (module.to_string(), FunName { name, arity })
+    })
+}
+
 /// Codegen lowers these calls to `io:put_chars(io_lib:format(Format, Args))`.
 pub(crate) fn is_io_format(module: &str, name: &str, arity: usize) -> bool {
     module == "io" && matches!(name, "format" | "fwrite") && matches!(arity, 1..=3)

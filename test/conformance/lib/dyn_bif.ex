@@ -68,6 +68,26 @@ defmodule Conf.DynBif do
     show((&:maps.get/3).(1, %{}, :none))
     (&:io.format/2).("~w~n", [:fun_ref])
     (&:io.put_chars/2).(:standard_io, "fun ref\n")
+    package()
+  end
+
+  # The functions of a native package. On BEAM they return an error, so each
+  # dynamic result is compared with the result of a direct call.
+  defp package do
+    m = id(:mana_json_native)
+    decoded = :mana_json_native.decode("[1,2]")
+    encoded = :mana_json_native.encode(%{"a" => [1]})
+    show(m.decode("[1,2]") == decoded)
+    show(apply(m, id(:encode), [%{"a" => [1]}]) == encoded)
+    show(apply(:mana_json_native, :decode, ["[1,2]"]) == decoded)
+    show(apply(:mana_json_native, :decode, id(["[1,2]"])) == decoded)
+    show(apply(:mana_json_native, id(:decode), ["[1,2]"]) == decoded)
+    show(Enum.map(["[1,2]"], &:mana_json_native.decode/1) == [decoded])
+    show(:erlang.make_fun(m, id(:encode), 1).(%{"a" => [1]}) == encoded)
+    show(:erlang.function_exported(m, :decode, 1))
+    show(caught(fn -> apply(m, id(:nope), []) end))
+    show(caught(fn -> :mana_json_native.nope(id(1)) end))
+    show(caught(fn -> (&:mana_json_native.nope/2).(1, 2) end))
   end
 
   defp show(x), do: :erlang.display(x)
