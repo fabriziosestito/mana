@@ -1,8 +1,52 @@
-//! The end of the program: exit statuses, `erlang:halt`, `init:stop`, and the
+//! The start and the end of the program: the servers that BEAM starts with its
+//! applications, exit statuses, `erlang:halt`, `init:stop`, and the
 //! `System.at_exit/1` hooks. The statuses are those of `Kernel.CLI.run/1`.
 
 use super::*;
 use std::sync::atomic::AtomicI64;
+
+/// The name, the module, and the argument of the servers that the program
+/// calls.
+static SERVERS: Mutex<Vec<[u64; 3]>> = Mutex::new(Vec::new());
+
+/// The terms are atoms or `[]`.
+#[no_mangle]
+pub extern "C" fn mana_rt_add_server(_: *mut ProcCtx, name: u64, module: u64, arg: u64) -> u64 {
+    SERVERS.lock().push([name, module, arg]);
+    NIL
+}
+
+/// Starts the servers from the main process, before the entry.
+pub(crate) fn start_servers(ctx: &mut ProcCtx) {
+    let servers = std::mem::take(&mut *SERVERS.lock());
+    let mut roots = Roots::new(ctx);
+    let args = roots.push(NIL);
+    for [name, module, arg] in servers {
+        roots.set(args, NIL);
+        let local = alloc_nursery(roots.ctx, 3);
+        unsafe {
+            *local = (2 << 8) | KIND_TUPLE;
+            *local.add(1) = atom_intern(b"local");
+            *local.add(2) = name;
+        }
+        let local = roots.push(local as u64);
+        for t in [NIL, arg, module] {
+            roots.prepend(args, t);
+        }
+        let list = roots.cons(local, args);
+        let started = mana_rt_apply3(
+            roots.ctx,
+            atom_intern(b"gen_server"),
+            atom_intern(b"start"),
+            list,
+        );
+        let ok = tuple_elems(started).is_some_and(|t| t[0] == known().ok);
+        if started == EXC_SENTINEL || !ok {
+            eprintln!("mana: cannot start the server {}", term_text(name));
+            exit(1);
+        }
+    }
+}
 
 /// The status of `init:stop`, or a negative number. The program ends when a
 /// process next gives up its scheduler.

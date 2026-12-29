@@ -156,6 +156,7 @@ pub fn compile_program(
         funs: reachable,
         missing: missing_mods,
         dyn_natives,
+        servers,
     } = reachable_funs(
         units,
         entry_mod,
@@ -224,6 +225,7 @@ pub fn compile_program(
                             include,
                             entry_here,
                             &dyn_natives,
+                            &servers,
                             &gc_set,
                             &raise_set,
                             &missing_mods,
@@ -262,6 +264,7 @@ pub fn compile_program(
                     let cg = Cg::new(&context, &m.name, &gc_set, &raise_set);
                     *cg.missing.borrow_mut() = missing_mods.clone();
                     cg.is_entry_module.set(entry_here.is_some());
+                    *cg.servers.borrow_mut() = servers.clone();
                     cg.compile(m, include, entry_here)?;
                     if entry_here.is_some() {
                         cg.export_natives(&dyn_natives)?;
@@ -334,6 +337,7 @@ pub(crate) fn action_key(
     include: &HashSet<FunName>,
     entry_here: Option<&FunName>,
     dyn_natives: &BTreeSet<(String, FunName)>,
+    servers: &[&Server],
     gc_set: &GcSet,
     raise_set: &GcSet,
     missing: &HashSet<String>,
@@ -362,6 +366,10 @@ pub(crate) fn action_key(
             h.update(b"entry\0");
             h.update(e.name.as_bytes());
             h.update(b"\0");
+            for s in servers {
+                h.update(s.name.as_bytes());
+                h.update(b"\0");
+            }
         }
         None => {
             h.update(b"noentry\0");

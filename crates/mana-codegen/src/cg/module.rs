@@ -558,6 +558,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             )
             .map_err(be)?;
 
+        for server in self.servers.borrow().iter() {
+            let name = self.atom_term(server.name)?;
+            let module = self.atom_term(server.module)?;
+            let arg = match server.arg {
+                Some(arg) => self.atom_term(arg)?,
+                None => self.nil(),
+            };
+            let callee = self.rt_fn("mana_rt_add_server", || self.c_fn_type(3));
+            let args = [ctx.into(), name.into(), module.into(), arg.into()];
+            self.builder.build_call(callee, &args, "").map_err(be)?;
+        }
+
         let target = self.fns.borrow()[entry];
         let target = self.ccc_wrapper(target, 0);
         let entry_ptr = target.as_global_value().as_pointer_value();

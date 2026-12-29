@@ -84,7 +84,8 @@
 //!   `decode_packet.rs` hold sockets, files, and packet decoding.
 //! * `system.rs` holds time, timers, and system info. `ets.rs` holds ets,
 //!   persistent_term, and the application env. `apply.rs` holds the export
-//!   table, apply, and the code BIFs. `halt.rs` holds the end of the program. `native.rs` holds the ABI for
+//!   table, apply, and the code BIFs. `entry.rs` holds the start and the end of the
+//!   program. `native.rs` holds the ABI for
 //!   `Mana.Native` packages.
 //!
 //! TODO(stacks): process stacks are fixed (`ROOT_STACK_BYTES`, `STACK_BYTES`).
@@ -110,12 +111,12 @@ mod codec;
 mod compare;
 mod convert;
 mod decode_packet;
+mod entry;
 mod etf;
 mod ets;
 mod file;
 mod gc;
 mod gc_verify;
-mod halt;
 mod handles;
 mod io;
 mod maps;
@@ -137,11 +138,11 @@ pub(crate) use arith::*;
 pub(crate) use binary::*;
 pub(crate) use compare::*;
 pub(crate) use convert::*;
+pub(crate) use entry::*;
 pub(crate) use ets::*;
 pub(crate) use file::*;
 pub(crate) use gc::*;
 pub(crate) use gc_verify::*;
-pub(crate) use halt::*;
 pub(crate) use handles::*;
 pub(crate) use io::*;
 pub(crate) use maps::*;

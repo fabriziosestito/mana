@@ -5,7 +5,8 @@ defmodule Conf.Exit do
   """
   @cases ~w(halt halt0 halt3 halt_noflush halt_other_process halt_bad stop stop4
             normal shutdown shutdown_term shutdown2 exit_foo raise throw
-            linked_crash linked_normal)
+            linked_crash linked_normal at_exit at_exit_status at_exit_raise
+            at_exit_nested at_exit_halt no_halt)
 
   def cases, do: @cases
 
@@ -40,7 +41,7 @@ defmodule Conf.Exit do
   defp run("stop"), do: puts_then(fn -> :init.stop() end, &wait/0)
 
   defp run("stop4") do
-    puts_then(fn -> :init.stop(4) end, &wait/0)
+    puts_then(fn -> System.stop(4) end, &wait/0)
   end
 
   defp run("normal"), do: puts_then(fn -> exit(:normal) end)
@@ -54,6 +55,52 @@ defmodule Conf.Exit do
 
   defp run("linked_normal") do
     puts_then(fn -> spawn_link(fn -> exit(:normal) end) end, fn -> Process.sleep(50) end)
+  end
+
+  defp run("at_exit") do
+    System.at_exit(fn status -> IO.puts("first #{status}") end)
+    System.at_exit(fn status -> IO.puts("second #{status}") end)
+    IO.puts("end of entry")
+  end
+
+  defp run("at_exit_status") do
+    System.at_exit(fn status -> IO.puts("last #{status}") end)
+    System.at_exit(fn status -> exit({:shutdown, status + 1}) end)
+    System.at_exit(fn _ -> exit(:normal) end)
+    System.at_exit(fn status -> IO.puts("first #{status}") end)
+    exit({:shutdown, 7})
+  end
+
+  defp run("at_exit_raise") do
+    System.at_exit(fn status -> IO.puts("last #{status}") end)
+    System.at_exit(fn _ -> raise "boom" end)
+  end
+
+  defp run("at_exit_nested") do
+    System.at_exit(fn _ ->
+      IO.puts("outer")
+      System.at_exit(fn status -> IO.puts("inner #{status}") end)
+    end)
+
+    raise "boom"
+  end
+
+  defp run("at_exit_halt") do
+    System.at_exit(fn _ -> IO.puts("not called") end)
+    System.halt(9)
+  end
+
+  defp run("no_halt") do
+    IO.inspect({System.argv(), System.no_halt()})
+    System.argv(["a", "b"])
+    System.no_halt(true)
+    IO.inspect({System.argv(), System.no_halt()})
+
+    spawn(fn ->
+      Process.sleep(200)
+      IO.puts("still here")
+      System.halt(2)
+    end)
   end
 
   defp puts_then(f, after_f \\ fn -> :ok end) do

@@ -416,6 +416,7 @@ pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcC
             let ctx = global.scheds[0].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
             let ctx_ref = unsafe { &mut *ctx };
             cur_proc(ctx_ref).yielder = yielder as *const _;
+            start_servers(ctx_ref);
             let v = entry(ctx);
             finish_entry(ctx_ref, v)
         });

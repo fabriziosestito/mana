@@ -4,6 +4,28 @@ use crate::*;
 /// is compiled from the beam.
 pub(crate) const PARTIAL_MODULES: &[&str] = &["maps", "io", "erts_internal"];
 
+/// A registered gen_server that an application of BEAM starts. There is no such
+/// application here, so the program starts it before the entry if it can reach
+/// a function that calls it.
+pub(crate) struct Server {
+    pub name: &'static str,
+    pub module: &'static str,
+    /// The argument of `init/1`, an atom. `None` is `[]`.
+    pub arg: Option<&'static str>,
+    /// The module and the functions that call the server.
+    pub clients: (&'static str, &'static [(&'static str, usize)]),
+}
+
+pub(crate) const SERVERS: &[Server] = &[Server {
+    name: "elixir_config",
+    module: "elixir_config",
+    arg: Some("elixir_config"),
+    clients: (
+        "elixir_config",
+        &[("put", 2), ("get_and_put", 2), ("update", 2), ("serial", 1)],
+    ),
+}];
+
 pub(crate) fn is_bif(module: &str, name: &str, arity: usize) -> bool {
     if is_partial_module(module) {
         return native_arities(module, name).contains(&arity);
