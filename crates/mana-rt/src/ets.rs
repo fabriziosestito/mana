@@ -283,6 +283,10 @@ impl Tables {
 /// lock. Lock `Table::rows` after it.
 static TABLES: std::sync::LazyLock<RwLock<Tables>> = std::sync::LazyLock::new(Default::default);
 
+pub(crate) fn table_count() -> usize {
+    TABLES.read().by_id.len()
+}
+
 struct TableOptions {
     kind: u8,
     named: bool,

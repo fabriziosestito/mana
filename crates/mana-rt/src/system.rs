@@ -464,18 +464,6 @@ pub extern "C" fn mana_rt_memory(ctx: *mut ProcCtx) -> u64 {
     fr[2]
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_statistics(ctx: *mut ProcCtx, item: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if item & TAG_MASK != TAG_ATOM {
-        return raise_badarg(ctx);
-    }
-    match atom_bytes(item) {
-        b"total_run_queue_lengths" | b"total_run_queue_lengths_all" | b"run_queue" => TAG_SMALL,
-        _ => raise_badarg(ctx),
-    }
-}
-
 pub(crate) fn monotonic_epoch() -> std::time::Instant {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     *EPOCH.get_or_init(std::time::Instant::now)
@@ -656,86 +644,6 @@ pub extern "C" fn mana_rt_convert_time_unit(ctx: *mut ProcCtx, t: u64, from: u64
         }
     };
     in_time_unit(ctx, nanos, to)
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if item & TAG_MASK != TAG_ATOM {
-        return raise_badarg(ctx);
-    }
-    let cpus = || {
-        std::thread::available_parallelism()
-            .map(|n| n.get() as u64)
-            .unwrap_or(1)
-    };
-    match atom_bytes(item) {
-        b"endian" => find_atom("little").unwrap_or(NIL),
-        b"otp_release" => bytes_to_charlist(ctx, b"28"),
-        b"system_version" => bytes_to_charlist(ctx, b"mana\n"),
-        b"version" => bytes_to_charlist(ctx, b"14.0"),
-        b"emu_flavor" => atom_intern(b"emu"),
-        b"os_type" => {
-            let t = alloc_nursery(ctx, 3);
-            unsafe {
-                *t = (2 << 8) | KIND_TUPLE;
-                *t.add(1) = atom_intern(b"unix");
-                *t.add(2) = atom_intern(if cfg!(target_os = "macos") {
-                    b"darwin"
-                } else {
-                    b"linux"
-                });
-            }
-            t as u64
-        }
-        b"os_version" => {
-            let mut name: libc::utsname = unsafe { std::mem::zeroed() };
-            unsafe { libc::uname(&mut name) };
-            let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
-            let release = release.to_string_lossy();
-            let mut parts = release.split(|c: char| !c.is_ascii_digit());
-            let parts = [(); 3].map(|()| {
-                let n: u64 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-                (n << 3) | TAG_SMALL
-            });
-            tuple_term(ctx, &parts)
-        }
-        b"logical_processors" | b"logical_processors_available" | b"logical_processors_online" => {
-            (cpus() << 3) | TAG_SMALL
-        }
-        b"schedulers" | b"schedulers_online" => {
-            let n = ctx.global.n_scheds as u64;
-            (n << 3) | TAG_SMALL
-        }
-        b"process_count" => {
-            let n = ctx
-                .global
-                .procs
-                .read()
-                .iter()
-                .filter(|s| s.is_some())
-                .count() as u64;
-            (n << 3) | TAG_SMALL
-        }
-        b"atom_count" => (interned_atom_count() << 3) | TAG_SMALL,
-        b"port_count" => ((port_count() as u64) << 3) | TAG_SMALL,
-        b"process_limit" => (262_144u64 << 3) | TAG_SMALL,
-        b"atom_limit" => (1_048_576u64 << 3) | TAG_SMALL,
-        b"port_limit" => (65_536u64 << 3) | TAG_SMALL,
-        b"os_monotonic_time_source" => {
-            let cell = alloc_nursery(ctx, 5);
-            unsafe {
-                let t = cell.add(2);
-                *t = (2 << 8) | KIND_TUPLE;
-                *t.add(1) = atom_intern(b"resolution");
-                *t.add(2) = ((1_000_000_000u64) << 3) | TAG_SMALL;
-                *cell = t as u64;
-                *cell.add(1) = NIL;
-            }
-            cell as u64 | TAG_CONS
-        }
-        _ => raise_badarg(ctx),
-    }
 }
 
 /// `args` is an argument list, or the time unit of a call without arguments.

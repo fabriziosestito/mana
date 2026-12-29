@@ -592,6 +592,7 @@ fn port_event(ctx: &mut ProcCtx, id: usize, cost: usize, event: Event) {
         };
         if let Event::Data(bytes) | Event::Line(_, bytes) | Event::ExitStatus(_, bytes) = &event {
             port.input += bytes.len() as u64;
+            INPUT_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
         port.queued.0.release(cost);
         (port.owner, port.binary)
@@ -681,7 +682,6 @@ pub(crate) fn port_owner_died(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     }
 }
 
-/// Runs `f` on an open port.
 fn shared_ports(ctx: &mut ProcCtx, has: impl Fn(&Port) -> bool) -> Vec<Promoted> {
     let ids: Vec<usize> = {
         let ports = PORTS.lock();
@@ -702,6 +702,7 @@ pub(crate) fn ports_monitored_by(ctx: &mut ProcCtx, pid: usize) -> Vec<Promoted>
     shared_ports(ctx, |port| port.monitors.iter().any(|&(_, p)| p == pid))
 }
 
+/// Runs `f` on an open port.
 fn with_port<T>(t: u64, f: impl FnOnce(&mut Port) -> T) -> Option<T> {
     PORTS.lock().get_mut(port_id(t)?).map(f)
 }
@@ -761,6 +762,7 @@ pub extern "C" fn mana_rt_port_command3(
 fn write_port(ctx: &mut ProcCtx, port: u64, bytes: Vec<u8>) -> bool {
     let written = with_port(port, |port| {
         port.output += bytes.len() as u64;
+        OUTPUT_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         // An error of the writer thread closes the port.
         port.stdin.as_ref().map(|stdin| stdin.send(bytes)).is_some()
     });

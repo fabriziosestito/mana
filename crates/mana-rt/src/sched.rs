@@ -186,6 +186,7 @@ pub(crate) struct SchedShared {
     pub(crate) newborn: SegQueue<usize>,
     /// Questions about the processes of this scheduler.
     pub(crate) queue_requests: SegQueue<QueueRequest>,
+    pub(crate) counters: Counters,
     /// The value of `Global::epoch` when the scheduler last held no reference
     /// to a process, or `IDLE_EPOCH` while it sleeps.
     pub(crate) epoch: AtomicU64,
@@ -288,6 +289,7 @@ pub extern "C" fn mana_rt_init() -> *mut ProcCtx {
                 inject: SegQueue::new(),
                 newborn: SegQueue::new(),
                 queue_requests: SegQueue::new(),
+                counters: Counters::default(),
                 epoch: AtomicU64::new(0),
                 cv: Condvar::new(),
                 cv_m: Mutex::new(false),
@@ -534,7 +536,11 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         while let Some(pid) = global.scheds[ctx.sched_id].inject.pop() {
             ctx.run_q.push_back(pid);
         }
-        let Some(pid) = ctx.run_q.pop_front() else {
+        let next = ctx.run_q.pop_front();
+        let counters = &global.scheds[ctx.sched_id].counters;
+        let queued = ctx.run_q.len() as u64;
+        counters.queued.store(queued, Ordering::Relaxed);
+        let Some(pid) = next else {
             exit_if_stopped();
             idle_wait(ctx);
             continue;
@@ -573,12 +579,16 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         ctx.current_cell = (cell as *const ProcessCell) as usize;
 
         let mut coro = p.coro.take().unwrap();
+        counters.running.store(true, Ordering::Relaxed);
         enter_stack(p.stack_guard, pid);
         let resumed = coro.resume(());
         leave_stack();
         exit_if_stopped();
         let spent = (REDUCTIONS_PER_SLICE - ctx.reductions).max(1) as u64;
         p.reductions.fetch_add(spent, Ordering::Relaxed);
+        counters.reductions.fetch_add(spent, Ordering::Relaxed);
+        counters.context_switches.fetch_add(1, Ordering::Relaxed);
+        counters.running.store(false, Ordering::Relaxed);
         match resumed {
             CoroutineResult::Yield(()) => {
                 if p.hibernating {

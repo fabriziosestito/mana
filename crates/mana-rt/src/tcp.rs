@@ -302,6 +302,7 @@ fn send_all(ctx: &mut ProcCtx, idx: usize, data: &[u8]) -> Result<(), u64> {
             match s.write(&data[off..]) {
                 Ok(k) => {
                     entry.send_oct += k as u64;
+                    OUTPUT_BYTES.fetch_add(k as u64, Ordering::Relaxed);
                     Ok(Ok(k))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -664,6 +665,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                         match with_recv_scratch(|chunk| {
                             s.read(chunk).inspect(|&k| {
                                 entry.recv_oct += k as u64;
+                                INPUT_BYTES.fetch_add(k as u64, Ordering::Relaxed);
                                 entry.rbuf.extend_from_slice(&chunk[..k]);
                             })
                         }) {
@@ -1125,8 +1127,12 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                 return;
             };
             let read = if entry.rbuf.is_empty() {
-                with_recv_scratch(|chunk| s.read(chunk).map(|k| chunk[..k].to_vec()))
-                    .inspect(|data| entry.recv_oct += data.len() as u64)
+                with_recv_scratch(|chunk| s.read(chunk).map(|k| chunk[..k].to_vec())).inspect(
+                    |data| {
+                        entry.recv_oct += data.len() as u64;
+                        INPUT_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    },
+                )
             } else {
                 Ok(std::mem::take(&mut entry.rbuf))
             };

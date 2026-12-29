@@ -135,6 +135,7 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
     ctx.error_site = None;
     let g = ctx.global;
     let used_before = g.old_used.load(Ordering::Relaxed);
+    let allocated = (ctx.heap_top as usize - ctx.nursery_start as usize) / 8;
     let mut worklist: Vec<u64> = Vec::new();
     let mut old = g.old.lock();
 
@@ -206,6 +207,12 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
         verify_after_minor(ctx);
     }
     let promoted = g.old_used.load(Ordering::Relaxed) - used_before;
+    let counters = &g.scheds[ctx.sched_id].counters;
+    let reclaimed = allocated.saturating_sub(promoted) as u64;
+    counters.collections.fetch_add(1, Ordering::Relaxed);
+    counters
+        .words_reclaimed
+        .fetch_add(reclaimed, Ordering::Relaxed);
     if g.gc_log {
         eprintln!(
             "mana: minor gc (sched {}), promoted {} words (nursery {}, old {} words)",
