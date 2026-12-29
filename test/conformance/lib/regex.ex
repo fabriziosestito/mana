@@ -84,6 +84,12 @@ defmodule Conf.Regex do
 
     :erlang.display(ok)
 
+    # The capture names are fresh terms, and the result is larger than a small nursery.
+    names = for n <- [~c"key", ~c"val"], do: :erlang.list_to_binary(n)
+    opts = [:global, {:capture, names, :binary}]
+    {:match, all} = :re.run(:binary.copy("k1=v2;", 300), "(?<key>k.)=(?<val>v.)", opts)
+    :erlang.display({length(all), Enum.uniq(all)})
+
     # under load (interning and GC)
     :erlang.display(churn(200, 0))
   end

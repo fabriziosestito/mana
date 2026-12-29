@@ -87,6 +87,9 @@ defmodule Conf.Maps do
     # GC pressure: build and tear down maps across collections, then cross-check the sum.
     :erlang.display(churn(500, %{}, 0))
 
+    # The funs of merge_with and foreach get fresh argument lists.
+    :erlang.display({:bad_calls, call_funs(200, 0)})
+
     # Maps that travel through messages. The promotion path scans the map kind.
     me = self()
     :erlang.spawn(fn -> send(me, %{from: :child, data: [1, 2, 3]}) end)
@@ -94,6 +97,19 @@ defmodule Conf.Maps do
     receive do
       %{from: who, data: l} -> :erlang.display({who, :erlang.length(l)})
     end
+  end
+
+  defp call_funs(0, bad), do: bad
+
+  defp call_funs(n, bad) do
+    m1 = :maps.from_list([{1, [n]}, {2, [n, n]}, {3, {n}}])
+    m2 = :maps.from_list([{1, {n}}, {2, [n]}, {3, [n]}])
+    merged = :maps.merge_with(fn k, a, b -> {k, a, b} end, m1, m2)
+    want = %{1 => {1, [n], {n}}, 2 => {2, [n, n], [n]}, 3 => {3, {n}, [n]}}
+    :maps.foreach(fn k, v -> :erlang.put({:seen, k}, v) end, m1)
+    seen = {:erlang.get({:seen, 1}), :erlang.get({:seen, 2}), :erlang.get({:seen, 3})}
+    ok = merged == want and seen == {[n], [n, n], {n}}
+    call_funs(n - 1, if(ok, do: bad, else: bad + 1))
   end
 
   # A deterministic view of a map: sorted key/value pairs.

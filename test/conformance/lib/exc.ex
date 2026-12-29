@@ -30,7 +30,18 @@ defmodule Conf.Exc do
     # after runs on both paths.
     :erlang.display(with_after(fn -> :fine end))
     :erlang.display(with_after(fn -> :erlang.throw(:oops) end))
+
+    # The culprit of a runtime error is a fresh term. It survives collections.
+    caught = catcher(fn -> :erlang.map_get({:k, build(20)}, %{a: 1}) end)
+    :erlang.display(churn(3000, 0))
+    :erlang.display(caught)
   end
+
+  defp build(0), do: []
+  defp build(n), do: [n | build(n - 1)]
+
+  defp churn(0, acc), do: acc
+  defp churn(n, acc), do: churn(n - 1, acc + length(build(100)))
 
   defp catcher(f) do
     try do

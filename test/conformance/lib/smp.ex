@@ -20,7 +20,54 @@ defmodule Conf.Smp do
     # Burst: everyone sends at once. Collect deterministically by index.
     burst = spawn_burst(me, 64, [])
     :erlang.display(collect_burst(burst, 0))
+
+    # An error reason crosses schedulers. Only a field of it stays reachable
+    # while every scheduler collects.
+    :erlang.display({:bad_reasons, reasons(me, 100, 0)})
   end
+
+  defp reasons(_me, 0, bad), do: bad
+
+  defp reasons(me, n, bad) do
+    :erlang.spawn(fn -> send(me, {:reason, no_clause(range(n, n + 9))}) end)
+
+    v =
+      receive do
+        {:reason, {:case_clause, v}} -> v
+      end
+
+    churners = spawn_churners(me, 8, [])
+    wait_all(churners)
+    reasons(me, n - 1, if(v == range(n, n + 9), do: bad, else: bad + 1))
+  end
+
+  defp no_clause(x) do
+    try do
+      case x do
+        [] -> :empty
+      end
+    catch
+      :error, reason -> reason
+    end
+  end
+
+  defp spawn_churners(_me, 0, acc), do: acc
+
+  defp spawn_churners(me, n, acc) do
+    pid = :erlang.spawn(fn -> send(me, {:churned, self(), churn(20, 0)}) end)
+    spawn_churners(me, n - 1, [pid | acc])
+  end
+
+  defp wait_all([]), do: :ok
+
+  defp wait_all([pid | rest]) do
+    receive do
+      {:churned, ^pid, _} -> wait_all(rest)
+    end
+  end
+
+  defp churn(0, acc), do: acc
+  defp churn(n, acc), do: churn(n - 1, acc + sum(range(1, 100), 0))
 
   defp spawn_workers(_me, 0, acc), do: acc
 
