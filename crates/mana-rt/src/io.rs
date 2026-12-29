@@ -8,7 +8,7 @@ pub extern "C" fn mana_rt_display(term: u64) {
     let _ = std::io::stdout().write_all(&out);
 }
 
-/// Whether `mana_rt_io_put_chars` can write to the device.
+/// Whether `write_device` can write to the device.
 #[no_mangle]
 pub extern "C" fn mana_rt_io_is_standard(device: u64) -> u64 {
     (device & TAG_MASK == TAG_ATOM
@@ -25,17 +25,18 @@ pub extern "C" fn mana_rt_io_put_chars(ctx: *mut ProcCtx, device: u64, data: u64
     if chardata_flatten(data, &mut out).is_err() || std::str::from_utf8(&out).is_err() {
         return raise_badarg(ctx);
     }
-    use std::io::Write;
-    let written = if atom_bytes(device) == b"standard_error" {
-        std::io::stderr().write_all(&out)
-    } else {
-        let mut lock = std::io::stdout().lock();
-        lock.write_all(&out).and_then(|_| lock.flush())
-    };
-    if written.is_err() {
+    if write_device(device, &out).is_err() {
         return raise_badarg(ctx);
     }
     known().ok
+}
+
+pub(crate) fn write_device(device: u64, text: &[u8]) -> std::io::Result<()> {
+    if atom_bytes(device) == b"standard_error" {
+        return std::io::stderr().write_all(text);
+    }
+    let mut lock = std::io::stdout().lock();
+    lock.write_all(text).and_then(|_| lock.flush())
 }
 
 pub(crate) fn chardata_flatten(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {

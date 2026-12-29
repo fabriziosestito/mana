@@ -19,6 +19,7 @@ defmodule Conf.FileDevice do
     links_and_copies()
     errors()
     owner_death()
+    standard_device()
     IO.inspect(File.rm_rf!(@dir) |> length())
   end
 
@@ -238,5 +239,17 @@ defmodule Conf.FileDevice do
     receive do: ({:DOWN, ^ref, _, _, _} -> :ok)
     IO.inspect(:file.write(h, "x"))
     IO.inspect(:file.read_line(:no_such_device))
+  end
+
+  defp standard_device do
+    IO.inspect(IO.binwrite("bytes\n"))
+    IO.inspect(IO.binwrite(:stdio, ["a", [?b], "\n"]))
+    IO.binwrite(<<233, ?\n>>)
+    IO.binwrite("é\n")
+    IO.inspect(:file.write(:standard_io, "file\n"))
+    IO.inspect(:file.write(:standard_io, :bad))
+    device = Process.get(:none, :standard_io)
+    IO.inspect(:file.write(device, "dynamic\n"))
+    IO.inspect(apply(:file, :write, [device, "applied\n"]))
   end
 end

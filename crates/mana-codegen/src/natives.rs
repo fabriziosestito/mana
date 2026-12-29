@@ -163,7 +163,10 @@ const STANDARD_DEVICES: &[&str] = &["standard_io", "standard_error", "user"];
 pub(crate) fn takes_device(module: &str, name: &str, arity: usize) -> bool {
     matches!(
         (module, name, arity),
-        ("io", "put_chars", 2) | ("io", "nl", 1) | ("io", "format" | "fwrite", 3)
+        ("io", "put_chars", 2)
+            | ("io", "nl", 1)
+            | ("io", "format" | "fwrite", 3)
+            | ("file", "write", 2)
     )
 }
 
@@ -572,6 +575,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
         &[
             ("read_file", &[1, 2]),
             ("write_file", &[2]),
+            ("write", &[2]),
             ("sendfile", &[5]),
         ],
     ),

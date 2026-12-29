@@ -758,10 +758,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     /// The device is known at run time. The runtime writes to the standard ones.
-    /// Any other device takes the compiled function of the io module.
+    /// Any other device takes the compiled function.
     pub(crate) fn compile_io_device_bif(
         &self,
         f: FunctionValue<'ctx>,
+        module: &str,
         name: &str,
         args: &[Expr],
         scope: &mut Scope<'ctx>,
@@ -797,27 +798,23 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.builder.position_at_end(native_bb);
         let data = match name {
             "nl" => self.compile_binary_const_term(f, b"\n", scope)?,
-            "put_chars" => vals()?[1],
+            "put_chars" | "write" => vals()?[1],
             _ => {
                 let fun = io_lib_format();
                 self.call_module_fn(f, "io_lib", &fun.name, &vals()?[1..])?
             }
         };
-        let call = self
-            .builder
-            .build_call(
-                self.rt_ptt_i64("mana_rt_io_put_chars"),
-                &[self.ctx_val().into(), vals()?[0].into(), data.into()],
-                "ioput",
-            )
-            .map_err(be)?;
-        let v = call_result(call)?.into_int_value();
-        let native = self.check_exc(f, v)?;
+        let put = if name == "write" {
+            "mana_rt_write_device"
+        } else {
+            "mana_rt_io_put_chars"
+        };
+        let native = self.call_runtime(f, put, &[vals()?[0], data])?;
         let native_end = self.builder.get_insert_block().unwrap();
         self.builder.build_unconditional_branch(done).map_err(be)?;
 
         self.builder.position_at_end(device_bb);
-        let device = self.call_module_fn(f, "io", name, &vals()?)?;
+        let device = self.call_module_fn(f, module, name, &vals()?)?;
         let device_end = self.builder.get_insert_block().unwrap();
         self.builder.build_unconditional_branch(done).map_err(be)?;
 
@@ -933,6 +930,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         match (name, args.len()) {
             ("read_file", 1 | 2) => self.call_runtime(f, "mana_rt_read_file", &argv[..1]),
             ("write_file", 2) => self.call_runtime(f, "mana_rt_write_file", &argv),
+            ("write", 2) => self.call_runtime(f, "mana_rt_write_device", &argv),
             ("sendfile", 5) => self.call_runtime(f, "mana_rt_sendfile", &argv),
             _ => Err(format!("unsupported BIF file:{name}/{}", args.len())),
         }

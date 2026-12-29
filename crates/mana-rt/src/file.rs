@@ -168,3 +168,18 @@ pub extern "C" fn mana_rt_write_file(ctx: *mut ProcCtx, name: u64, data: u64) ->
         Err(e) => err_tuple(ctx, &e),
     }
 }
+
+/// `file:write/2` to a standard device. It takes bytes as Latin-1 characters.
+#[no_mangle]
+pub extern "C" fn mana_rt_write_device(ctx: *mut ProcCtx, device: u64, data: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut bytes = Vec::new();
+    if iolist_flatten(data, &mut bytes).is_err() {
+        return bad_argument(ctx);
+    }
+    let text: String = bytes.iter().map(|&b| b as char).collect();
+    match write_device(device, text.as_bytes()) {
+        Ok(()) => known().ok,
+        Err(e) => err_tuple(ctx, &e),
+    }
+}

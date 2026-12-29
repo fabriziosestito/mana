@@ -39,7 +39,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return self.compile_crypto_bif(f, name, args, scope);
         }
         if takes_device(module, name, args.len()) && !is_standard_device(&args[0]) {
-            return self.compile_io_device_bif(f, name, args, scope);
+            return self.compile_io_device_bif(f, module, name, args, scope);
         }
         if is_io_format(module, name, args.len()) {
             // The device decides nothing but the target of put_chars, so it can
