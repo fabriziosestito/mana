@@ -171,6 +171,7 @@ pub(crate) fn erlang_may_raise(name: &str, args: &[Expr]) -> bool {
             | ("iolist_to_iovec", 1)
             | ("md5" | "md5_final", 1)
             | ("md5_update", 2)
+            | ("time_offset", 1)
             | ("open_port", 2)
             | ("port_close", 1)
             | ("port_command", 2 | 3)

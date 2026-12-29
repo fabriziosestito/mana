@@ -152,7 +152,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return Ok(self.i64t.get_undef());
         }
 
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+        let mut argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
 
         if let Some(v) = self.bif_arith(f, name, &argv)? {
             return Ok(v);
@@ -174,6 +174,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if let Some(v) = self.bif_lists_tuples_maps(f, name, &argv)? {
             return Ok(v);
+        }
+        match (name, argv.len()) {
+            ("time_offset", 0) => argv.push(self.atom_term("native")?),
+            _ => {}
         }
         if let Some(symbol) = runtime_bif(name, argv.len()) {
             return self.call_runtime(f, symbol, &argv);

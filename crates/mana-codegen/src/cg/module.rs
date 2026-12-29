@@ -229,6 +229,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     &[(1_000_000_000u64 << 3) | TAG_SMALL],
                 ),
                 ("os", "system_time", 1) => ("mana_rt_system_time", 0, &[]),
+                ("os", "perf_counter", 0) => (
+                    "mana_rt_monotonic_time",
+                    0,
+                    &[(1_000_000_000u64 << 3) | TAG_SMALL],
+                ),
                 ("os", "unsetenv", 1) => ("mana_rt_os_putenv", 0, &[0]),
                 // TODO(bitstring): Float.round/ceil/floor decompose IEEE
                 // bits with sub-byte segments.

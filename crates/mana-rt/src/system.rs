@@ -507,12 +507,7 @@ pub extern "C" fn mana_rt_monotonic_time(ctx: *mut ProcCtx, unit: u64) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn mana_rt_system_time(ctx: *mut ProcCtx, unit: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(0);
-    in_time_unit(ctx, nanos, unit)
+    in_time_unit(unsafe { &mut *ctx }, unix_nanos(), unit)
 }
 
 #[no_mangle]
@@ -543,7 +538,7 @@ pub extern "C" fn mana_rt_convert_time_unit(ctx: *mut ProcCtx, t: u64, from: u64
         return raise_badarg(ctx);
     } else {
         match atom_bytes(from) {
-            b"native" | b"nanosecond" | b"nano_seconds" => v,
+            b"native" | b"nanosecond" | b"nano_seconds" | b"perf_counter" => v,
             b"microsecond" | b"micro_seconds" => v * 1_000,
             b"millisecond" | b"milli_seconds" => v * 1_000_000,
             b"second" | b"seconds" => v * 1_000_000_000,
@@ -582,6 +577,18 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
                 });
             }
             t as u64
+        }
+        b"os_version" => {
+            let mut name: libc::utsname = unsafe { std::mem::zeroed() };
+            unsafe { libc::uname(&mut name) };
+            let release = unsafe { std::ffi::CStr::from_ptr(name.release.as_ptr()) };
+            let release = release.to_string_lossy();
+            let mut parts = release.split(|c: char| !c.is_ascii_digit());
+            let parts = [(); 3].map(|()| {
+                let n: u64 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                (n << 3) | TAG_SMALL
+            });
+            tuple_term(ctx, &parts)
         }
         b"logical_processors" | b"logical_processors_available" | b"logical_processors_online" => {
             (cpus() << 3) | TAG_SMALL
@@ -942,6 +949,60 @@ pub extern "C" fn mana_rt_universaltime(ctx: *mut ProcCtx) -> u64 {
 pub extern "C" fn mana_rt_localtime(ctx: *mut ProcCtx) -> u64 {
     let now = now_seconds();
     civil_datetime(unsafe { &mut *ctx }, now + local_offset(now))
+}
+
+/// The date or the time of a local `{Date, Time}`.
+fn local_part(ctx: *mut ProcCtx, part: usize) -> u64 {
+    tuple_elems(mana_rt_localtime(ctx)).expect("a date and a time")[part]
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_date(ctx: *mut ProcCtx) -> u64 {
+    local_part(ctx, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_time(ctx: *mut ProcCtx) -> u64 {
+    local_part(ctx, 1)
+}
+
+fn unix_nanos() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i128)
+}
+
+/// `{MegaSecs, Secs, MicroSecs}`
+fn timestamp_term(ctx: *mut ProcCtx, micros: i64) -> u64 {
+    const M: i64 = 1_000_000;
+    let parts = [micros / M / M, micros / M % M, micros % M];
+    let parts = parts.map(|n| ((n as u64) << 3) | TAG_SMALL);
+    tuple_term(unsafe { &mut *ctx }, &parts)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_timestamp(ctx: *mut ProcCtx) -> u64 {
+    timestamp_term(ctx, (unix_nanos() / 1_000) as i64)
+}
+
+/// `erlang:now/0`: every call returns a later time.
+#[no_mangle]
+pub extern "C" fn mana_rt_now(ctx: *mut ProcCtx) -> u64 {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = (unix_nanos() / 1_000) as i64;
+    let next = |last: i64| Some(now.max(last + 1));
+    let order = Ordering::Relaxed;
+    let last = LAST.fetch_update(order, order, next).unwrap_or_default();
+    timestamp_term(ctx, now.max(last + 1))
+}
+
+/// The difference between the system time and the monotonic time.
+#[no_mangle]
+pub extern "C" fn mana_rt_time_offset(ctx: *mut ProcCtx, unit: u64) -> u64 {
+    static OFFSET: std::sync::OnceLock<i128> = std::sync::OnceLock::new();
+    let offset =
+        *OFFSET.get_or_init(|| unix_nanos() - monotonic_epoch().elapsed().as_nanos() as i128);
+    in_time_unit(unsafe { &mut *ctx }, offset, unit)
 }
 
 #[no_mangle]
