@@ -1,7 +1,7 @@
 %% The Erlang part of Conf.Erl.
 -module(conf_erl).
 -export([booleans/0, map_generators/0, comprehensions/0, zip_generators/0, value_lists/0]).
--export([map_arguments/0]).
+-export([shifts/0, map_arguments/0]).
 
 %% 'not', 'and', 'or', and 'xor' take only booleans. In a guard, another operand
 %% makes the clause fail.
@@ -128,6 +128,14 @@ map_arguments() ->
 id(X) ->
     persistent_term:put(?MODULE, X),
     persistent_term:get(?MODULE).
+
+shifts() ->
+    Big = 1 bsl 70,
+    Far = [N * S || N <- [1 bsl 59, 1 bsl 60, 1 bsl 80], S <- [1, -1]],
+    show([catcher(fun() -> id(X) bsl id(N) end) || X <- [0, 1, -1, Big, -Big, a], N <- Far]),
+    show([catcher(fun() -> id(X) bsr id(N) end) || X <- [0, 1, -1, Big, -Big, a], N <- Far]),
+    show(catcher(fun() -> (id(1) bsl id(4194239)) bsr 4194230 end)),
+    show(catcher(fun() -> id(1) bsl id(4194240) end)).
 
 catcher(F) ->
     try F() catch Class:Reason -> {Class, Reason} end.

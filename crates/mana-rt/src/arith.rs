@@ -183,6 +183,9 @@ pub(crate) fn int_signed_add(na: bool, ma: &[u64], nb: bool, mb: &[u64]) -> (boo
     }
 }
 
+/// The length in 64-bit words of the largest integer that BEAM shifts to.
+const MAX_LIMBS: u64 = 65535;
+
 pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
     let (na, ma) = int_mag(a).unwrap();
     match op {
@@ -249,16 +252,26 @@ pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
             make_int_mag(ctx, false, &bigint::normalize(out))
         }
         AR_BSL | AR_BSR => {
-            if b & TAG_MASK != TAG_SMALL {
-                return raise_badarith(ctx);
-            }
-            let y = b as i64 >> 3;
-            let n = if op == AR_BSR { -y } else { y };
-            if n >= 0 {
-                let m = bigint::mag_shl(&ma, n as u64);
-                make_int_mag(ctx, na && !m.is_empty(), &m)
+            // A larger shift gives 0, -1 or system_limit, as this one does.
+            let bits = match mb.as_slice() {
+                [] => 0,
+                [n] => *n,
+                _ => u64::MAX,
+            };
+            if (op == AR_BSL) != nb {
+                if ma.is_empty() {
+                    return TAG_SMALL;
+                }
+                if bits / 64 + ma.len() as u64 > MAX_LIMBS {
+                    return raise_atom(ctx, b"system_limit");
+                }
+                let m = bigint::mag_shl(&ma, bits);
+                if m.len() as u64 > MAX_LIMBS {
+                    return raise_atom(ctx, b"system_limit");
+                }
+                make_int_mag(ctx, na, &m)
             } else {
-                let k = (-n) as u64;
+                let k = bits;
                 if na {
                     let m = bigint::mag_shr(&bigint::mag_sub(&ma, &[1]), k);
                     make_int_mag(ctx, true, &bigint::mag_add(&m, &[1]))
@@ -283,7 +296,11 @@ pub extern "C" fn mana_rt_arith(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u
         return raise_badarith(ctx);
     }
     let Some((x, _)) = num_of(a) else {
-        return raise_badarith(ctx);
+        return if op == AR_ABS {
+            raise_badarg(ctx)
+        } else {
+            raise_badarith(ctx)
+        };
     };
     match op {
         AR_NEG => return box_float(ctx, -x),
