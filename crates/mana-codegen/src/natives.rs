@@ -11,6 +11,7 @@ pub(crate) const PARTIAL_MODULES: &[&str] = &[
     "unicode",
     "inet",
     "ets",
+    "timer",
 ];
 
 /// All that is compiled of a partial module that calls a driver of BEAM. The
@@ -108,6 +109,13 @@ pub(crate) const SERVERS: &[Server] = &[
             ("gen_event", "swap_handler", 3),
             ("gen_event", "swap_sup_handler", 3),
         ],
+    },
+    Server {
+        behaviour: Behaviour::GenServer,
+        name: "timer_server",
+        module: "timer",
+        arg: None,
+        clients: &[("timer", "req", 2)],
     },
 ];
 
@@ -251,7 +259,10 @@ pub(crate) fn runtime_bif(name: &str, arity: usize) -> Option<&'static str> {
         ("process_info", 2) => "mana_rt_process_info2",
         ("group_leader", 0) => "mana_rt_group_leader",
         ("group_leader", 2) => "mana_rt_set_group_leader",
+        ("read_timer", 1) => "mana_rt_read_timer",
+        ("read_timer", 2) => "mana_rt_read_timer2",
         ("match_spec_test", 3) => "mana_rt_match_spec_test",
+        ("spawn_monitor", 3) => "mana_rt_spawn_monitor_mfa",
         ("unalias", 1) => "mana_rt_unalias",
         ("is_port", 1) => "mana_rt_is_port",
         ("append", 2) => "mana_rt_append",
@@ -535,7 +546,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("monitor", &[2, 3]),
             ("demonitor", &[1, 2]),
             ("spawn_link", &[1, 3]),
-            ("spawn_monitor", &[1]),
+            ("spawn_monitor", &[1, 3]),
             ("process_flag", &[2]),
             ("system_flag", &[2]),
             ("exit", &[1, 2]),
@@ -558,6 +569,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("send_after", &[3, 4]),
             ("start_timer", &[3, 4]),
             ("cancel_timer", &[1, 2]),
+            ("read_timer", &[1, 2]),
             ("match_spec_test", &[3]),
             ("monotonic_time", &[0, 1]),
             ("system_time", &[0, 1]),
@@ -849,12 +861,8 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
     (
         "timer",
         &[
+            // On BEAM it starts the server under `kernel_sup`.
             ("start", &[0]),
-            ("start_link", &[0]),
-            ("seconds", &[1]),
-            ("minutes", &[1]),
-            ("hours", &[1]),
-            ("tc", &[1, 2]),
         ],
     ),
     (

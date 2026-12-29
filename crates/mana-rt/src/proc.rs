@@ -109,6 +109,20 @@ pub extern "C" fn mana_rt_spawn_link_mfa(ctx: *mut ProcCtx, m: u64, f: u64, args
 }
 
 #[no_mangle]
+pub extern "C" fn mana_rt_spawn_monitor_mfa(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let is_atom = |t: u64| t & TAG_MASK == TAG_ATOM;
+    if !is_atom(m) || !is_atom(f) || proper_list_len(args, usize::MAX).is_none() {
+        return raise_badarg(ctx);
+    }
+    let opts = SpawnOpts {
+        monitor: Some(MonitorOpts::new()),
+        ..SpawnOpts::default()
+    };
+    spawn_mfa_inner(ctx, m, f, args, opts)
+}
+
+#[no_mangle]
 pub extern "C" fn mana_rt_spawn_opt_mfa(
     ctx: *mut ProcCtx,
     m: u64,

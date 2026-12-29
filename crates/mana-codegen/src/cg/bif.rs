@@ -102,7 +102,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return self.compile_re_bif(f, name, args, scope);
         }
         if module == "timer" {
-            return self.compile_timer_bif(f, name, args, scope);
+            // `start/0`. The program starts the server before the entry.
+            return self.atom_term("ok");
         }
         if module == "ets" {
             return self.compile_ets_bif(f, name, args, scope);

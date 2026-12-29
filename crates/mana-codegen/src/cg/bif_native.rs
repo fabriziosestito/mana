@@ -757,58 +757,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    pub(crate) fn compile_timer_bif(
-        &self,
-        f: FunctionValue<'ctx>,
-        name: &str,
-        args: &[Expr],
-        scope: &mut Scope<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        match (name, argv.len()) {
-            ("start", 0) | ("start_link", 0) => self.atom_term("ok"),
-            ("seconds", 1) | ("minutes", 1) | ("hours", 1) => {
-                let factor: u64 = match name {
-                    "seconds" => 1000,
-                    "minutes" => 60 * 1000,
-                    _ => 60 * 60 * 1000,
-                };
-                self.arith_fastslow(
-                    f,
-                    "*",
-                    AR_MUL,
-                    argv[0],
-                    Some(self.i64t.const_int((factor << 3) | TAG_SMALL, false)),
-                )
-            }
-            ("tc", 1) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_ptt_i64("mana_rt_timer_tc"),
-                        &[self.ctx_val().into(), argv[0].into(), self.nil().into()],
-                        "tc",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("tc", 2) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_ptt_i64("mana_rt_timer_tc"),
-                        &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                        "tc",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            _ => Err(format!("unsupported BIF timer:{}/{}", name, argv.len())),
-        }
-    }
-
     pub(crate) fn compile_file_bif(
         &self,
         f: FunctionValue<'ctx>,

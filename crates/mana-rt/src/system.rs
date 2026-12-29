@@ -646,40 +646,6 @@ pub extern "C" fn mana_rt_convert_time_unit(ctx: *mut ProcCtx, t: u64, from: u64
     in_time_unit(ctx, nanos, to)
 }
 
-/// `args` is an argument list, or the time unit of a call without arguments.
-#[no_mangle]
-pub extern "C" fn mana_rt_timer_tc(ctx: *mut ProcCtx, fun: u64, args: u64) -> u64 {
-    let (args, unit) = if args == NIL || args & TAG_MASK == TAG_CONS {
-        (args, atom_intern(b"microsecond"))
-    } else {
-        (NIL, args)
-    };
-    let t0 = monotonic_epoch().elapsed();
-    let v = mana_rt_apply_fun(ctx, fun, args);
-    if v == EXC_SENTINEL {
-        return v;
-    }
-    let nanos = (monotonic_epoch().elapsed() - t0).as_nanos() as i128;
-    let ctxr = unsafe { &mut *ctx };
-    let time = in_time_unit(ctxr, nanos, unit);
-    if time == EXC_SENTINEL {
-        return time;
-    }
-    let saved = ctxr.roots_head;
-    let mut fr = [0u64, 1, v];
-    fr[0] = saved;
-    ctxr.roots_head = fr.as_ptr() as u64;
-    let t = alloc_nursery(ctxr, 3);
-    ctxr.roots_head = saved;
-    unsafe {
-        *t = (2 << 8) | KIND_TUPLE;
-        *t.add(1) = time;
-        *t.add(2) = fr[2];
-    }
-    let _ = ctxr;
-    t as u64
-}
-
 // TODO(timer-gc): GC integration for the timer heap.
 
 pub(crate) struct TimerEntry {
@@ -894,17 +860,46 @@ pub extern "C" fn mana_rt_cancel_timer(ctx: *mut ProcCtx, r: u64, opts: u64) -> 
 /// is gone.
 fn cancel_timer_entry(ref_id: u64) -> u64 {
     let mut guard = TIMERS.lock().unwrap();
-    let Some(t) = guard.as_mut() else {
+    let deadline = guard.as_mut().and_then(|t| {
+        let deadline = t.deadlines.remove(&ref_id)?;
+        t.entries.remove(&(deadline, ref_id));
+        Some(deadline)
+    });
+    time_left(deadline)
+}
+
+fn time_left(deadline: Option<std::time::Instant>) -> u64 {
+    let Some(deadline) = deadline else {
         return known().false_a;
     };
-    let Some(deadline) = t.deadlines.remove(&ref_id) else {
-        return known().false_a;
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    ((left.as_millis() as u64) << 3) | TAG_SMALL
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_read_timer(ctx: *mut ProcCtx, r: u64) -> u64 {
+    mana_rt_read_timer2(ctx, r, NIL)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_read_timer2(ctx: *mut ProcCtx, r: u64, opts: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let opts = timer_bool_opts(opts, [(b"async", false)]);
+    let (REF_TAG4, Ok([is_async])) = (r & 0xF, opts) else {
+        return raise_badarg(ctx);
     };
-    t.entries.remove(&(deadline, ref_id));
-    let left = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .as_millis() as u64;
-    (left << 3) | TAG_SMALL
+    let left = {
+        let guard = TIMERS.lock().unwrap();
+        let deadlines = guard.as_ref().map(|t| &t.deadlines);
+        time_left(deadlines.and_then(|d| d.get(&(r >> 4)).copied()))
+    };
+    if !is_async {
+        return left;
+    }
+    let fields = [atom_intern(b"read_timer"), r, left].map(Promoted::immediate);
+    let msg = shared_tuple(ctx, &fields);
+    push_and_wake(ctx, ctx.current, msg);
+    known().ok
 }
 
 /// The fields of `{{Year, Month, Day}, {Hour, Minute, Second}}`.
