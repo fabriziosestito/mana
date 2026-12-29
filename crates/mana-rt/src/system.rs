@@ -456,11 +456,37 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
     }
 }
 
+fn command_text(ctx: &ProcCtx, t: u64) -> Option<Vec<u8>> {
+    if bin_parts(t).is_some() {
+        return Some(bin_bytes(ctx, t).to_vec());
+    }
+    let mut out = Vec::new();
+    let mut cur = t;
+    loop {
+        if cur == NIL {
+            return Some(out);
+        }
+        if cur & TAG_MASK != TAG_CONS {
+            return None;
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        let h = unsafe { *p };
+        if h & TAG_MASK != TAG_SMALL {
+            return None;
+        }
+        let cp = h as i64 >> 3;
+        let c = u32::try_from(cp).ok().and_then(char::from_u32)?;
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        cur = unsafe { *p.add(1) };
+    }
+}
+
 /// Real port support is TODO(port).
 #[no_mangle]
 pub extern "C" fn mana_rt_system_cmd(ctx: *mut ProcCtx, cmd: u64, args: u64, _opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(cmd_b) = term_to_source(ctx, cmd) else {
+    let Some(cmd_b) = command_text(ctx, cmd) else {
         return raise_badarg(ctx);
     };
     let Ok(cmd_s) = String::from_utf8(cmd_b) else {
@@ -474,7 +500,7 @@ pub extern "C" fn mana_rt_system_cmd(ctx: *mut ProcCtx, cmd: u64, args: u64, _op
         }
         let p = (cur & !TAG_MASK) as *const u64;
         let h = unsafe { *p };
-        let Some(b) = term_to_source(ctx, h) else {
+        let Some(b) = command_text(ctx, h) else {
             return raise_badarg(ctx);
         };
         let Ok(s) = String::from_utf8(b) else {

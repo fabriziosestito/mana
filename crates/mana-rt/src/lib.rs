@@ -142,7 +142,6 @@ pub(crate) use io::*;
 pub(crate) use maps::*;
 pub(crate) use proc::*;
 pub(crate) use promoted::*;
-pub(crate) use re::*;
 pub(crate) use reactor::*;
 pub(crate) use sched::*;
 pub(crate) use signals::*;

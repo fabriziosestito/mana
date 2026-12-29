@@ -172,11 +172,12 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - `phash2` returns different values.
 - `is_port/1` returns false for a socket handle.
 - File timestamps in local time are reported as UTC.
-- Regular expressions run on the `regex` crate, which has no backreferences and no lookaround.
+- Regular expressions run on PCRE2 10.46, and OTP 28 has 10.47. The position in some `re:compile` errors is one lower.
+- A regex match does not yield. The match limit is that of BEAM and ends most runaway matches.
 - Compressed bytes differ, and deflate always uses a 32K window.
 - Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
 - Integer segments in binaries are limited to 64 bits, and a 64-bit value that does not fit a small aborts (`TODO(bignum-segments)`).
 - Stacktraces are not built (`TODO(stacktraces)`).
-- ETS has no ordered tables, supports part of the match spec language, and ignores `ets:delete/1` (`TODO(ets)`).
+- ETS supports part of the match spec language and part of the functions of `ets` (`TODO(ets)`).
 - Process stacks have a fixed size (`TODO(stacks)`).
 - There is no distribution.
