@@ -83,6 +83,7 @@ impl Behaviour {
 }
 
 pub(crate) const SERVERS: &[Server] = &[
+    // It also starts the process that stops the applications at `init:stop`.
     Server {
         behaviour: Behaviour::Own,
         name: "application_controller",

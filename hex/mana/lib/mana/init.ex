@@ -3,8 +3,9 @@ defmodule Mana.Init do
   The process `init` of a native binary, as far as it concerns applications.
 
   The runtime calls `start/0` before the entry function if the program can call
-  `application_controller`. The process starts the controller of OTP. When the
-  controller ends because of a permanent application, it
+  `application_controller`. The process starts the controller of OTP. At
+  `init:stop/0,1` it lets the controller stop the applications, and then ends
+  the program. When the controller ends because of a permanent application, it
   ends the program as `init` of BEAM does.
   """
 
@@ -48,6 +49,14 @@ defmodule Mana.Init do
 
   defp loop(controller) do
     receive do
+      {:stop, {:stop, status}} ->
+        # The exit signal of a parent. A later stop changes nothing.
+        send(controller, {:EXIT, self(), :shutdown})
+
+        receive do
+          {:EXIT, ^controller, _reason} -> :erlang.halt(status)
+        end
+
       {:EXIT, ^controller, reason} ->
         # The time that BEAM gives other processes to write their output.
         Process.sleep(500)

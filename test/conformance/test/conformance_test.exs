@@ -45,13 +45,17 @@ defmodule ConformanceTest do
     end
   end
 
-  @tag program: "Conf.Exit"
-  test "every end of a program has the output and the exit status of BEAM" do
-    app = compile("Conf.Exit")
+  for module <- [Conf.Exit, Conf.AppEnd] do
+    @program inspect(module)
+    @cases module.cases()
+    @tag program: @program
+    test "every end of #{@program} has the output and the exit status of BEAM" do
+      app = compile(@program)
 
-    for name <- Conf.Exit.cases() do
-      opts = [env: [{"MANA_CONF_EXIT", name}]]
-      assert {name, System.cmd(app, [], opts)} == {name, run_on_beam("Conf.Exit", opts)}
+      for name <- @cases do
+        opts = [env: [{"MANA_CONF_EXIT", name}]]
+        assert {name, System.cmd(app, [], opts)} == {name, run_on_beam(@program, opts)}
+      end
     end
   end
 
@@ -101,7 +105,7 @@ defmodule ConformanceTest do
     end
   end
 
-  # BEAM stops its applications first, so the output and the time differ.
+  # BEAM stops its own applications first, so the output and the time differ.
   test "a signal ends a program that does not trap it" do
     out_dir = Path.join(System.tmp_dir!(), "mana_signal_end")
     Mix.Task.rerun("mana.compile", ["--entry", "SignalEnd.main/0", "--out", out_dir])

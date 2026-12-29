@@ -113,9 +113,22 @@ fn add_handler(ctx: &mut ProcCtx, name: u64, handler: u64, arg: u64) -> bool {
     mana_rt_apply3(roots.ctx, module, function, args) == known().ok
 }
 
-/// The status of `init:stop`, or a negative number. The program ends when a
-/// process next gives up its scheduler.
+/// The status of the first `init:stop` in a program without applications to
+/// stop, or a negative number. The program ends when a process next gives up its
+/// scheduler.
 static STOP: AtomicI64 = AtomicI64::new(-1);
+
+fn set_stop(status: i64) {
+    let _ = STOP.compare_exchange(-1, status, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// `{stop, {stop, Status}}`, the message of `init:stop/1` to the process
+/// `init`. The process is `Mana.Init`, which stops the applications.
+fn stop_message(ctx: &mut ProcCtx, status: Promoted) -> Promoted {
+    let stop = Promoted::immediate(atom_intern(b"stop"));
+    let reason = shared_tuple(ctx, &[stop, status]);
+    shared_tuple(ctx, &[stop, reason])
+}
 
 pub(crate) fn exit_if_stopped() {
     let status = STOP.load(Ordering::Relaxed);
@@ -165,16 +178,39 @@ pub extern "C" fn mana_rt_halt(ctx: *mut ProcCtx, status: u64, opts: u64) -> u64
 
 #[no_mangle]
 pub extern "C" fn mana_rt_init_stop(ctx: *mut ProcCtx, status: u64) -> u64 {
-    let Some(status) = halt_status(status) else {
-        return raise_badarg(unsafe { &mut *ctx });
+    let ctx = unsafe { &mut *ctx };
+    let byte = |t: &u64| t & TAG_MASK == TAG_SMALL && (0..256).contains(&(*t as i64 >> 3));
+    let valid = match status & TAG_MASK {
+        TAG_SMALL => status as i64 >= 0,
+        _ => list_elems(status).is_some_and(|slogan| slogan.iter().all(byte)),
     };
-    STOP.store(status, Ordering::Relaxed);
+    if !valid {
+        return raise_badarg(ctx);
+    }
+    if let Some(init) = whereis_id(atom_intern(b"init")) {
+        let status = promote_term(ctx, status);
+        let message = stop_message(ctx, status);
+        push_and_wake(ctx, init, message);
+    } else if let Some(status) = halt_status(status) {
+        set_stop(status);
+    }
     known().ok
 }
 
-/// `init:stop/1` for a thread that is not a scheduler.
-pub(crate) fn stop(notifier: Notifier, status: i64) {
-    STOP.store(status, Ordering::Relaxed);
+/// `init:stop/0` for a thread that is not a scheduler.
+pub(crate) fn stop(notifier: Notifier) {
+    let Some(init) = whereis_id(atom_intern(b"init")) else {
+        return halt(notifier, 0);
+    };
+    let [stop, zero] = [atom_intern(b"stop"), TAG_SMALL];
+    let reason = [(2 << 8) | KIND_TUPLE, stop, zero];
+    let message = [(2 << 8) | KIND_TUPLE, stop, reason.as_ptr() as u64];
+    notifier.deliver(init, Block::copy(message.as_ptr() as u64));
+}
+
+/// `erlang:halt/1` for a thread that is not a scheduler.
+pub(crate) fn halt(notifier: Notifier, status: i64) {
+    set_stop(status);
     notifier.wake_all();
 }
 

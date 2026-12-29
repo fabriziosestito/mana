@@ -93,10 +93,7 @@ fn deliver(notifier: Notifier, signal: libc::c_int) {
         return;
     };
     let server = atom_intern(b"erl_signal_server");
-    let names = NAME_REGISTRY.lock().unwrap();
-    let pid = names.as_ref().and_then(|names| names.get(&server).copied());
-    drop(names);
-    if let Some(pid) = pid {
+    if let Some(pid) = whereis_id(server) {
         let msg = [
             (2 << 8) | KIND_TUPLE,
             atom_intern(b"notify"),
@@ -107,10 +104,11 @@ fn deliver(notifier: Notifier, signal: libc::c_int) {
     // The program has no `erl_signal_server`. This is what its first handler,
     // `erl_signal_handler`, does.
     match signal {
-        libc::SIGTERM | libc::SIGQUIT => stop(notifier, 0),
+        libc::SIGTERM => stop(notifier),
+        libc::SIGQUIT => halt(notifier, 0),
         libc::SIGUSR1 => {
             eprintln!("Received SIGUSR1");
-            stop(notifier, 1);
+            halt(notifier, 1);
         }
         _ => {}
     }
