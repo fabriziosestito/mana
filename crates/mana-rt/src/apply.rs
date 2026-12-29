@@ -141,10 +141,11 @@ pub(crate) unsafe fn call_fun_code(
     unsafe { mana_call_fun(ctx, x[0], x[1], x[2], x[3], x[4], code) }
 }
 
-pub(crate) unsafe fn call_export(ctx: *mut ProcCtx, code: CCode, a: &[u64]) -> Option<u64> {
+/// `a` has at most `INLINE_ARGS` elements.
+pub(crate) unsafe fn call_export(ctx: *mut ProcCtx, code: CCode, a: &[u64]) -> u64 {
     type C = *mut ProcCtx;
     let code = code.0;
-    let r = match a.len() {
+    match a.len() {
         0 => std::mem::transmute::<usize, extern "C" fn(C) -> u64>(code)(ctx),
         1 => std::mem::transmute::<usize, extern "C" fn(C, u64) -> u64>(code)(ctx, a[0]),
         2 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64) -> u64>(code)(ctx, a[0], a[1]),
@@ -169,27 +170,45 @@ pub(crate) unsafe fn call_export(ctx: *mut ProcCtx, code: CCode, a: &[u64]) -> O
             usize,
             extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64, u64) -> u64,
         >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
-        _ => return None,
-    };
-    Some(r)
+        n => unreachable!("call_export with {n} arguments"),
+    }
 }
 
-pub(crate) fn unpack_args(list: u64) -> Result<([u64; 8], usize), ()> {
-    let mut v = [0u64; 8];
+/// Calls with more arguments than this go through `apply_wide`.
+const INLINE_ARGS: usize = 8;
+
+/// The first `INLINE_ARGS` elements of a proper list, and its length.
+fn unpack_args(list: u64) -> Result<([u64; INLINE_ARGS], usize), ()> {
+    let mut v = [0u64; INLINE_ARGS];
+    let n = unpack_into(list, &mut v)?;
+    Ok((v, n))
+}
+
+fn unpack_into(list: u64, out: &mut [u64]) -> Result<usize, ()> {
     let mut n = 0;
     let mut cur = list;
     while cur != NIL {
-        if cur & TAG_MASK != TAG_CONS || n == 8 {
+        if cur & TAG_MASK != TAG_CONS {
             return Err(());
         }
         let p = (cur & !TAG_MASK) as *const u64;
         unsafe {
-            v[n] = *p;
+            if let Some(slot) = out.get_mut(n) {
+                *slot = *p;
+            }
             cur = *p.add(1);
         }
         n += 1;
     }
-    Ok((v, n))
+    Ok(n)
+}
+
+/// Not inlined: a frame of `apply_wide` holds `MAX_ARITY` words.
+#[inline(never)]
+unsafe fn apply_wide(ctx: *mut ProcCtx, code: FunCode, args: u64, fun_term: u64) -> u64 {
+    let mut argv = [0u64; MAX_ARITY];
+    let n = unpack_into(args, &mut argv).expect("proper argument list");
+    unsafe { call_fun_code(ctx, code, &argv[..n], fun_term) }
 }
 
 pub(crate) fn raise_undef(ctx: &mut ProcCtx) -> u64 {
@@ -198,7 +217,6 @@ pub(crate) fn raise_undef(ctx: &mut ProcCtx) -> u64 {
     EXC_SENTINEL
 }
 
-/// Arities above 8 are TODO(apply-arity).
 #[no_mangle]
 pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -216,7 +234,7 @@ pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -
         }
         return raise_badarg(ctx);
     };
-    let Some(&code) = export_table().get(&(m, f, n as u64)) else {
+    let Some(export) = exports().get(&(m, f, n as u64)) else {
         if atom_bytes(f) == b"module_info" && module_is_compiled(m) {
             if n == 0 {
                 return module_info_all(ctx, m);
@@ -241,7 +259,10 @@ pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -
         }
         return raise_undef(ctx);
     };
-    unsafe { call_export(ctx, code, &argv[..n]).unwrap_or_else(|| raise_undef(ctx)) }
+    if n > INLINE_ARGS {
+        return unsafe { apply_wide(ctx, export.fun_code, args, NIL) };
+    }
+    unsafe { call_export(ctx, export.c_code, &argv[..n]) }
 }
 
 fn module_info_all(ctx: &mut ProcCtx, m: u64) -> u64 {
@@ -356,6 +377,15 @@ pub extern "C" fn mana_rt_apply_fun(ctx: *mut ProcCtx, fun: u64, args: u64) -> u
     let Ok((argv, n)) = unpack_args(args) else {
         return raise_badarg(ctx);
     };
+    if n > INLINE_ARGS {
+        return match fun_arity(fun) {
+            Some(arity) if arity == n => unsafe {
+                apply_wide(ctx, FunCode::of_fun(fun), args, fun)
+            },
+            Some(_) => raise_badarity(ctx, fun, args),
+            None => raise_pair(ctx, atom_intern(b"badfun"), fun),
+        };
+    }
     apply_fun(ctx, fun, &argv[..n])
 }
 
@@ -390,6 +420,13 @@ fn raise_bad_fun(ctx: &mut ProcCtx, fun: u64, args: &[u64]) -> u64 {
         let cell = roots.cons(fun + 1 + i, list);
         roots.set(list, cell);
     }
+    let (fun, list) = (roots.get(fun), roots.get(list));
+    raise_badarity(roots.ctx, fun, list)
+}
+
+fn raise_badarity(ctx: &mut ProcCtx, fun: u64, list: u64) -> u64 {
+    let mut roots = Roots::new(ctx);
+    let [fun, list] = [fun, list].map(|t| roots.push(t));
     let p = alloc_nursery(roots.ctx, 6);
     unsafe {
         *p = (2 << 8) | KIND_TUPLE;
@@ -666,6 +703,9 @@ pub extern "C" fn mana_rt_make_fun(ctx: *mut ProcCtx, m: u64, f: u64, arity: u64
         return raise_badarg(ctx);
     }
     let a = (arity as i64 >> 3) as u64;
+    if a > MAX_ARITY as u64 {
+        return raise_badarg(ctx);
+    }
     let code = exports()
         .get(&(m, f, a))
         .map(|e| e.fun_code)

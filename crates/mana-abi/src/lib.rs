@@ -75,10 +75,13 @@ pub const CTX_ARGV_SPILL: u64 = 6;
 /// With the ctx this fills the six x86-64 SysV integer registers. A compiled
 /// function never has a stack parameter.
 pub const NREG: usize = 5;
-pub const ARGV_SPILL_WORDS: usize = 64;
+pub const ARGV_SPILL_WORDS: usize = 256;
 /// The word after the argument spill where `mana_rt_apply3_code` and
 /// `mana_rt_apply_fun_code` leave the register arguments of a tail call.
 pub const ARGV_REGS: u64 = ARGV_SPILL_WORDS as u64;
+
+/// The limit of BEAM. It fits the arity field in the header of a fun.
+pub const MAX_ARITY: usize = 255;
 
 /// `mana_rt_arith(ctx, op, a, b)`.
 pub const AR_ADD: u64 = 0;
