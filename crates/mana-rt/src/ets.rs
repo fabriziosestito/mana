@@ -634,6 +634,9 @@ pub extern "C" fn mana_rt_ets_delete_object(ctx: *mut ProcCtx, tab: u64, obj: u6
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_match(ctx: *mut ProcCtx, tab: u64, pattern: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    if ets_match_vars(pattern, &mut Vec::new()).is_err() {
+        return raise_badarg(ctx);
+    }
     let mut matches: Vec<Vec<(i64, u64)>> = Vec::new();
     {
         let tables = TABLES.read();
@@ -665,6 +668,9 @@ pub extern "C" fn mana_rt_ets_match(ctx: *mut ProcCtx, tab: u64, pattern: u64) -
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_match_delete(ctx: *mut ProcCtx, tab: u64, pattern: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    if ets_match_vars(pattern, &mut Vec::new()).is_err() {
+        return raise_badarg(ctx);
+    }
     match TABLES.read().open(ctx, tab, Access::Write) {
         Some(t) => {
             t.remove(|row| ets_match_term(pattern, row, &mut Vec::new()));
@@ -762,7 +768,7 @@ fn parse_match_spec(roots: &mut Roots, spec: u64) -> Result<Vec<MatchClause>, ()
             return Err(());
         }
         let mut caps = Vec::new();
-        ets_match_vars(head, &mut caps);
+        ets_match_vars(head, &mut caps)?;
         // The value of a body is its last expression.
         let mut last = None;
         let mut exprs = body;
@@ -804,18 +810,29 @@ fn match_var(t: u64) -> Option<i64> {
     std::str::from_utf8(digits).unwrap().parse().ok()
 }
 
-fn ets_match_vars(pat: u64, out: &mut Vec<i64>) {
+/// Collects the variables of a pattern. Fails if a map key is one.
+fn ets_match_vars(pat: u64, out: &mut Vec<i64>) -> Result<(), ()> {
     if let Some(n) = match_var(pat) {
         out.push(n);
     } else if let Some(elems) = tuple_elems(pat) {
-        elems.iter().for_each(|&e| ets_match_vars(e, out));
+        for &e in elems {
+            ets_match_vars(e, out)?;
+        }
     } else if let Some((p, n)) = map_parts(pat) {
-        (0..n).for_each(|i| ets_match_vars(unsafe { *p.add(1 + n + i) }, out));
+        for i in 0..n {
+            let (key, value) = unsafe { (*p.add(1 + i), *p.add(1 + n + i)) };
+            let any = key & TAG_MASK == TAG_ATOM && atom_bytes(key) == b"_";
+            if any || match_var(key).is_some() {
+                return Err(());
+            }
+            ets_match_vars(value, out)?;
+        }
     } else if pat & TAG_MASK == TAG_CONS {
         let p = (pat & !TAG_MASK) as *const u64;
-        ets_match_vars(unsafe { *p }, out);
-        ets_match_vars(unsafe { *p.add(1) }, out);
+        ets_match_vars(unsafe { *p }, out)?;
+        ets_match_vars(unsafe { *p.add(1) }, out)?;
     }
+    Ok(())
 }
 
 fn parse_match_body(roots: &mut Roots, t: u64, vars: &[i64]) -> Result<MatchBody, ()> {

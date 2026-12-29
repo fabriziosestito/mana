@@ -4,7 +4,7 @@ defmodule Conf.Ets do
   errors for a bad spec. The rows are enough to collect in the middle of a
   select. Then the life of a table: options, names, deletion, the rows of each
   kind of table, atomic inserts, what other processes may do with a table, and
-  what becomes of it when its owner dies.
+  what becomes of it when its owner dies. Last, the patterns with a map.
   """
 
   def go do
@@ -53,6 +53,7 @@ defmodule Conf.Ets do
     Enum.each([:set, :ordered_set, :bag, :duplicate_bag], &rows/1)
     protection()
     owners()
+    map_keys()
     :ok
   end
 
@@ -405,5 +406,44 @@ defmodule Conf.Ets do
       end
 
     :erlang.display(Enum.all?(found, &(&1 in [:badarg, [{1, :row}]])))
+  end
+
+  # A variable as a map key is an error, and one inside a key is a literal.
+  defp map_keys do
+    t = :ets.new(:conf_ets_maps, [])
+    :ets.insert(t, [{1, %{a: 1, b: 2}}, {2, %{{:_} => 1}}, {%{k: 1}, []}, {3, [%{a: 1}]}])
+
+    for pat <- [
+          {:_, %{_: 1}},
+          {:_, %{:"$1" => 1}},
+          {%{:"$1" => 1}, :_},
+          {:_, [%{_: 1}]},
+          {:_, %{a: %{_: 1}}},
+          %{_: 1},
+          {:_, %{{:_} => 1}},
+          {:_, %{{:"$1"} => :_}},
+          {:_, %{[:_] => 1}},
+          {:_, %{%{_: 1} => 1}},
+          {:"$1", %{a: :"$2"}},
+          {:"$1", %{a: 1, b: :_}},
+          {:"$1", %{b: :"$2", c: :_}},
+          {:"$1", %{}},
+          {%{k: :"$1"}, :_},
+          {:"$1", [%{a: :"$1"}]},
+          %{a: 1}
+        ] do
+      show(:map_match, fn -> Enum.sort(:ets.match(t, pat)) end)
+      # The key of each row, because display/1 prints a map in any order.
+      show(:map_select, fn ->
+        Enum.sort(for row <- :ets.select(t, [{pat, [], [:"$_"]}]), do: elem(row, 0))
+      end)
+
+      show(:map_count, fn -> :ets.select_count(t, [{pat, [], [true]}]) end)
+      show(:map_delete, fn -> :ets.select_delete(t, [{pat, [], [false]}]) end)
+    end
+
+    show(:map_delete, fn -> :ets.match_delete(t, {:_, %{_: 1}}) end)
+    show(:map_delete, fn -> :ets.match_delete(t, {:_, %{a: 1}}) end)
+    show(:map_left, fn -> Enum.sort(:ets.match(t, {:"$1", :_})) end)
   end
 end
