@@ -248,6 +248,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("lookup_element", 4) => ("mana_rt_ets_lookup_element4", None),
             ("member", 2) => ("mana_rt_ets_member", None),
             ("take", 2) => ("mana_rt_ets_take", None),
+            ("delete", 1) => ("mana_rt_ets_drop", None),
             ("delete", 2) => ("mana_rt_ets_delete", None),
             ("delete_object", 2) => ("mana_rt_ets_delete_object", None),
             ("match", 2) => ("mana_rt_ets_match", None),
@@ -255,8 +256,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("select", 2) => ("mana_rt_ets_select", None),
             ("select_count", 2) => ("mana_rt_ets_select_count", None),
             ("select_delete", 2) => ("mana_rt_ets_select_delete", None),
-            // TODO(ets): whole-table delete returns true and does nothing.
-            ("delete", 1) => return self.atom_term("true"),
             _ => return Err(format!("unsupported BIF ets:{}/{}", name, argv.len())),
         };
         let mut call_args: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];

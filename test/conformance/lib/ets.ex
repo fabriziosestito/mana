@@ -2,7 +2,8 @@ defmodule Conf.Ets do
   @moduledoc """
   ets match specs: repeated variables, every form of result term, and the
   errors for a bad spec. The rows are enough to collect in the middle of a
-  select.
+  select. Then the life of a table: options, names, deletion, the rows of each
+  kind of table, and atomic inserts.
   """
 
   def go do
@@ -46,7 +47,138 @@ defmodule Conf.Ets do
     :erlang.display({a == b, :ets.lookup(b, :k), :ets.lookup(a, :k), is_reference(a)})
     :erlang.display(:ets.new(:conf_ets_named, [:named_table]))
     :erlang.display(held_across_lookup(big, "held " <> Integer.to_string(500)))
+    options()
+    unknown_tables()
+    Enum.each([:set, :ordered_set, :bag, :duplicate_bag], &rows/1)
     :ok
+  end
+
+  defp try_badarg(f) do
+    f.()
+  rescue
+    ArgumentError -> :badarg
+  end
+
+  defp show(label, f), do: :erlang.display({label, try_badarg(f)})
+
+  defp options do
+    good = [
+      [],
+      [:set, :bag],
+      [:compressed, :public],
+      [keypos: 2],
+      [read_concurrency: true, write_concurrency: :auto, decentralized_counters: false],
+      [heir: :none]
+    ]
+
+    bad = [
+      :set,
+      [:foo],
+      [:set | :bag],
+      ["set"],
+      [{:set}],
+      [keypos: 0],
+      [keypos: -1],
+      [keypos: 1.0],
+      [keypos: :a],
+      [read_concurrency: :auto],
+      [read_concurrency: 1],
+      [write_concurrency: 1],
+      [decentralized_counters: :auto],
+      [named_table: true],
+      [{:keypos, 1, 2}],
+      [unknown: 1]
+    ]
+
+    for opts <- good, do: show(:new, fn -> is_reference(:ets.new(:conf_ets_opts, opts)) end)
+    for opts <- bad, do: show(:new, fn -> :ets.new(:conf_ets_opts, opts) end)
+    show(:new_name, fn -> :ets.new("name", []) end)
+    show(:new_name, fn -> :ets.new("name", [:named_table]) end)
+
+    show(:name_taken, fn -> :ets.new(:conf_ets_named, [:named_table]) end)
+    :ets.insert(:conf_ets_named, {:old, 1})
+    show(:delete, fn -> :ets.delete(:conf_ets_named) end)
+    show(:info, fn -> :ets.info(:conf_ets_named) end)
+    show(:name_free, fn -> :ets.new(:conf_ets_named, [:named_table, :bag, keypos: 2]) end)
+    show(:empty, fn -> :ets.lookup(:conf_ets_named, :old) end)
+    show(:keypos, fn -> :ets.insert(:conf_ets_named, [{1, :k}, {2, :k}, {3, :l, 0}]) end)
+    show(:keypos, fn -> :ets.lookup(:conf_ets_named, :k) end)
+    show(:keypos, fn -> :ets.lookup_element(:conf_ets_named, :l, 3) end)
+    show(:keypos, fn -> :ets.member(:conf_ets_named, 1) end)
+    show(:keypos, fn -> :ets.insert(:conf_ets_named, {1}) end)
+    show(:keypos, fn -> :ets.delete_object(:conf_ets_named, {1}) end)
+    show(:keypos, fn -> :ets.delete_object(:conf_ets_named, {1, :k}) end)
+    show(:keypos, fn -> :ets.take(:conf_ets_named, :k) end)
+  end
+
+  defp unknown_tables do
+    deleted = :ets.new(:conf_ets_deleted, [])
+    :ets.insert(deleted, {1, 2})
+    show(:delete, fn -> :ets.delete(deleted) end)
+    show(:info, fn -> :ets.info(deleted) end)
+    show(:info, fn -> :ets.info(1) end)
+
+    for tab <- [deleted, :conf_ets_unknown, "table"] do
+      for f <- [
+            &:ets.delete/1,
+            &:ets.insert(&1, {1, 2}),
+            &:ets.insert(&1, []),
+            &:ets.insert_new(&1, {1, 2}),
+            &:ets.lookup(&1, 1),
+            &:ets.lookup_element(&1, 1, 2),
+            &:ets.lookup_element(&1, 1, 2, :default),
+            &:ets.member(&1, 1),
+            &:ets.take(&1, 1),
+            &:ets.delete(&1, 1),
+            &:ets.delete_object(&1, {1, 2}),
+            &:ets.match(&1, :_),
+            &:ets.match_delete(&1, :_),
+            &:ets.select(&1, [{:_, [], [true]}]),
+            &:ets.select_count(&1, [{:_, [], [true]}]),
+            &:ets.select_delete(&1, [{:_, [], [true]}])
+          ] do
+        show(:unknown, fn -> f.(tab) end)
+      end
+    end
+  end
+
+  defp rows(kind) do
+    t = :ets.new(:conf_ets_rows, [kind])
+    all = fn -> Enum.sort(:ets.select(t, [{:_, [], [:"$_"]}])) end
+    show(kind, fn -> :ets.insert(t, [{1, :a}, {1, :b}, {1, :a}, {1.0, :c}, {2, :d}]) end)
+    show(kind, fn -> :ets.insert(t, [{0.0, :zero}, {-0.0, :minus}, {{1, [2.0]}, :t}]) end)
+    show(kind, all)
+    keys = [1, 1.0, 2, 2.0, 0.0, -0.0, {1, [2.0]}, {1, [2]}, {1.0, [2]}, :none]
+    for k <- keys, do: show(kind, fn -> {k, :ets.lookup(t, k), :ets.member(t, k)} end)
+
+    for {k, pos} <- [{1, 2}, {1, 1}, {1, 3}, {1, 0}, {1, :a}, {9, 2}, {9, 3}, {9, 0}, {9, 1.0}] do
+      show(kind, fn -> :ets.lookup_element(t, k, pos) end)
+      show(kind, fn -> :ets.lookup_element(t, k, pos, :default) end)
+    end
+
+    for new <- [[], {1, :x}, {7, :x}, [{8, 1}, {2, 2}], [{8, 1}, {8, 2}, {8, 1}, {8, 3}], {8, 4}] do
+      show(kind, fn -> :ets.insert_new(t, new) end)
+    end
+
+    show(kind, fn -> {:ets.lookup(t, 7), :ets.lookup(t, 8), :ets.lookup(t, 2)} end)
+
+    # A bad element leaves the table as it was.
+    for objs <- [[{70, 1}, :bad], [{70, 1}, {}], [{70, 1} | {71, 1}], :bad, {}, [[{70, 1}]]] do
+      show(kind, fn -> :ets.insert(t, objs) end)
+      show(kind, fn -> :ets.insert_new(t, objs) end)
+    end
+
+    show(kind, fn -> :ets.lookup(t, 70) end)
+
+    for obj <- [{1, :none}, {1.0, :a}, {1, :a}, {8, 1}, {}, 5] do
+      show(kind, fn -> {:ets.delete_object(t, obj), all.()} end)
+    end
+
+    show(kind, fn -> {:ets.take(t, 1.0), :ets.take(t, 1.0), :ets.take(t, 1), all.()} end)
+    show(kind, fn -> {:ets.delete(t, 2), :ets.delete(t, 2), all.()} end)
+    show(kind, fn -> {:ets.match(t, {8, :"$1"}), :ets.match_delete(t, {8, :_}), all.()} end)
+    show(kind, fn -> {:ets.select_delete(t, [{:_, [], [true]}]), all.()} end)
+    show(kind, fn -> {:ets.insert(t, {1, :again}), all.(), :ets.delete(t)} end)
   end
 
   # The only call that allocates is a BIF, so the frame depends on it.

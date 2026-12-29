@@ -148,7 +148,7 @@ pub(crate) fn bif_may_gc(module: &str, name: &str, arity: usize) -> bool {
             ("new", 2)
                 | ("insert", 2)
                 | ("insert_new", 2)
-                | ("delete", 2)
+                | ("delete", 1 | 2)
                 | ("delete_object", 2)
                 | ("match_delete", 2)
                 | ("member", 2)

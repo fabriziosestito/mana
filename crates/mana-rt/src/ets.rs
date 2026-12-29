@@ -1,5 +1,4 @@
-//! TODO(ets): complete match specs, ordered
-//! tables, delete_all, GC of replaced values.
+//! TODO(ets): complete match specs, delete_all, GC of replaced values.
 
 use std::collections::BTreeMap;
 
@@ -147,118 +146,413 @@ impl PartialEq for Key {
 
 impl Eq for Key {}
 
-pub(crate) type KvStore = std::sync::Mutex<Option<Vec<(u64, u64, u64)>>>;
+const SET: u8 = 0;
+const ORDERED_SET: u8 = 1;
+const BAG: u8 = 2;
+const DUPLICATE_BAG: u8 = 3;
 
-pub(crate) static ETS_STORE: KvStore = std::sync::Mutex::new(None);
+/// A row is a tuple that never moves, so it is also a valid result.
+struct Table {
+    /// The name of a named table, or the id.
+    handle: u64,
+    kind: u8,
+    keypos: usize,
+    /// The rows of each key, in insertion order.
+    rows: RwLock<BTreeMap<Key, Vec<u64>>>,
+}
 
-pub(crate) fn kv_find(rows: &[(u64, u64, u64)], tab: u64, key: u64) -> Option<usize> {
-    rows.iter()
-        .position(|&(t, k, _)| t == tab && mana_rt_eq_exact(k, key) == 1)
+impl Table {
+    fn key(&self, term: u64) -> Key {
+        Key {
+            term,
+            exact: self.kind != ORDERED_SET,
+        }
+    }
+
+    fn is_bag(&self) -> bool {
+        matches!(self.kind, BAG | DUPLICATE_BAG)
+    }
+
+    /// The key of `obj`, or None if `obj` cannot be a row.
+    fn key_of(&self, obj: u64) -> Option<u64> {
+        tuple_elems(obj)?.get(self.keypos - 1).copied()
+    }
+
+    /// Inserts every object or none. With `only_new`, a key that exists
+    /// rejects them all, and the result is false.
+    fn insert(&self, objs: &[u64], only_new: bool) -> Option<bool> {
+        let keys: Vec<u64> = objs
+            .iter()
+            .map(|&o| self.key_of(o))
+            .collect::<Option<_>>()?;
+        let mut rows = self.rows.write();
+        if only_new && keys.iter().any(|&k| rows.contains_key(&self.key(k))) {
+            return Some(false);
+        }
+        for (&obj, &key) in objs.iter().zip(&keys) {
+            match rows.get_mut(&self.key(key)) {
+                Some(same)
+                    if self.kind == BAG
+                        && same.iter().any(|&row| mana_rt_eq_exact(row, obj) == 1) => {}
+                Some(same) if self.is_bag() => same.push(eternal_deep_copy(obj)),
+                Some(same) => same[0] = eternal_deep_copy(obj),
+                None => {
+                    let row = eternal_deep_copy(obj);
+                    rows.insert(self.key(self.key_of(row)?), vec![row]);
+                }
+            }
+        }
+        Some(true)
+    }
+
+    fn lookup(&self, key: u64) -> Vec<u64> {
+        let rows = self.rows.read();
+        rows.get(&self.key(key)).cloned().unwrap_or_default()
+    }
+
+    /// Removes the rows for which `gone` holds and returns their number.
+    fn remove(&self, mut gone: impl FnMut(u64) -> bool) -> u64 {
+        let mut n = 0;
+        self.rows.write().retain(|_, same| {
+            same.retain(|&row| {
+                let gone = gone(row);
+                n += gone as u64;
+                !gone
+            });
+            !same.is_empty()
+        });
+        n
+    }
+}
+
+#[derive(Default)]
+struct Tables {
+    by_id: rustc_hash::FxHashMap<u64, Table>,
+    /// Atoms are interned, so equal names are equal words.
+    ids: rustc_hash::FxHashMap<u64, u64>,
+}
+
+impl Tables {
+    fn id(&self, tab: u64) -> u64 {
+        self.ids.get(&tab).copied().unwrap_or(tab)
+    }
+
+    fn get(&self, tab: u64) -> Option<&Table> {
+        self.by_id.get(&self.id(tab))
+    }
+
+    fn add(&mut self, name: Option<u64>, options: TableOptions) -> Option<u64> {
+        if name.is_some_and(|name| self.ids.contains_key(&name)) {
+            return None;
+        }
+        let id = make_ref_term();
+        let handle = name.unwrap_or(id);
+        if let Some(name) = name {
+            self.ids.insert(name, id);
+        }
+        self.by_id.insert(
+            id,
+            Table {
+                handle,
+                kind: options.kind,
+                keypos: options.keypos,
+                rows: RwLock::new(BTreeMap::new()),
+            },
+        );
+        Some(handle)
+    }
+
+    fn remove(&mut self, tab: u64) -> Option<Table> {
+        let table = self.by_id.remove(&self.id(tab))?;
+        self.ids.remove(&table.handle);
+        Some(table)
+    }
+}
+
+/// A thread that holds this lock must not allocate from the nursery: a
+/// collection waits for every other thread, and one of them can wait for the
+/// lock. Lock `Table::rows` after it.
+static TABLES: std::sync::LazyLock<RwLock<Tables>> = std::sync::LazyLock::new(Default::default);
+
+struct TableOptions {
+    kind: u8,
+    named: bool,
+    keypos: usize,
+}
+
+impl Default for TableOptions {
+    fn default() -> Self {
+        TableOptions {
+            kind: SET,
+            named: false,
+            keypos: 1,
+        }
+    }
+}
+
+fn parse_table_options(opts: u64) -> Option<TableOptions> {
+    let atom = |t: u64| (t & TAG_MASK == TAG_ATOM).then(|| atom_bytes(t));
+    let mut out = TableOptions::default();
+    for opt in list_elems(opts)? {
+        if let Some(name) = atom(opt) {
+            match name {
+                b"set" => out.kind = SET,
+                b"ordered_set" => out.kind = ORDERED_SET,
+                b"bag" => out.kind = BAG,
+                b"duplicate_bag" => out.kind = DUPLICATE_BAG,
+                b"named_table" => out.named = true,
+                b"public" | b"protected" | b"private" | b"compressed" => {}
+                _ => return None,
+            }
+            continue;
+        }
+        let &[name, value] = tuple_elems(opt)? else {
+            return None;
+        };
+        match (atom(name)?, atom(value)) {
+            (b"keypos", None) if value & TAG_MASK == TAG_SMALL && value as i64 >> 3 > 0 => {
+                out.keypos = value as usize >> 3;
+            }
+            (
+                b"read_concurrency" | b"write_concurrency" | b"decentralized_counters",
+                Some(b"true" | b"false"),
+            )
+            | (b"write_concurrency", Some(b"auto"))
+            | (b"heir", Some(b"none")) => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The elements of a proper list.
+fn list_elems(list: u64) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    let mut cur = list;
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return None;
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        out.push(unsafe { *p });
+        cur = unsafe { *p.add(1) };
+    }
+    Some(out)
+}
+
+/// A list of terms that never move.
+fn list_of_rows(ctx: &mut ProcCtx, rows: &[u64]) -> u64 {
+    let mut roots = Roots::new(ctx);
+    let out = roots.push(NIL);
+    for &row in rows.iter().rev() {
+        roots.prepend(out, row);
+    }
+    roots.get(out)
+}
+
+fn bool_term(v: bool) -> u64 {
+    if v {
+        known().true_a
+    } else {
+        known().false_a
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_new(ctx: *mut ProcCtx, name: u64, opts: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let options = parse_table_options(opts).filter(|_| name & TAG_MASK == TAG_ATOM);
+    let handle = options.and_then(|o| TABLES.write().add(o.named.then_some(name), o));
+    handle.unwrap_or_else(|| raise_badarg(ctx))
+}
+
+/// `ets:delete/1`
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_drop(ctx: *mut ProcCtx, tab: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let table = TABLES.write().remove(tab);
+    match table {
+        Some(_) => known().true_a,
+        None => raise_badarg(ctx),
+    }
+}
+
+/// TODO(ets): the properties of a table. BEAM also raises for a reference that
+/// was never a table.
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_info(ctx: *mut ProcCtx, tab: u64) -> u64 {
+    if tab & TAG_MASK != TAG_ATOM && tab & 0xF != REF_TAG4 {
+        return raise_badarg(unsafe { &mut *ctx });
+    }
+    match TABLES.read().get(tab) {
+        Some(_) => NIL,
+        None => known().undefined,
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_insert(ctx: *mut ProcCtx, tab: u64, obj: u64, new: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let known = known();
-    let mut objs = Vec::new();
-    if obj & TAG_MASK == TAG_CONS || obj == NIL {
-        let mut cur = obj;
-        while cur != NIL {
-            if cur & TAG_MASK != TAG_CONS {
-                return raise_badarg(ctx);
-            }
-            let p = (cur & !TAG_MASK) as *const u64;
-            unsafe {
-                objs.push(*p);
-                cur = *p.add(1);
-            }
-        }
-    } else {
-        objs.push(obj);
-    }
-    let kind = ets_kind(tab);
-    let mut guard = ETS_STORE.lock().unwrap();
-    let rows = guard.get_or_insert_with(Vec::new);
-    for o in objs {
-        let ok = o & TAG_MASK == TAG_BOXED
-            && o != 0
-            && unsafe { *(o as *const u64) } & 0xff == KIND_TUPLE
-            && unsafe { *(o as *const u64) } >> 8 >= 1;
-        if !ok {
-            return raise_badarg(ctx);
-        }
-        let key = unsafe { *(o as *const u64).add(1) };
-        match kind {
-            ETS_SET => match kv_find(rows, tab, key) {
-                Some(i) => {
-                    if new != 0 {
-                        return known.false_a;
-                    }
-                    rows[i].2 = eternal_deep_copy(o);
-                }
-                None => {
-                    let copy = eternal_deep_copy(o);
-                    let ckey = unsafe { *(copy as *const u64).add(1) };
-                    rows.push((tab, ckey, copy));
-                }
-            },
-            _ => {
-                let dup = kind == ETS_BAG
-                    && rows.iter().any(|&(t, k, v)| {
-                        t == tab && mana_rt_eq_exact(k, key) == 1 && mana_rt_eq_exact(v, o) == 1
-                    });
-                if !dup {
-                    let copy = eternal_deep_copy(o);
-                    let ckey = unsafe { *(copy as *const u64).add(1) };
-                    rows.push((tab, ckey, copy));
-                }
-            }
-        }
-    }
-    known.true_a
+    let objs = list_elems(obj).unwrap_or_else(|| vec![obj]);
+    let tables = TABLES.read();
+    let done = tables.get(tab).and_then(|t| t.insert(&objs, new != 0));
+    done.map_or_else(|| raise_badarg(ctx), bool_term)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_lookup(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let found: Vec<u64> = {
-        let guard = ETS_STORE.lock().unwrap();
-        guard
-            .as_ref()
-            .map(|rows| {
-                rows.iter()
-                    .filter(|&&(t, k, _)| t == tab && mana_rt_eq_exact(k, key) == 1)
-                    .map(|&(_, _, v)| v)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut out = NIL;
-    for &tuple in found.iter().rev() {
-        let mut fr = [ctx.roots_head, 1, out];
-        ctx.roots_head = fr.as_ptr() as u64;
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = tuple;
-            *cell.add(1) = fr[2];
-        }
-        ctx.roots_head = fr[0];
-        out = cell as u64 | TAG_CONS;
-        let _ = &mut fr;
+    let found = TABLES.read().get(tab).map(|t| t.lookup(key));
+    match found {
+        Some(rows) => list_of_rows(ctx, &rows),
+        None => raise_badarg(ctx),
     }
-    out
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_delete(_ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    let mut guard = ETS_STORE.lock().unwrap();
-    if let Some(rows) = guard.as_mut() {
-        rows.retain(|&(t, k, _)| !(t == tab && mana_rt_eq_exact(k, key) == 1));
+pub extern "C" fn mana_rt_ets_lookup_element(
+    ctx: *mut ProcCtx,
+    tab: u64,
+    key: u64,
+    pos: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    match lookup_element(ctx, tab, key, pos) {
+        Some(Some(v)) => v,
+        _ => raise_badarg(ctx),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_lookup_element4(
+    ctx: *mut ProcCtx,
+    tab: u64,
+    key: u64,
+    pos: u64,
+    default: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    match lookup_element(ctx, tab, key, pos) {
+        Some(found) => found.unwrap_or(default),
+        None => raise_badarg(ctx),
+    }
+}
+
+/// None is a badarg, and Some(None) is a key that is not in the table.
+fn lookup_element(ctx: &mut ProcCtx, tab: u64, key: u64, pos: u64) -> Option<Option<u64>> {
+    let (rows, is_bag) = {
+        let tables = TABLES.read();
+        let table = tables.get(tab)?;
+        (table.lookup(key), table.is_bag())
+    };
+    if pos & TAG_MASK != TAG_SMALL {
+        return None;
+    }
+    let index = usize::try_from((pos as i64 >> 3) - 1).ok()?;
+    let elems: Vec<u64> = rows
+        .iter()
+        .map(|&row| tuple_elems(row)?.get(index).copied())
+        .collect::<Option<_>>()?;
+    Some(match elems.first() {
+        Some(_) if is_bag => Some(list_of_rows(ctx, &elems)),
+        first => first.copied(),
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_member(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
+    match TABLES.read().get(tab) {
+        Some(t) => bool_term(t.rows.read().contains_key(&t.key(key))),
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_take(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let taken = TABLES
+        .read()
+        .get(tab)
+        .map(|t| t.rows.write().remove(&t.key(key)).unwrap_or_default());
+    match taken {
+        Some(rows) => list_of_rows(ctx, &rows),
+        None => raise_badarg(ctx),
+    }
+}
+
+/// `ets:delete/2`
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_delete(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
+    match TABLES.read().get(tab) {
+        Some(t) => {
+            t.rows.write().remove(&t.key(key));
+            known().true_a
+        }
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_delete_object(ctx: *mut ProcCtx, tab: u64, obj: u64) -> u64 {
+    let tables = TABLES.read();
+    let target = tables.get(tab).and_then(|t| Some((t, t.key_of(obj)?)));
+    let Some((table, key)) = target else {
+        return raise_badarg(unsafe { &mut *ctx });
+    };
+    let key = table.key(key);
+    let mut rows = table.rows.write();
+    if let Some(same) = rows.get_mut(&key) {
+        same.retain(|&row| mana_rt_eq_exact(row, obj) == 0);
+        if same.is_empty() {
+            rows.remove(&key);
+        }
     }
     known().true_a
 }
 
-pub(crate) fn ets_match_term(pat: u64, val: u64, caps: &mut Vec<(i64, u64)>) -> bool {
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_match(ctx: *mut ProcCtx, tab: u64, pattern: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut matches: Vec<Vec<(i64, u64)>> = Vec::new();
+    {
+        let tables = TABLES.read();
+        let Some(table) = tables.get(tab) else {
+            return raise_badarg(ctx);
+        };
+        for &row in table.rows.read().values().flatten() {
+            let mut caps = Vec::new();
+            if ets_match_term(pattern, row, &mut caps) {
+                caps.sort_by_key(|&(n, _)| n);
+                matches.push(caps);
+            }
+        }
+    }
+    let mut roots = Roots::new(ctx);
+    let out = roots.push(NIL);
+    for caps in matches.iter().rev() {
+        let inner = roots.push(NIL);
+        for &(_, v) in caps.iter().rev() {
+            roots.prepend(inner, v);
+        }
+        let inner_list = roots.get(inner);
+        roots.truncate(inner);
+        roots.prepend(out, inner_list);
+    }
+    roots.get(out)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_match_delete(ctx: *mut ProcCtx, tab: u64, pattern: u64) -> u64 {
+    match TABLES.read().get(tab) {
+        Some(t) => {
+            t.remove(|row| ets_match_term(pattern, row, &mut Vec::new()));
+            known().true_a
+        }
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+fn ets_match_term(pat: u64, val: u64, caps: &mut Vec<(i64, u64)>) -> bool {
     if pat & TAG_MASK == TAG_ATOM {
         let b = atom_bytes(pat);
         if b == b"_" {
@@ -308,235 +602,6 @@ pub(crate) fn ets_match_term(pat: u64, val: u64, caps: &mut Vec<(i64, u64)>) -> 
         }
     }
     mana_rt_eq_exact(pat, val) == 1
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_ets_match(ctx: *mut ProcCtx, tab: u64, pattern: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let rows: Vec<u64> = {
-        let guard = ETS_STORE.lock().unwrap();
-        guard
-            .as_ref()
-            .map(|rows| {
-                rows.iter()
-                    .filter(|(t, _, _)| mana_rt_eq_exact(*t, tab) == 1)
-                    .map(|&(_, _, v)| v)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let mut matches: Vec<Vec<u64>> = Vec::new();
-    for row in rows {
-        let mut caps: Vec<(i64, u64)> = Vec::new();
-        if ets_match_term(pattern, row, &mut caps) {
-            caps.sort_by_key(|&(n, _)| n);
-            matches.push(caps.into_iter().map(|(_, v)| v).collect());
-        }
-    }
-    let mut roots = Roots::new(ctx);
-    let out = roots.push(NIL);
-    for caps in matches.iter().rev() {
-        let inner = roots.push(NIL);
-        for &v in caps.iter().rev() {
-            roots.prepend(inner, v);
-        }
-        let inner_list = roots.get(inner);
-        roots.truncate(inner);
-        roots.prepend(out, inner_list);
-    }
-    roots.get(out)
-}
-
-pub(crate) static ETS_TABLES: std::sync::Mutex<Vec<(u64, u8)>> = std::sync::Mutex::new(Vec::new());
-
-pub(crate) const ETS_SET: u8 = 0;
-
-pub(crate) const ETS_BAG: u8 = 1;
-
-pub(crate) const ETS_DUP_BAG: u8 = 2;
-
-pub(crate) fn ets_kind(tab: u64) -> u8 {
-    let tabs = ETS_TABLES.lock().unwrap();
-    tabs.iter()
-        .find(|&&(t, _)| mana_rt_eq_exact(t, tab) == 1)
-        .map(|&(_, k)| k)
-        .unwrap_or(ETS_SET)
-}
-
-/// TODO(ets): ordered tables.
-#[no_mangle]
-pub extern "C" fn mana_rt_ets_new(_ctx: *mut ProcCtx, name: u64, opts: u64) -> u64 {
-    let mut kind = ETS_SET;
-    let mut named = false;
-    let mut cur = opts;
-    while cur & TAG_MASK == TAG_CONS {
-        let p = (cur & !TAG_MASK) as *const u64;
-        let opt = unsafe { *p };
-        cur = unsafe { *p.add(1) };
-        if opt & TAG_MASK == TAG_ATOM {
-            match atom_bytes(opt) {
-                b"bag" => kind = ETS_BAG,
-                b"duplicate_bag" => kind = ETS_DUP_BAG,
-                b"named_table" => named = true,
-                _ => {}
-            }
-        }
-    }
-    let mut tabs = ETS_TABLES.lock().unwrap();
-    if !named {
-        let tid = make_ref_term();
-        tabs.push((tid, kind));
-        return tid;
-    }
-    match tabs
-        .iter()
-        .position(|&(t, _)| mana_rt_eq_exact(t, name) == 1)
-    {
-        Some(i) => tabs[i].1 = kind,
-        None => tabs.push((eternal_deep_copy(name), kind)),
-    }
-    name
-}
-
-/// Seed the `elixir_config` ets table with the URI scheme to default-port
-/// entries that `elixir:start/2` inserts on BEAM, for example
-/// `{{uri, <<"http">>}, 80}`. The closed world never runs the :elixir
-/// application boot. Without this seed, URI.default_port/1 (which reads
-/// elixir_config:get({uri, Scheme})) returns nil. Then any HTTP request whose
-/// Host header omits a port crashes in the response path.
-#[no_mangle]
-pub extern "C" fn mana_rt_seed_uri_defaults(ctx: *mut ProcCtx) {
-    let ctx = unsafe { &mut *ctx };
-    let tab = atom_intern(b"elixir_config");
-    let uri = atom_intern(b"uri");
-    let defaults: &[(&[u8], i64)] = &[
-        (b"ftp", 21),
-        (b"sftp", 22),
-        (b"tftp", 69),
-        (b"http", 80),
-        (b"https", 443),
-        (b"ldap", 389),
-        (b"ws", 80),
-        (b"wss", 443),
-    ];
-    for &(scheme, port) in defaults {
-        let sbin = bytes_to_new_bin(ctx, scheme);
-        let mut fr = [ctx.roots_head, 1, sbin];
-        ctx.roots_head = fr.as_ptr() as u64;
-        let key = alloc_nursery(ctx, 3);
-        unsafe {
-            *key = (2 << 8) | KIND_TUPLE;
-            *key.add(1) = uri;
-            *key.add(2) = fr[2];
-        }
-        fr[2] = key as u64;
-        let row = alloc_nursery(ctx, 3);
-        unsafe {
-            *row = (2 << 8) | KIND_TUPLE;
-            *row.add(1) = fr[2];
-            *row.add(2) = ((port << 3) as u64) | TAG_SMALL;
-        }
-        ctx.roots_head = fr[0];
-        let _ = &mut fr;
-        mana_rt_ets_insert(ctx, tab, row as u64, 0);
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_ets_info(_ctx: *mut ProcCtx, tab: u64) -> u64 {
-    let tabs = ETS_TABLES.lock().unwrap();
-    if tabs.iter().any(|&(t, _)| mana_rt_eq_exact(t, tab) == 1) {
-        NIL
-    } else {
-        known().undefined
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_ets_match_delete(_ctx: *mut ProcCtx, tab: u64, pattern: u64) -> u64 {
-    let mut guard = ETS_STORE.lock().unwrap();
-    if let Some(rows) = guard.as_mut() {
-        rows.retain(|&(t, _, v)| {
-            if mana_rt_eq_exact(t, tab) != 1 {
-                return true;
-            }
-            let mut caps = Vec::new();
-            !ets_match_term(pattern, v, &mut caps)
-        });
-    }
-    known().true_a
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_ets_member(_ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    let k = known();
-    let guard = ETS_STORE.lock().unwrap();
-    let hit = guard
-        .as_ref()
-        .map(|rows| {
-            rows.iter()
-                .any(|&(t, rk, _)| t == tab && mana_rt_eq_exact(rk, key) == 1)
-        })
-        .unwrap_or(false);
-    if hit {
-        k.true_a
-    } else {
-        k.false_a
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_ets_delete_object(ctx: *mut ProcCtx, tab: u64, obj: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let ok = obj & TAG_MASK == TAG_BOXED
-        && obj != 0
-        && unsafe { *(obj as *const u64) } & 0xff == KIND_TUPLE
-        && unsafe { *(obj as *const u64) } >> 8 >= 1;
-    if !ok {
-        return raise_badarg(ctx);
-    }
-    let key = unsafe { *(obj as *const u64).add(1) };
-    let mut guard = ETS_STORE.lock().unwrap();
-    if let Some(rows) = guard.as_mut() {
-        rows.retain(|&(t, k, v)| {
-            !(t == tab && mana_rt_eq_exact(k, key) == 1 && mana_rt_eq_exact(v, obj) == 1)
-        });
-    }
-    known().true_a
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_ets_take(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let found: Vec<u64> = {
-        let mut guard = ETS_STORE.lock().unwrap();
-        match guard.as_mut() {
-            Some(rows) => {
-                let hits = rows
-                    .iter()
-                    .filter(|&&(t, k, _)| t == tab && mana_rt_eq_exact(k, key) == 1)
-                    .map(|&(_, _, v)| v)
-                    .collect();
-                rows.retain(|&(t, k, _)| !(t == tab && mana_rt_eq_exact(k, key) == 1));
-                hits
-            }
-            None => Vec::new(),
-        }
-    };
-    let mut out = NIL;
-    for &tuple in found.iter().rev() {
-        let mut fr = [ctx.roots_head, 1, out];
-        ctx.roots_head = fr.as_ptr() as u64;
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = tuple;
-            *cell.add(1) = fr[2];
-        }
-        ctx.roots_head = fr[0];
-        out = cell as u64 | TAG_CONS;
-        let _ = &mut fr;
-    }
-    out
 }
 
 /// The result expression of a match spec clause. `Lit` holds an index into the
@@ -770,56 +835,50 @@ fn row_selected(roots: &Roots, clauses: &[MatchClause], row: u64) -> bool {
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_select_count(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let mut roots = Roots::new(ctx);
-    let Ok(clauses) = parse_match_spec(&mut roots, spec) else {
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let clauses = parse_match_spec(&mut roots, spec);
+    let tables = TABLES.read();
+    let (Some(table), Ok(clauses)) = (tables.get(tab), clauses) else {
         return raise_badarg(roots.ctx);
     };
-    let guard = ETS_STORE.lock().unwrap();
-    let n = guard
-        .iter()
-        .flatten()
-        .filter(|&&(t, _, v)| t == tab && row_selected(&roots, &clauses, v))
+    let rows = table.rows.read();
+    let hits = rows.values().flatten();
+    let n = hits
+        .filter(|&&row| row_selected(&roots, &clauses, row))
         .count();
     ((n as u64) << 3) | TAG_SMALL
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_select_delete(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let mut roots = Roots::new(ctx);
-    let Ok(clauses) = parse_match_spec(&mut roots, spec) else {
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let clauses = parse_match_spec(&mut roots, spec);
+    let tables = TABLES.read();
+    let (Some(table), Ok(clauses)) = (tables.get(tab), clauses) else {
         return raise_badarg(roots.ctx);
     };
-    let mut n = 0u64;
-    let mut guard = ETS_STORE.lock().unwrap();
-    if let Some(rows) = guard.as_mut() {
-        rows.retain(|&(t, _, v)| {
-            let gone = t == tab && row_selected(&roots, &clauses, v);
-            n += gone as u64;
-            !gone
-        });
-    }
+    let n = table.remove(|row| row_selected(&roots, &clauses, row));
     (n << 3) | TAG_SMALL
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_select(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let mut roots = Roots::new(ctx);
+    let mut roots = Roots::new(unsafe { &mut *ctx });
     let Ok(clauses) = parse_match_spec(&mut roots, spec) else {
         return raise_badarg(roots.ctx);
     };
-    // Match under the lock, and allocate after it.
-    let hits: Vec<_> = {
-        let guard = ETS_STORE.lock().unwrap();
-        guard
-            .iter()
-            .flatten()
-            .filter(|&&(t, _, _)| t == tab)
-            .filter_map(|&(_, _, v)| match_row(&roots, &clauses, v).map(|(b, caps)| (b, caps, v)))
-            .collect()
-    };
+    let mut hits = Vec::new();
+    {
+        let tables = TABLES.read();
+        let Some(table) = tables.get(tab) else {
+            return raise_badarg(roots.ctx);
+        };
+        for &row in table.rows.read().values().flatten() {
+            if let Some((body, caps)) = match_row(&roots, &clauses, row) {
+                hits.push((body, caps, row));
+            }
+        }
+    }
     let out = roots.push(NIL);
     for (body, caps, row) in hits.iter().rev() {
         let v = build_match_body(&mut roots, body, caps, *row);
@@ -828,88 +887,34 @@ pub extern "C" fn mana_rt_ets_select(ctx: *mut ProcCtx, tab: u64, spec: u64) -> 
     roots.get(out)
 }
 
+/// Seeds the table `elixir_config` with the URI scheme to default-port entries
+/// that `elixir:start/2` inserts on BEAM, for example `{{uri, <<"http">>}, 80}`.
+/// The closed world never boots the :elixir application, and URI.default_port/1
+/// reads this table. Without it, any HTTP request whose Host header omits a port
+/// crashes in the response path.
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_lookup_element(
-    ctx: *mut ProcCtx,
-    tab: u64,
-    key: u64,
-    pos: u64,
-) -> u64 {
-    match ets_lookup_element_impl(ctx, tab, key, pos) {
-        Ok(v) => v,
-        Err(true) => raise_badarg(unsafe { &mut *ctx }),
-        Err(false) => raise_badarg(unsafe { &mut *ctx }),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_ets_lookup_element4(
-    ctx: *mut ProcCtx,
-    tab: u64,
-    key: u64,
-    pos: u64,
-    default: u64,
-) -> u64 {
-    match ets_lookup_element_impl(ctx, tab, key, pos) {
-        Ok(v) => v,
-        Err(true) => raise_badarg(unsafe { &mut *ctx }),
-        Err(false) => default,
-    }
-}
-
-pub(crate) fn ets_lookup_element_impl(
-    ctx: *mut ProcCtx,
-    tab: u64,
-    key: u64,
-    pos: u64,
-) -> Result<u64, bool> {
+pub extern "C" fn mana_rt_seed_uri_defaults(ctx: *mut ProcCtx) {
     let ctx = unsafe { &mut *ctx };
-    if pos & TAG_MASK != TAG_SMALL || (pos as i64 >> 3) < 1 {
-        return Err(true);
+    let uri = atom_intern(b"uri");
+    let defaults: &[(&[u8], i64)] = &[
+        (b"ftp", 21),
+        (b"sftp", 22),
+        (b"tftp", 69),
+        (b"http", 80),
+        (b"https", 443),
+        (b"ldap", 389),
+        (b"ws", 80),
+        (b"wss", 443),
+    ];
+    let tab = atom_intern(b"elixir_config");
+    TABLES.write().add(Some(tab), TableOptions::default());
+    for &(scheme, port) in defaults {
+        let scheme = bytes_to_new_bin(ctx, scheme);
+        let key = [(2 << 8) | KIND_TUPLE, uri, scheme];
+        let port = ((port << 3) as u64) | TAG_SMALL;
+        let row = [(2 << 8) | KIND_TUPLE, key.as_ptr() as u64, port];
+        mana_rt_ets_insert(ctx, tab, row.as_ptr() as u64, 0);
     }
-    let n = (pos as i64 >> 3) as usize;
-    let found: Vec<u64> = {
-        let guard = ETS_STORE.lock().unwrap();
-        guard
-            .as_ref()
-            .map(|rows| {
-                rows.iter()
-                    .filter(|&&(t, k, _)| t == tab && mana_rt_eq_exact(k, key) == 1)
-                    .map(|&(_, _, v)| v)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    if found.is_empty() {
-        return Err(false);
-    }
-    let mut elems: Vec<u64> = Vec::with_capacity(found.len());
-    for tuple in found {
-        unsafe {
-            let p = tuple as *const u64;
-            if tuple & TAG_MASK != TAG_BOXED || *p & 0xff != KIND_TUPLE || n > (*p >> 8) as usize {
-                return Err(true);
-            }
-            elems.push(*p.add(n));
-        }
-    }
-    if ets_kind(tab) == ETS_SET {
-        return Ok(elems[0]);
-    }
-    let mut out = NIL;
-    for &e in elems.iter().rev() {
-        let mut fr = [ctx.roots_head, 1, out];
-        ctx.roots_head = fr.as_ptr() as u64;
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = e;
-            *cell.add(1) = fr[2];
-        }
-        ctx.roots_head = fr[0];
-        out = cell as u64 | TAG_CONS;
-        let _ = &mut fr;
-    }
-    Ok(out)
 }
 
 static APP_ENV: Mutex<BTreeMap<Key, u64>> = Mutex::new(BTreeMap::new());
