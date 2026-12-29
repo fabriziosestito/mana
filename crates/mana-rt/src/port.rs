@@ -52,7 +52,8 @@ struct Queued {
 
 static EVENTS: SegQueue<Queued> = SegQueue::new();
 
-/// The schedulers know of the events in the queue.
+/// The schedulers know of the events in the queue. Who clears it must look at
+/// the queue next.
 static ANNOUNCED: AtomicBool = AtomicBool::new(false);
 
 /// The bytes that one port can have in the queue.
@@ -559,13 +560,15 @@ impl Reader {
 pub(crate) fn drain_port_events(ctx: &mut ProcCtx) {
     // Two schedulers must not reorder the messages of one port.
     static ORDER: Mutex<()> = Mutex::new(());
+    if ANNOUNCED.load(Ordering::SeqCst) {
+        ANNOUNCED.store(false, Ordering::SeqCst);
+    }
     while !EVENTS.is_empty() {
         // The holder looks at the queue again after it unlocks.
         std::sync::atomic::fence(Ordering::SeqCst);
         let Some(order) = ORDER.try_lock() else {
             return;
         };
-        ANNOUNCED.store(false, Ordering::SeqCst);
         let mut delivered = 0;
         while let Some(queued) = EVENTS.pop() {
             port_event(ctx, queued.port, queued.cost, queued.event);

@@ -13,6 +13,22 @@ defmodule Conf.Port do
     info()
     errors()
     owners()
+    stream()
+  end
+
+  # Much more output than one port can have in the queue of the runtime.
+  defp stream do
+    opts = [:binary, :exit_status, args: ["-c", "head -c 20000000 /dev/zero"]]
+    count = fn -> receive_all(Port.open({:spawn_executable, @sh}, opts), 0) end
+    counts = Task.await_many(for(_ <- 1..4, do: Task.async(count)), :infinity)
+    IO.puts("stream: #{inspect(counts)}")
+  end
+
+  defp receive_all(port, n) do
+    receive do
+      {^port, {:data, data}} -> receive_all(port, n + byte_size(data))
+      {^port, {:exit_status, 0}} -> n
+    end
   end
 
   defp try_it(name, f) do
