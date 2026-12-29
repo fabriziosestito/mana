@@ -8,9 +8,17 @@ pub(crate) fn pattern_may_gc(p: &Pattern) -> bool {
         Pattern::Alias(_, inner) => pattern_may_gc(inner),
         Pattern::Tuple(ps) => ps.iter().any(pattern_may_gc),
         Pattern::Cons(h, t) => pattern_may_gc(h) || pattern_may_gc(t),
-        Pattern::Map(pairs) => pairs.iter().any(|(_, sub)| pattern_may_gc(sub)),
+        Pattern::Map(pairs) => pairs
+            .iter()
+            .any(|(key, sub)| map_key_may_gc(key) || pattern_may_gc(sub)),
         _ => false,
     }
+}
+
+/// The evaluation of a key in a map pattern allocates, for example for the key
+/// `~{}~`.
+fn map_key_may_gc(key: &Expr) -> bool {
+    !matches!(key, Expr::Var(_) | Expr::Lit(_)) && !is_static_term(key)
 }
 
 pub(crate) fn pattern_spill_sites(p: &Pattern) -> usize {
@@ -73,9 +81,10 @@ pub(crate) fn frame_prepass(e: &Expr, vars: &mut BTreeSet<String>, nodes: &mut u
                 let mut pvars = Vec::new();
                 c.patterns.iter().for_each(|p| pattern_vars(p, &mut pvars));
                 vars.extend(pvars);
-                c.patterns
-                    .iter()
-                    .for_each(|p| *nodes += pattern_spill_sites(p));
+                for p in &c.patterns {
+                    *nodes += pattern_spill_sites(p);
+                    p.for_each_expr(&mut |x| frame_prepass(x, vars, nodes));
+                }
                 frame_prepass(&c.guard, vars, nodes);
                 frame_prepass(&c.body, vars, nodes);
             }

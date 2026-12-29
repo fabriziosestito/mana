@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 /// If the summary contents or the encoding change, bump this value. It is
 /// part of the key.
-pub const SUMMARY_FORMAT: u32 = 4;
+pub const SUMMARY_FORMAT: u32 = 5;
 
 const MAGIC: u32 = 0x4d41_4e53;
 

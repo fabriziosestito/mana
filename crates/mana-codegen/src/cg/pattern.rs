@@ -67,6 +67,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.branch_test(f, is_map, fail)?;
                 let slot = self.pattern_subject_slot(pat, val)?;
                 for (k, sub) in pairs {
+                    let key = match self.const_term(f, k)? {
+                        Some(key) => key,
+                        None => self.compile_value(f, k, scope)?,
+                    };
                     let subject = match slot {
                         Some(s) => self.reload(s)?,
                         None => val,
@@ -74,10 +78,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     let immediate_key = matches!(k, Expr::Lit(Literal::Atom(_) | Literal::Nil))
                         || matches!(k, Expr::Lit(Literal::Int(v)) if v.unsigned_abs() < (1 << 60));
                     let v = if immediate_key {
-                        let key = self.compile_value(f, k, scope)?;
                         self.inline_map_get(f, subject, key, fail)?
                     } else {
-                        let key = self.compile_value(f, k, scope)?;
                         let call = self
                             .builder
                             .build_call(

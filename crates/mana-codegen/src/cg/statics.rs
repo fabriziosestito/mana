@@ -10,6 +10,23 @@ fn table_section(name: &str) -> String {
     }
 }
 
+/// `const_term` builds such a term as a constant.
+pub(crate) fn is_static_term(e: &Expr) -> bool {
+    let mut tail = e;
+    while let Expr::Cons(head, rest) = tail {
+        if !is_static_term(head) {
+            return false;
+        }
+        tail = rest;
+    }
+    match tail {
+        Expr::Lit(l) => !matches!(l, Literal::Big(_)),
+        Expr::Binary(segs) => binary_all_const(segs),
+        Expr::Tuple(items) => items.iter().all(is_static_term),
+        _ => false,
+    }
+}
+
 impl<'ctx, 'p> Cg<'ctx, 'p> {
     pub(crate) fn small_int(&self, n: i64) -> IntValue<'ctx> {
         debug_assert!((-(1i64 << 60)..(1i64 << 60)).contains(&n));
@@ -80,7 +97,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         f: FunctionValue<'ctx>,
         e: &Expr,
     ) -> CgResult<Option<IntValue<'ctx>>> {
-        Ok(Some(match e {
+        if !is_static_term(e) {
+            return Ok(None);
+        }
+        self.static_term(f, e).map(Some)
+    }
+
+    fn static_term(&self, f: FunctionValue<'ctx>, e: &Expr) -> CgResult<IntValue<'ctx>> {
+        Ok(match e {
             Expr::Lit(Literal::Int(n)) => self.small_int(*n),
             Expr::Lit(Literal::Nil) => self.nil(),
             Expr::Lit(Literal::Atom(a)) => {
@@ -94,7 +118,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let bits = self.i64t.const_int(x.to_bits(), false);
                 self.const_boxed("mana_flt", &[header, bits], 0)
             }
-            Expr::Binary(segs) if binary_all_const(segs) => {
+            Expr::Binary(segs) => {
                 let mut scope = Scope::default();
                 self.compile_binary_construct(f, segs, &mut scope)?
             }
@@ -103,21 +127,27 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .i64t
                     .const_int(((items.len() as u64) << 8) | KIND_TUPLE, false)];
                 for it in items {
-                    match self.const_term(f, it)? {
-                        Some(v) => words.push(v),
-                        None => return Ok(None),
-                    }
+                    words.push(self.static_term(f, it)?);
                 }
                 self.const_boxed("mana_tup", &words, 0)
             }
-            Expr::Cons(h, t) => {
-                let (Some(hv), Some(tv)) = (self.const_term(f, h)?, self.const_term(f, t)?) else {
-                    return Ok(None);
-                };
-                self.const_boxed("mana_cons", &[hv, tv], TAG_CONS)
+            // A loop, because a literal list can be too long for the stack.
+            Expr::Cons(..) => {
+                let mut heads = Vec::new();
+                let mut tail = e;
+                while let Expr::Cons(head, rest) = tail {
+                    heads.push(head);
+                    tail = rest;
+                }
+                let mut list = self.static_term(f, tail)?;
+                for head in heads.into_iter().rev() {
+                    let head = self.static_term(f, head)?;
+                    list = self.const_boxed("mana_cons", &[head, list], TAG_CONS);
+                }
+                list
             }
-            _ => return Ok(None),
-        }))
+            other => return Err(format!("internal: not a static term: {other:.60?}")),
+        })
     }
 
     pub(crate) fn const_boxed(

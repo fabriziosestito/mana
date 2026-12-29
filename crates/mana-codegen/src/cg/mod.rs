@@ -19,3 +19,4 @@ pub(crate) use binary::*;
 pub(crate) use closure::*;
 pub(crate) use frame::*;
 pub(crate) use maps::*;
+pub(crate) use statics::*;

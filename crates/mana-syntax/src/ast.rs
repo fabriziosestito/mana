@@ -140,3 +140,31 @@ pub enum Pattern {
     Binary(Vec<BinSegment<Box<Pattern>>>),
     Map(Vec<(Expr, Pattern)>),
 }
+
+impl Pattern {
+    /// Calls `f` on every expression in the pattern: the keys of the maps and
+    /// the arguments of the binary segments. A match evaluates them.
+    pub fn for_each_expr<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
+        match self {
+            Pattern::Var(_) | Pattern::Lit(_) => {}
+            Pattern::Alias(_, inner) => inner.for_each_expr(f),
+            Pattern::Tuple(items) => items.iter().for_each(|p| p.for_each_expr(f)),
+            Pattern::Cons(head, tail) => {
+                head.for_each_expr(f);
+                tail.for_each_expr(f);
+            }
+            Pattern::Binary(segs) => {
+                for s in segs {
+                    s.spec.exprs().into_iter().for_each(&mut *f);
+                    s.value.for_each_expr(f);
+                }
+            }
+            Pattern::Map(pairs) => {
+                for (key, value) in pairs {
+                    f(key);
+                    value.for_each_expr(f);
+                }
+            }
+        }
+    }
+}
