@@ -366,19 +366,20 @@ pub extern "C" fn mana_rt_zlib_deflate(ctx: *mut ProcCtx, z: u64, data: u64, flu
     bytes_to_new_bin(ctx, &out)
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_zlib_safe_inflate(ctx: *mut ProcCtx, z: u64, data: u64) -> u64 {
+const INFLATE_CHUNK: usize = 16 * 1024;
+
+/// Queues `data` and appends at most `INFLATE_CHUNK` bytes of output. Returns
+/// whether there is more, or `None` after it raised an error.
+fn inflate_chunk(ctx: &mut ProcCtx, z: u64, data: &[u8], out: &mut Vec<u8>) -> Option<bool> {
     use miniz_oxide::{MZError, MZFlush, MZStatus};
-    let ctx = unsafe { &mut *ctx };
-    let mut newdata = Vec::new();
-    if iolist_flatten(data, &mut newdata).is_err() {
-        return raise_badarg(ctx);
-    }
-    let Some((_, arc)) = zlib_resolve(z) else {
-        return raise_zlib(ctx, b"not_initialized");
+    let stream = zlib_resolve(z);
+    let mut s = match &stream {
+        Some((_, arc)) => arc.lock().unwrap(),
+        None => {
+            raise_zlib(ctx, b"not_initialized");
+            return None;
+        }
     };
-    const CHUNK: usize = 16 * 1024;
-    let mut s = arc.lock().unwrap();
     let ZStream::Inflate {
         state,
         pending,
@@ -386,39 +387,70 @@ pub extern "C" fn mana_rt_zlib_safe_inflate(ctx: *mut ProcCtx, z: u64, data: u64
         ..
     } = &mut *s
     else {
-        return raise_zlib(ctx, b"not_initialized");
+        raise_zlib(ctx, b"not_initialized");
+        return None;
     };
-    pending.extend_from_slice(&newdata);
-    let mut scratch = vec![0u8; CHUNK];
-    let mut written = 0;
-    let mut more = false;
+    pending.extend_from_slice(data);
     if *ended {
         pending.clear();
-    } else {
-        let res =
-            miniz_oxide::inflate::stream::inflate(state, pending, &mut scratch, MZFlush::None);
-        // A buffer error asks for more input.
-        if matches!(res.status, Err(e) if e != MZError::Buf) {
-            return raise_zlib(ctx, b"data_error");
-        }
-        written = res.bytes_written;
-        pending.drain(..res.bytes_consumed);
-        *ended = res.status == Ok(MZStatus::StreamEnd);
-        more = if *ended {
-            !pending.is_empty()
-        } else {
-            written == CHUNK
-        };
+        return Some(false);
     }
-    drop(s);
+    let mut scratch = vec![0u8; INFLATE_CHUNK];
+    let res = miniz_oxide::inflate::stream::inflate(state, pending, &mut scratch, MZFlush::None);
+    // A buffer error asks for more input.
+    if matches!(res.status, Err(e) if e != MZError::Buf) {
+        raise_zlib(ctx, b"data_error");
+        return None;
+    }
+    pending.drain(..res.bytes_consumed);
+    *ended = res.status == Ok(MZStatus::StreamEnd);
+    out.extend_from_slice(&scratch[..res.bytes_written]);
+    Some(if *ended {
+        !pending.is_empty()
+    } else {
+        res.bytes_written == INFLATE_CHUNK
+    })
+}
+
+/// `[Bytes]`, or `[]` for no bytes.
+fn inflated_term(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let mut roots = Roots::new(ctx);
     let out = roots.push(NIL);
-    if written > 0 {
-        let bin = bytes_to_new_bin(roots.ctx, &scratch[..written]);
+    if !bytes.is_empty() {
+        let bin = bytes_to_new_bin(roots.ctx, bytes);
         roots.prepend(out, bin);
     }
-    let out = roots.get(out);
-    pair_term(roots.ctx, if more { b"continue" } else { b"finished" }, out)
+    roots.get(out)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_zlib_safe_inflate(ctx: *mut ProcCtx, z: u64, data: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let (mut input, mut out) = (Vec::new(), Vec::new());
+    if iolist_flatten(data, &mut input).is_err() {
+        return raise_badarg(ctx);
+    }
+    let Some(more) = inflate_chunk(ctx, z, &input, &mut out) else {
+        return EXC_SENTINEL;
+    };
+    let out = inflated_term(ctx, &out);
+    pair_term(ctx, if more { b"continue" } else { b"finished" }, out)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_zlib_inflate(ctx: *mut ProcCtx, z: u64, data: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let (mut input, mut out) = (Vec::new(), Vec::new());
+    if iolist_flatten(data, &mut input).is_err() {
+        return raise_badarg(ctx);
+    }
+    loop {
+        match inflate_chunk(ctx, z, &input, &mut out) {
+            Some(true) => input.clear(),
+            Some(false) => return inflated_term(ctx, &out),
+            None => return EXC_SENTINEL,
+        }
+    }
 }
 
 #[no_mangle]

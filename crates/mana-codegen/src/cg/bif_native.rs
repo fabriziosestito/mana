@@ -177,6 +177,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("close", 1) => Some(("mana_rt_zlib_close", 1, vec![])),
             ("inflateInit", 1) => Some(("mana_rt_zlib_inflate_init", 1, vec![small(15)])),
             ("inflateInit", 2) => Some(("mana_rt_zlib_inflate_init", 2, vec![])),
+            ("deflateInit", 1) => Some((
+                "mana_rt_zlib_deflate_init",
+                1,
+                vec![
+                    self.atom_term("default")?,
+                    small(15),
+                    self.atom_term("default")?,
+                ],
+            )),
             ("deflateInit", 2) => Some((
                 "mana_rt_zlib_deflate_init",
                 2,
@@ -185,6 +194,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("deflateInit", 6) => None,
             ("deflate", 2) => Some(("mana_rt_zlib_deflate", 2, vec![self.atom_term("none")?])),
             ("deflate", 3) => Some(("mana_rt_zlib_deflate", 3, vec![])),
+            ("inflate", 2) => Some(("mana_rt_zlib_inflate", 2, vec![])),
             ("safeInflate", 2) => Some(("mana_rt_zlib_safe_inflate", 2, vec![])),
             ("inflateReset", 1) | ("deflateReset", 1) => Some(("mana_rt_zlib_reset", 1, vec![])),
             ("inflateEnd", 1) | ("deflateEnd", 1) => Some(("mana_rt_zlib_end", 1, vec![])),
