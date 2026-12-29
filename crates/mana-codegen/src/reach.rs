@@ -187,7 +187,11 @@ pub(crate) fn reachable_funs(
             for h in &fun.tuple_heads {
                 tuple_heads.insert(h.clone());
             }
-            for p in &fun.dyn_pairs {
+            for p in fun
+                .dyn_pairs
+                .iter()
+                .chain(&dynamic_callbacks(&module, &fname))
+            {
                 if dyn_pairs.insert(p.clone()) {
                     new_pairs.push(p.clone());
                 }
@@ -374,30 +378,27 @@ pub(crate) fn reachable_funs(
             if servers.iter().any(|s| s.name == server.name) {
                 continue;
             }
-            let (client, calls) = server.clients;
-            let reached = calls.iter().find_map(|&(name, arity)| {
+            let fun = |(module, name, arity): (&str, &str, usize)| {
                 let name = name.to_string();
-                let key = (client.to_string(), FunName { name, arity });
-                seen.contains(&key).then_some(key)
-            });
-            let Some((client, call)) = reached else {
+                (module.to_string(), FunName { name, arity })
+            };
+            let reached = server.clients.iter().copied().map(fun);
+            let Some((client, call)) = reached.into_iter().find(|key| seen.contains(key)) else {
                 continue;
             };
             servers.push(server);
-            let start = ("gen_server", "start", 4);
-            let callbacks = [("init", 1), ("handle_call", 3), ("handle_cast", 2)];
-            let optional = [("handle_info", 2), ("terminate", 2)];
-            let targets = callbacks.map(|(name, arity)| (server.module, name, arity));
-            for (module, name, arity) in [start].into_iter().chain(targets) {
-                let name = name.to_string();
-                let edge = Edge::Remote(module.to_string(), FunName { name, arity });
+            let module = server.module;
+            let callbacks = server.behaviour.callbacks().iter();
+            let callbacks = callbacks.map(|&(name, arity)| (module, name, arity));
+            for target in server.behaviour.start().iter().copied().chain(callbacks) {
+                let (module, target) = fun(target);
+                let edge = Edge::Remote(module, target);
                 edges.push((edge, client.clone(), call.clone()));
             }
-            for (name, arity) in optional {
-                let name = name.to_string();
-                let callback = FunName { name, arity };
-                if defs.contains_key(&(server.module, &callback)) {
-                    work.push((server.module.to_string(), callback));
+            for &(name, arity) in server.behaviour.optional_callbacks() {
+                let (_, callback) = fun((module, name, arity));
+                if defs.contains_key(&(module, &callback)) {
+                    work.push((module.to_string(), callback));
                 }
             }
         }

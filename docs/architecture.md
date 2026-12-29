@@ -140,6 +140,8 @@ the object of the entry module holds their wrappers.
 
 Some library code needs a server that the boot of BEAM starts, such as `file_server_2`. `SERVERS` in `natives.rs` lists them. When a function that calls the server is reachable, the main process starts the server before the entry function.
 
+`erl_signal_server` is one of them. The handler of a signal writes the number of the signal to a pipe, a thread reads the pipe, and the runtime sends `{notify, Signal}` to the server. The handlers of the server are compiled code, such as `erl_signal_handler` and `System.SignalHandler`. In a program without the server, the runtime does what `erl_signal_handler` would do: SIGTERM and SIGQUIT end the program with status 0, and SIGUSR1 ends it with status 1.
+
 `erlang:halt` ends the program at once, and `init:stop` ends it when a process next yields. Both flush stdout. The program ends with the exit status that `elixir -e` gives, after the hooks of `System.at_exit/1`.
 
 ## Input and output

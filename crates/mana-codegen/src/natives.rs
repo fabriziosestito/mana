@@ -32,33 +32,81 @@ const COMPILED_FUNS: &[(&str, &[(&str, &[usize])])] = &[(
     ],
 )];
 
-/// A registered gen_server that an application of BEAM starts. There is no such
+/// A registered server that an application of BEAM starts. There is no such
 /// application here, so the program starts it before the entry if it can reach
 /// a function that calls it.
 pub(crate) struct Server {
+    pub behaviour: Behaviour,
     pub name: &'static str,
+    /// The callback module, or the first handler of a `gen_event`.
     pub module: &'static str,
     /// The argument of `init/1`, an atom. `None` is `[]`.
     pub arg: Option<&'static str>,
-    /// The module and the functions that call the server.
-    pub clients: (&'static str, &'static [(&'static str, usize)]),
+    /// The functions that call the server.
+    pub clients: &'static [(&'static str, &'static str, usize)],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Behaviour {
+    GenServer,
+    GenEvent,
+}
+
+impl Behaviour {
+    /// The functions that start the server.
+    pub(crate) fn start(self) -> &'static [(&'static str, &'static str, usize)] {
+        match self {
+            Behaviour::GenServer => &[("gen_server", "start", 4)],
+            Behaviour::GenEvent => &[("gen_event", "start", 1), ("gen_event", "add_handler", 3)],
+        }
+    }
+
+    pub(crate) fn callbacks(self) -> &'static [(&'static str, usize)] {
+        match self {
+            Behaviour::GenServer => &[("init", 1), ("handle_call", 3), ("handle_cast", 2)],
+            Behaviour::GenEvent => &[("init", 1), ("handle_event", 2), ("handle_call", 2)],
+        }
+    }
+
+    pub(crate) fn optional_callbacks(self) -> &'static [(&'static str, usize)] {
+        &[("handle_info", 2), ("terminate", 2)]
+    }
 }
 
 pub(crate) const SERVERS: &[Server] = &[
     Server {
+        behaviour: Behaviour::GenServer,
         name: "elixir_config",
         module: "elixir_config",
         arg: Some("elixir_config"),
-        clients: (
-            "elixir_config",
-            &[("put", 2), ("get_and_put", 2), ("update", 2), ("serial", 1)],
-        ),
+        clients: &[
+            ("elixir_config", "put", 2),
+            ("elixir_config", "get_and_put", 2),
+            ("elixir_config", "update", 2),
+            ("elixir_config", "serial", 1),
+        ],
     },
     Server {
+        behaviour: Behaviour::GenServer,
         name: "file_server_2",
         module: "file_server",
         arg: None,
-        clients: ("file", &[("call", 2)]),
+        clients: &[("file", "call", 2)],
+    },
+    // A program can replace the first handler and not call os:set_signal/2.
+    Server {
+        behaviour: Behaviour::GenEvent,
+        name: "erl_signal_server",
+        module: "erl_signal_handler",
+        arg: None,
+        clients: &[
+            ("os", "set_signal", 2),
+            ("gen_event", "add_handler", 3),
+            ("gen_event", "add_sup_handler", 3),
+            ("gen_event", "delete_handler", 3),
+            ("gen_event", "swap_handler", 3),
+            ("gen_event", "swap_sup_handler", 3),
+        ],
     },
 ];
 
@@ -81,6 +129,7 @@ pub(crate) fn nif(module: &str, name: &str, arity: usize) -> Option<&'static str
         ("os", "getenv", 1) => "mana_rt_os_getenv",
         ("os", "getpid", 0) => "mana_rt_os_getpid",
         ("os", "putenv", 2) => "mana_rt_os_putenv",
+        ("os", "set_signal", 2) => "mana_rt_set_signal",
         ("os", "timestamp", 0) => "mana_rt_timestamp",
         ("erts_debug", "flat_size", 1) => "mana_rt_flat_size",
         ("erts_debug", "same", 2) => "mana_rt_same",
@@ -350,6 +399,16 @@ pub(crate) fn dynamic_edges(module: &str, fun: &FunName) -> Vec<Edge> {
         Edge::Remote(module.to_string(), FunName { name, arity })
     };
     callees.iter().map(edge).collect()
+}
+
+/// The callbacks that a function calls through a variable, in any module.
+pub(crate) fn dynamic_callbacks(module: &str, fun: &FunName) -> Vec<(String, usize)> {
+    let callbacks: &[(&str, usize)] = match (module, fun.name.as_str()) {
+        ("gen_event", "server_update") => &[("handle_event", 2), ("handle_info", 2)],
+        _ => &[],
+    };
+    let owned = |&(name, arity): &(&str, usize)| (name.to_string(), arity);
+    callbacks.iter().map(owned).collect()
 }
 
 /// What codegen supports in each BIF module. A call of another function is

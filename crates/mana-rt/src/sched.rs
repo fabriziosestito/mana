@@ -416,6 +416,7 @@ pub(crate) fn make_coroutine(
 pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcCtx) -> u64) -> u64 {
     let global = unsafe { (*ctx).global };
     install_overflow_handler();
+    install_signal_handlers(Notifier::new(global));
 
     {
         let coro = coroutine_with_stack(new_stack(ROOT_STACK_BYTES), move |yielder, _| {
@@ -469,6 +470,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
             ctx.run_q.push_back(pid);
         }
         let Some(pid) = ctx.run_q.pop_front() else {
+            exit_if_stopped();
             idle_wait(ctx);
             continue;
         };

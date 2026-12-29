@@ -596,7 +596,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 Some(arg) => self.atom_term(arg)?,
                 None => self.nil(),
             };
-            let callee = self.rt_fn("mana_rt_add_server", || self.c_fn_type(3));
+            let symbol = match server.behaviour {
+                Behaviour::GenServer => "mana_rt_add_server",
+                Behaviour::GenEvent => "mana_rt_add_event_manager",
+            };
+            let callee = self.rt_fn(symbol, || self.c_fn_type(3));
             let args = [ctx.into(), name.into(), module.into(), arg.into()];
             self.builder.build_call(callee, &args, "").map_err(be)?;
         }

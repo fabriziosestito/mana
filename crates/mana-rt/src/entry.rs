@@ -6,14 +6,62 @@ use super::*;
 use std::sync::atomic::AtomicI64;
 
 /// The name, the module, and the argument of the servers that the program
-/// calls.
-static SERVERS: Mutex<Vec<[u64; 3]>> = Mutex::new(Vec::new());
+/// calls. With `Event`, the module is the first handler of a `gen_event`.
+struct Server {
+    behaviour: Behaviour,
+    name: u64,
+    module: u64,
+    arg: u64,
+}
+
+#[derive(PartialEq)]
+enum Behaviour {
+    Server,
+    Event,
+}
+
+static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
 
 /// The terms are atoms or `[]`.
 #[no_mangle]
 pub extern "C" fn mana_rt_add_server(_: *mut ProcCtx, name: u64, module: u64, arg: u64) -> u64 {
-    SERVERS.lock().push([name, module, arg]);
+    SERVERS.lock().push(Server {
+        behaviour: Behaviour::Server,
+        name,
+        module,
+        arg,
+    });
     NIL
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_add_event_manager(
+    _: *mut ProcCtx,
+    name: u64,
+    module: u64,
+    arg: u64,
+) -> u64 {
+    SERVERS.lock().push(Server {
+        behaviour: Behaviour::Event,
+        name,
+        module,
+        arg,
+    });
+    NIL
+}
+
+/// The call `{local, Name}`, then `args`. Returns whether it answers `ok`.
+fn start(ctx: &mut ProcCtx, module: &[u8], function: &[u8], name: u64, args: &[u64]) -> bool {
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    for &arg in args.iter().rev() {
+        roots.prepend(list, arg);
+    }
+    let local = tuple_term(roots.ctx, &[atom_intern(b"local"), name]);
+    roots.prepend(list, local);
+    let list = roots.get(list);
+    let started = mana_rt_apply3(roots.ctx, atom_intern(module), atom_intern(function), list);
+    started != EXC_SENTINEL && tuple_elems(started).is_some_and(|t| t[0] == known().ok)
 }
 
 /// Starts the servers from the main process, before the entry.
@@ -22,33 +70,31 @@ pub(crate) fn start_servers(ctx: &mut ProcCtx) {
     // `kernel` sets this at its start, for `os:cmd`.
     let shell = os_text_to_list(ctx, b"/bin/sh");
     mana_rt_pt_put(ctx, atom_intern(b"kernel_os_cmd_shell"), shell);
-    let mut roots = Roots::new(ctx);
-    let args = roots.push(NIL);
-    for [name, module, arg] in servers {
-        roots.set(args, NIL);
-        let local = alloc_nursery(roots.ctx, 3);
-        unsafe {
-            *local = (2 << 8) | KIND_TUPLE;
-            *local.add(1) = atom_intern(b"local");
-            *local.add(2) = name;
-        }
-        let local = roots.push(local as u64);
-        for t in [NIL, arg, module] {
-            roots.prepend(args, t);
-        }
-        let list = roots.cons(local, args);
-        let started = mana_rt_apply3(
-            roots.ctx,
-            atom_intern(b"gen_server"),
-            atom_intern(b"start"),
-            list,
-        );
-        let ok = tuple_elems(started).is_some_and(|t| t[0] == known().ok);
-        if started == EXC_SENTINEL || !ok {
+    for server in servers {
+        let Server {
+            name, module, arg, ..
+        } = server;
+        let started = if server.behaviour == Behaviour::Event {
+            start(ctx, b"gen_event", b"start", name, &[]) && add_handler(ctx, name, module, arg)
+        } else {
+            start(ctx, b"gen_server", b"start", name, &[module, arg, NIL])
+        };
+        if !started {
             eprintln!("mana: cannot start the server {}", term_text(name));
             exit(1);
         }
     }
+}
+
+fn add_handler(ctx: &mut ProcCtx, name: u64, handler: u64, arg: u64) -> bool {
+    let mut roots = Roots::new(ctx);
+    let args = roots.push(NIL);
+    for t in [arg, handler, name] {
+        roots.prepend(args, t);
+    }
+    let args = roots.get(args);
+    let (module, function) = (atom_intern(b"gen_event"), atom_intern(b"add_handler"));
+    mana_rt_apply3(roots.ctx, module, function, args) == known().ok
 }
 
 /// The status of `init:stop`, or a negative number. The program ends when a
@@ -108,6 +154,12 @@ pub extern "C" fn mana_rt_init_stop(ctx: *mut ProcCtx, status: u64) -> u64 {
     };
     STOP.store(status, Ordering::Relaxed);
     known().ok
+}
+
+/// `init:stop/1` for a thread that is not a scheduler.
+pub(crate) fn stop(notifier: Notifier, status: i64) {
+    STOP.store(status, Ordering::Relaxed);
+    notifier.wake_all();
 }
 
 /// Prints the pending exception.

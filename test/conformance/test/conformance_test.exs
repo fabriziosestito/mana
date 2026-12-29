@@ -102,6 +102,24 @@ defmodule ConformanceTest do
     end
   end
 
+  # BEAM stops its applications first, so the output and the time differ.
+  test "a signal ends a program that does not trap it" do
+    out_dir = Path.join(System.tmp_dir!(), "mana_signal_end")
+    Mix.Task.rerun("mana.compile", ["--entry", "SignalEnd.main/0", "--out", out_dir])
+    app = Path.join(out_dir, "app")
+
+    for {name, output, status} <- [
+          {"TERM", "before\n", 0},
+          {"QUIT", "before\n", 0},
+          {"USR1", "before\nReceived SIGUSR1\n", 1}
+        ],
+        busy <- [nil, "1"],
+        schedulers <- ["1", "2"] do
+      env = [{"SIGNAL_NAME", name}, {"SIGNAL_BUSY", busy}, {"MANA_SCHEDULERS", schedulers}]
+      assert System.cmd(app, [], env: env, stderr_to_stdout: true) == {output, status}
+    end
+  end
+
   # Release-style boot gate: `mix mana.compile --app` on the scaffolded
   # Phoenix app. The SAME generated Mana.AppBoot module boots the app on
   # both runtimes (the native binary and a plain `elixir -pa`, with no Mix
