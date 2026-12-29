@@ -233,10 +233,6 @@ fn is_atom(t: u64, name: &[u8]) -> bool {
     t & TAG_MASK == TAG_ATOM && atom_bytes(t) == name
 }
 
-fn small_int(t: u64) -> Option<i64> {
-    (t & TAG_MASK == TAG_SMALL).then_some(t as i64 >> 3)
-}
-
 /// An integer option, in the range that BEAM accepts.
 fn c_int(t: u64) -> Option<i32> {
     small_int(t)
@@ -699,25 +695,10 @@ impl Matcher<'_> {
     }
 }
 
-fn tuple(ctx: &mut ProcCtx, elems: &[u64]) -> u64 {
-    let mut roots = Roots::new(ctx);
-    for &e in elems {
-        roots.push(e);
-    }
-    let t = alloc_nursery(roots.ctx, 1 + elems.len());
-    unsafe {
-        *t = ((elems.len() as u64) << 8) | KIND_TUPLE;
-        for i in 0..elems.len() {
-            *t.add(1 + i) = roots.get(i);
-        }
-    }
-    t as u64
-}
-
 /// {Message, Position}
 fn compile_error_term(ctx: &mut ProcCtx, e: &CompileError) -> u64 {
     let message = bytes_to_charlist(ctx, &e.message);
-    tuple(ctx, &[message, ((e.position as u64) << 3) | TAG_SMALL])
+    tuple_term(ctx, &[message, ((e.position as u64) << 3) | TAG_SMALL])
 }
 
 /// unicode:characters_to_list/1. A \C can split a character.
@@ -735,7 +716,7 @@ fn characters_to_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let list = roots.push(list);
     let rest = bytes_to_new_bin(roots.ctx, rest);
     let elems = [atom_intern(tag), roots.get(list), rest];
-    tuple(roots.ctx, &elems)
+    tuple_term(roots.ctx, &elems)
 }
 
 /// The list of captures of one match. `subject` is the root slot of a binary with
@@ -813,8 +794,8 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
             Ok((_, code)) => code,
             Err(e) if o.report_errors => {
                 let e = compile_error_term(ctx, &e);
-                let e = tuple(ctx, &[atom_intern(b"compile"), e]);
-                return tuple(ctx, &[atom_error(), e]);
+                let e = tuple_term(ctx, &[atom_intern(b"compile"), e]);
+                return tuple_term(ctx, &[atom_error(), e]);
             }
             Err(_) => return raise_badarg(ctx),
         }
@@ -889,7 +870,7 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
     matcher.data.give_back();
     let matches = match result {
         Ok(m) => m,
-        Err(Outcome::Limit(limit)) => return tuple(ctx, &[atom_error(), atom_intern(limit)]),
+        Err(Outcome::Limit(limit)) => return tuple_term(ctx, &[atom_error(), atom_intern(limit)]),
         Err(Outcome::Raise(reason)) => return raise_atom(ctx, reason),
         Err(_) => unreachable!(),
     };
@@ -921,7 +902,7 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
     } else {
         captures_term(&mut roots, subject, &matches[0][strip..], ty, code.unicode)
     };
-    tuple(roots.ctx, &[atom_intern(b"match"), payload])
+    tuple_term(roots.ctx, &[atom_intern(b"match"), payload])
 }
 
 #[no_mangle]
@@ -937,11 +918,11 @@ pub extern "C" fn mana_rt_re_compile(ctx: *mut ProcCtx, pat: u64, opts: u64) -> 
         Ok((_, code)) if o.export => export_term(ctx, code, &source, opts),
         Ok((idx, code)) => {
             let handle = handle_term(ctx, idx, code);
-            tuple(ctx, &[known().ok, handle])
+            tuple_term(ctx, &[known().ok, handle])
         }
         Err(e) => {
             let e = compile_error_term(ctx, &e);
-            tuple(ctx, &[atom_error(), e])
+            tuple_term(ctx, &[atom_error(), e])
         }
     }
 }
@@ -971,8 +952,8 @@ fn export_term(ctx: &mut ProcCtx, code: &Code, source: &[u8], opts: u64) -> u64 
         roots.get(0),
         roots.get(3),
     ];
-    let exported = tuple(roots.ctx, &elems);
-    tuple(roots.ctx, &[known().ok, exported])
+    let exported = tuple_term(roots.ctx, &elems);
+    tuple_term(roots.ctx, &[known().ok, exported])
 }
 
 /// re:import/1 compiles the source in the exported pattern. The encoded form
@@ -1027,5 +1008,5 @@ pub extern "C" fn mana_rt_re_inspect(ctx: *mut ProcCtx, pat: u64, what: u64) -> 
         roots.prepend(list, bin);
     }
     let elems = [atom_intern(b"namelist"), roots.get(list)];
-    tuple(roots.ctx, &elems)
+    tuple_term(roots.ctx, &elems)
 }

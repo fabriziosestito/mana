@@ -841,10 +841,6 @@ fn cancel_timer_entry(ref_id: u64) -> u64 {
     (left << 3) | TAG_SMALL
 }
 
-fn small_int(t: u64) -> Option<i64> {
-    (t & TAG_MASK == TAG_SMALL).then_some(t as i64 >> 3)
-}
-
 /// The fields of `{{Year, Month, Day}, {Hour, Minute, Second}}`.
 fn datetime_fields(t: u64) -> Option<[i64; 6]> {
     let &[date, time] = tuple_elems(t)? else {

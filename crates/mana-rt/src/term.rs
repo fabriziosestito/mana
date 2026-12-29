@@ -278,6 +278,25 @@ pub(crate) fn alloc_nursery(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
     }
 }
 
+pub(crate) fn tuple_term(ctx: &mut ProcCtx, elems: &[u64]) -> u64 {
+    let mut roots = Roots::new(ctx);
+    for &e in elems {
+        roots.push(e);
+    }
+    let t = alloc_nursery(roots.ctx, 1 + elems.len());
+    unsafe {
+        *t = ((elems.len() as u64) << 8) | KIND_TUPLE;
+        for i in 0..elems.len() {
+            *t.add(1 + i) = roots.get(i);
+        }
+    }
+    t as u64
+}
+
+pub(crate) fn small_int(t: u64) -> Option<i64> {
+    (t & TAG_MASK == TAG_SMALL).then_some(t as i64 >> 3)
+}
+
 /// A growable GC root frame. A term that is pushed stays valid across
 /// allocations when it is read back with `get`.
 pub(crate) struct Roots<'a> {
