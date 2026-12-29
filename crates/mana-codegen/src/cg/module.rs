@@ -230,6 +230,22 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ("Elixir.Float", "floor", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_FLOOR]),
                 // TODO(bitstring): it matches the sign bit with a 1-bit segment.
                 ("io_lib_format", "signbit", 1) => ("mana_rt_float_signbit", 0, &[]),
+                ("file_io_server", "cafu", 6) => ("mana_rt_file_io_cafu", 0, &[]),
+                ("file", "native_name_encoding", 0) => ("mana_rt_file_name_encoding", 0, &[]),
+                // TODO(gzip-files): run raw_file_io_inflate and raw_file_io_deflate.
+                ("raw_file_io_compressed", "open_layer", 3) => {
+                    let f = self.fns.borrow()[fname];
+                    self.emit_unsupported_stub(f, "file:open with the mode compressed")?;
+                    return Ok(true);
+                }
+                (module @ ("prim_file" | "prim_buffer"), name, _) => match file_nif(module, name) {
+                    Some(symbol) => (symbol, 0, &[]),
+                    None if name.ends_with("_nif") => {
+                        self.emit_missing_nif(fname)?;
+                        return Ok(true);
+                    }
+                    None => return Ok(false),
+                },
                 _ => return Ok(false),
             };
         let f = self.fns.borrow()[fname];
@@ -266,6 +282,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let v = call_result(call)?;
         self.builder.build_return(Some(&v)).map_err(be)?;
         Ok(true)
+    }
+
+    /// The body of a NIF that has no native function here.
+    fn emit_missing_nif(&self, fname: &FunName) -> CgResult<()> {
+        let name = format!("{}:{}/{}", self.module_name, fname.name, fname.arity);
+        let f = self.fns.borrow()[fname];
+        self.emit_unsupported_stub(f, &format!("unsupported NIF {name}"))
     }
 
     pub(crate) fn compile_fn(&self, fname: &FunName, fun: &Fun) -> CgResult<()> {

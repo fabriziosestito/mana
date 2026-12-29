@@ -925,111 +925,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     pub(crate) fn compile_file_bif(
         &self,
         f: FunctionValue<'ctx>,
-        module: &str,
         name: &str,
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        if module == "file" && name == "sendfile" && args.len() == 5 {
-            let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            let call = self
-                .builder
-                .build_call(
-                    self.rt_fn("mana_rt_sendfile", || {
-                        self.i64t.fn_type(
-                            &[
-                                BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                            ],
-                            false,
-                        )
-                    }),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        argv[2].into(),
-                        argv[3].into(),
-                        argv[4].into(),
-                    ],
-                    "sf",
-                )
-                .map_err(be)?;
-            let v = call_result(call)?.into_int_value();
-            return self.check_exc(f, v);
-        }
-        // prim_file shares the table because Plug.Static stats files through it
-        // directly.
-        let op: Option<u64> = match (name, args.len()) {
-            ("read_file", 1 | 2) => Some(F_READ_FILE),
-            ("write_file", 2) => Some(F_WRITE_FILE),
-            ("write_file", 3) => Some(F_WRITE_FILE3),
-            ("open", 2) => Some(F_OPEN),
-            ("close", 1) => Some(F_CLOSE),
-            ("read", 2) => Some(F_READ),
-            ("write", 2) => Some(F_WRITE),
-            ("position", 2) => Some(F_POSITION),
-            ("delete", 1) => Some(F_DELETE),
-            ("rename", 2) => Some(F_RENAME),
-            ("make_dir", 1) => Some(F_MAKE_DIR),
-            ("make_symlink", 2) => Some(F_MAKE_SYMLINK),
-            ("del_dir", 1) => Some(F_DEL_DIR),
-            ("list_dir", 1) | ("list_dir_all", 1) => Some(F_LIST_DIR),
-            ("read_file_info", 1) => Some(F_FILE_INFO),
-            ("read_file_info", 2) => Some(F_FILE_INFO2),
-            ("read_link_info", 1) => Some(F_LINK_INFO),
-            ("read_link_info", 2) => Some(F_LINK_INFO2),
-            ("copy", 2) => Some(F_COPY),
-            ("get_cwd", 0) => Some(F_GET_CWD),
-            _ => None,
-        };
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        if let Some(op) = op {
-            let callee = self.rt_fn("mana_rt_file", || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            });
-            let zero = self.i64t.const_zero();
-            let arg = |i: usize| -> IntValue<'ctx> { argv.get(i).copied().unwrap_or(zero) };
-            let call = self
-                .builder
-                .build_call(
-                    callee,
-                    &[
-                        self.ctx_val().into(),
-                        self.i64t.const_int(op, false).into(),
-                        arg(0).into(),
-                        arg(1).into(),
-                        arg(2).into(),
-                    ],
-                    "fileop",
-                )
-                .map_err(be)?;
-            let v = call_result(call)?.into_int_value();
-            return self.check_exc(f, v);
+        match (name, args.len()) {
+            ("read_file", 1 | 2) => self.call_runtime(f, "mana_rt_read_file", &argv[..1]),
+            ("write_file", 2) => self.call_runtime(f, "mana_rt_write_file", &argv),
+            ("sendfile", 5) => self.call_runtime(f, "mana_rt_sendfile", &argv),
+            _ => Err(format!("unsupported BIF file:{name}/{}", args.len())),
         }
-        let p = self.alloc_words(3)?;
-        let header = self.i64t.const_int((2 << 8) | KIND_TUPLE, false);
-        self.store_word(p, 0, header)?;
-        let e = self.atom_term("error")?;
-        self.store_word(p, 1, e)?;
-        let reason = self.atom_term("enotsup")?;
-        self.store_word(p, 2, reason)?;
-        return self
-            .builder
-            .build_ptr_to_int(p, self.i64t, "fileerr")
-            .map_err(be);
     }
 }

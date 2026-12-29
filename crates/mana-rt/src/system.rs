@@ -912,3 +912,126 @@ fn cancel_timer_entry(ref_id: u64) -> u64 {
         .as_millis() as u64;
     (left << 3) | TAG_SMALL
 }
+
+fn small_int(t: u64) -> Option<i64> {
+    (t & TAG_MASK == TAG_SMALL).then_some(t as i64 >> 3)
+}
+
+/// The fields of `{{Year, Month, Day}, {Hour, Minute, Second}}`.
+fn datetime_fields(t: u64) -> Option<[i64; 6]> {
+    let &[date, time] = tuple_elems(t)? else {
+        return None;
+    };
+    let (&[y, mo, d], &[h, mi, s]) = (tuple_elems(date)?, tuple_elems(time)?) else {
+        return None;
+    };
+    let mut fields = [0; 6];
+    for (field, t) in fields.iter_mut().zip([y, mo, d, h, mi, s]) {
+        *field = small_int(t)?;
+    }
+    let [y, mo, d, h, mi, s] = fields;
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match mo {
+        2 => 28 + leap as i64,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    let valid = y >= 0
+        && (1..=days).contains(&d)
+        && (0..24).contains(&h)
+        && (0..60).contains(&mi)
+        && (0..60).contains(&s);
+    valid.then_some(fields)
+}
+
+fn posix_seconds([y, mo, d, h, mi, s]: [i64; 6]) -> i64 {
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let year = y.rem_euclid(400);
+    let day = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + year * 365 + year / 4 - year / 100 + day - 719_468;
+    days * 86_400 + h * 3600 + mi * 60 + s
+}
+
+/// The difference between the local time and UTC at this time.
+fn local_offset(secs: i64) -> i64 {
+    let secs = secs as libc::time_t;
+    let mut tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    tm.tm_gmtoff as i64
+}
+
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_universaltime(ctx: *mut ProcCtx) -> u64 {
+    civil_datetime(unsafe { &mut *ctx }, now_seconds())
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_localtime(ctx: *mut ProcCtx) -> u64 {
+    let now = now_seconds();
+    civil_datetime(unsafe { &mut *ctx }, now + local_offset(now))
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_posixtime_to_universaltime(ctx: *mut ProcCtx, secs: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    match small_int(secs) {
+        Some(secs) => civil_datetime(ctx, secs),
+        None => raise_badarg(ctx),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_universaltime_to_posixtime(ctx: *mut ProcCtx, time: u64) -> u64 {
+    match datetime_fields(time) {
+        Some(fields) => ((posix_seconds(fields) << 3) as u64) | TAG_SMALL,
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_universaltime_to_localtime(ctx: *mut ProcCtx, time: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(fields) = datetime_fields(time) else {
+        return raise_badarg(ctx);
+    };
+    let secs = posix_seconds(fields);
+    civil_datetime(ctx, secs + local_offset(secs))
+}
+
+/// `is_dst` is `true`, `false`, or `undefined`. It decides a time that occurs
+/// twice.
+#[no_mangle]
+pub extern "C" fn mana_rt_localtime_to_universaltime(
+    ctx: *mut ProcCtx,
+    time: u64,
+    is_dst: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let is_dst = match is_dst {
+        t if t == known().true_a => 1,
+        t if t == known().false_a => 0,
+        t if t == known().undefined => -1,
+        _ => return raise_badarg(ctx),
+    };
+    let Some([y, mo, d, h, mi, s]) = datetime_fields(time) else {
+        return raise_badarg(ctx);
+    };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = (y - 1900) as i32;
+    tm.tm_mon = (mo - 1) as i32;
+    tm.tm_mday = d as i32;
+    tm.tm_hour = h as i32;
+    tm.tm_min = mi as i32;
+    tm.tm_sec = s as i32;
+    tm.tm_isdst = is_dst;
+    let secs = unsafe { libc::mktime(&mut tm) };
+    civil_datetime(ctx, secs as i64)
+}

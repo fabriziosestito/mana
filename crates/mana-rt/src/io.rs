@@ -9,7 +9,6 @@ pub extern "C" fn mana_rt_display(term: u64) {
 }
 
 /// Whether `mana_rt_io_put_chars` can write to the device.
-/// TODO(io): a file that `file:open/2` returned.
 #[no_mangle]
 pub extern "C" fn mana_rt_io_is_standard(device: u64) -> u64 {
     (device & TAG_MASK == TAG_ATOM

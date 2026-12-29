@@ -122,8 +122,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 return Ok(v);
             }
         }
-        if module == "file" || module == "prim_file" {
-            return self.compile_file_bif(f, module, name, args, scope);
+        if module == "file" {
+            return self.compile_file_bif(f, name, args, scope);
         }
         if module == "logger" {
             // TODO(logger): write a real stderr handler.
@@ -174,6 +174,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if let Some(v) = self.bif_lists_tuples_maps(f, name, &argv)? {
             return Ok(v);
+        }
+        if let Some(symbol) = runtime_bif(name, argv.len()) {
+            return self.call_runtime(f, symbol, &argv);
         }
         Err(format!("unsupported BIF {module}:{name}/{}", args.len()))
     }

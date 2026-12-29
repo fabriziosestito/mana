@@ -2,7 +2,7 @@ use crate::*;
 
 /// BIF modules where only the functions in `NATIVE_FUNS` are native. The rest
 /// is compiled from the beam.
-pub(crate) const PARTIAL_MODULES: &[&str] = &["maps", "io", "erts_internal"];
+pub(crate) const PARTIAL_MODULES: &[&str] = &["maps", "io", "erts_internal", "file"];
 
 /// A registered gen_server that an application of BEAM starts. There is no such
 /// application here, so the program starts it before the entry if it can reach
@@ -16,15 +16,91 @@ pub(crate) struct Server {
     pub clients: (&'static str, &'static [(&'static str, usize)]),
 }
 
-pub(crate) const SERVERS: &[Server] = &[Server {
-    name: "elixir_config",
-    module: "elixir_config",
-    arg: Some("elixir_config"),
-    clients: (
-        "elixir_config",
-        &[("put", 2), ("get_and_put", 2), ("update", 2), ("serial", 1)],
-    ),
-}];
+pub(crate) const SERVERS: &[Server] = &[
+    Server {
+        name: "elixir_config",
+        module: "elixir_config",
+        arg: Some("elixir_config"),
+        clients: (
+            "elixir_config",
+            &[("put", 2), ("get_and_put", 2), ("update", 2), ("serial", 1)],
+        ),
+    },
+    Server {
+        name: "file_server_2",
+        module: "file_server",
+        arg: None,
+        clients: ("file", &[("call", 2)]),
+    },
+];
+
+/// The runtime function of a NIF of `prim_file` or `prim_buffer`.
+pub(crate) fn file_nif(module: &str, name: &str) -> Option<&'static str> {
+    if module == "prim_buffer" {
+        return Some(match name {
+            "new" => "mana_rt_prim_buffer_new",
+            "size" => "mana_rt_prim_buffer_size",
+            "wipe" => "mana_rt_prim_buffer_wipe",
+            "try_lock" => "mana_rt_prim_buffer_try_lock",
+            "unlock" => "mana_rt_prim_buffer_unlock",
+            "write" => "mana_rt_prim_buffer_write",
+            "skip" => "mana_rt_prim_buffer_skip",
+            "copying_read" => "mana_rt_prim_buffer_read",
+            "peek_head" => "mana_rt_prim_buffer_peek",
+            "find_byte_index" => "mana_rt_prim_buffer_find",
+            _ => return None,
+        });
+    }
+    Some(match name {
+        "open_nif" => "mana_rt_prim_file_open",
+        "close_nif" => "mana_rt_prim_file_close",
+        "read_nif" => "mana_rt_prim_file_read",
+        "write_nif" => "mana_rt_prim_file_write",
+        "pread_nif" => "mana_rt_prim_file_pread",
+        "pwrite_nif" => "mana_rt_prim_file_pwrite",
+        "seek_nif" => "mana_rt_prim_file_seek",
+        "sync_nif" => "mana_rt_prim_file_sync",
+        "advise_nif" => "mana_rt_prim_file_advise",
+        "allocate_nif" => "mana_rt_prim_file_allocate",
+        "truncate_nif" => "mana_rt_prim_file_truncate",
+        "read_handle_info_nif" => "mana_rt_prim_file_handle_info",
+        "read_file_nif" => "mana_rt_prim_file_read_file",
+        "read_info_nif" => "mana_rt_prim_file_info",
+        "set_owner_nif" => "mana_rt_prim_file_set_owner",
+        "set_permissions_nif" => "mana_rt_prim_file_set_permissions",
+        "set_time_nif" => "mana_rt_prim_file_set_time",
+        "list_dir_nif" => "mana_rt_prim_file_list_dir",
+        "read_link_nif" => "mana_rt_prim_file_read_link",
+        "make_hard_link_nif" => "mana_rt_prim_file_make_link",
+        "make_soft_link_nif" => "mana_rt_prim_file_make_symlink",
+        "rename_nif" => "mana_rt_prim_file_rename",
+        "make_dir_nif" => "mana_rt_prim_file_make_dir",
+        "del_file_nif" => "mana_rt_prim_file_delete",
+        "del_dir_nif" => "mana_rt_prim_file_del_dir",
+        "get_cwd_nif" => "mana_rt_prim_file_get_cwd",
+        "set_cwd_nif" => "mana_rt_prim_file_set_cwd",
+        "internal_name2native" => "mana_rt_prim_file_name2native",
+        "internal_native2name" => "mana_rt_prim_file_native2name",
+        "is_translatable" => "mana_rt_prim_file_is_translatable",
+        "get_device_cwd_nif" | "altname_nif" => "mana_rt_prim_file_enotsup",
+        _ => return None,
+    })
+}
+
+/// The BIFs of `erlang` that take their arguments as they are to a function of
+/// the runtime.
+pub(crate) fn runtime_bif(name: &str, arity: usize) -> Option<&'static str> {
+    Some(match (name, arity) {
+        ("iolist_to_iovec", 1) => "mana_rt_iolist_to_iovec",
+        ("localtime", 0) => "mana_rt_localtime",
+        ("universaltime", 0) => "mana_rt_universaltime",
+        ("posixtime_to_universaltime", 1) => "mana_rt_posixtime_to_universaltime",
+        ("universaltime_to_posixtime", 1) => "mana_rt_universaltime_to_posixtime",
+        ("universaltime_to_localtime", 1) => "mana_rt_universaltime_to_localtime",
+        ("localtime_to_universaltime", 2) => "mana_rt_localtime_to_universaltime",
+        _ => return None,
+    })
+}
 
 pub(crate) fn is_bif(module: &str, name: &str, arity: usize) -> bool {
     if is_partial_module(module) {
@@ -85,11 +161,10 @@ const STANDARD_DEVICES: &[&str] = &["standard_io", "standard_error", "user"];
 /// These functions take a device first. For a device that is a process, they
 /// call the compiled function of the same name, which speaks the I/O protocol.
 pub(crate) fn takes_device(module: &str, name: &str, arity: usize) -> bool {
-    module == "io"
-        && matches!(
-            (name, arity),
-            ("put_chars", 2) | ("nl", 1) | ("format" | "fwrite", 3)
-        )
+    matches!(
+        (module, name, arity),
+        ("io", "put_chars", 2) | ("io", "nl", 1) | ("io", "format" | "fwrite", 3)
+    )
 }
 
 pub(crate) fn is_standard_device(e: &Expr) -> bool {
@@ -106,6 +181,31 @@ pub(crate) fn native_edges(module: &str, fun: &FunName) -> Vec<Edge> {
         out.push(Edge::Compiled(module.into(), fun.clone()));
     }
     out
+}
+
+/// The callees of a dynamic call that no other rule finds: the layers of a raw
+/// file, and the states of a `gen_statem`.
+pub(crate) fn dynamic_edges(module: &str, fun: &FunName) -> Vec<Edge> {
+    let callees: &[(&str, &str, usize)] = match (module, fun.name.as_str(), fun.arity) {
+        ("raw_file_io", "open", 2) => &[
+            ("raw_file_io_list", "open_layer", 3),
+            ("raw_file_io_compressed", "open_layer", 3),
+            ("raw_file_io_delayed", "open_layer", 3),
+        ],
+        ("raw_file_io_delayed", "open_layer", 3) => &[
+            ("raw_file_io_delayed", "init", 1),
+            ("raw_file_io_delayed", "callback_mode", 0),
+            ("raw_file_io_delayed", "opening", 3),
+            ("raw_file_io_delayed", "opened", 3),
+            ("raw_file_io_delayed", "terminate", 3),
+        ],
+        _ => &[],
+    };
+    let edge = |&(module, name, arity): &(&str, &str, usize)| {
+        let name = name.to_string();
+        Edge::Remote(module.to_string(), FunName { name, arity })
+    };
+    callees.iter().map(edge).collect()
 }
 
 /// What codegen supports in each BIF module. A call of another function is
@@ -257,6 +357,15 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("throw", &[1]),
             ("nif_error", &[1, 2]),
             ("halt", &[0, 1, 2]),
+            ("iolist_to_iovec", &[1]),
+            ("localtime", &[0]),
+            ("universaltime", &[0]),
+            ("posixtime_to_universaltime", &[1]),
+            ("universaltime_to_posixtime", &[1]),
+            ("universaltime_to_localtime", &[1]),
+            ("localtime_to_universaltime", &[1, 2]),
+            ("dt_spread_tag", &[1]),
+            ("dt_restore_tag", &[1]),
         ],
     ),
     (
@@ -462,47 +571,8 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
         "file",
         &[
             ("read_file", &[1, 2]),
-            ("write_file", &[2, 3]),
-            ("open", &[2]),
-            ("close", &[1]),
-            ("read", &[2]),
-            ("write", &[2]),
-            ("position", &[2]),
-            ("delete", &[1]),
-            ("rename", &[2]),
-            ("make_dir", &[1]),
-            ("make_symlink", &[2]),
-            ("del_dir", &[1]),
-            ("list_dir", &[1]),
-            ("list_dir_all", &[1]),
-            ("read_file_info", &[1, 2]),
-            ("read_link_info", &[1, 2]),
-            ("copy", &[2]),
-            ("get_cwd", &[0]),
+            ("write_file", &[2]),
             ("sendfile", &[5]),
-        ],
-    ),
-    (
-        "prim_file",
-        &[
-            ("read_file", &[1, 2]),
-            ("write_file", &[2, 3]),
-            ("open", &[2]),
-            ("close", &[1]),
-            ("read", &[2]),
-            ("write", &[2]),
-            ("position", &[2]),
-            ("delete", &[1]),
-            ("rename", &[2]),
-            ("make_dir", &[1]),
-            ("make_symlink", &[2]),
-            ("del_dir", &[1]),
-            ("list_dir", &[1]),
-            ("list_dir_all", &[1]),
-            ("read_file_info", &[1, 2]),
-            ("read_link_info", &[1, 2]),
-            ("copy", &[2]),
-            ("get_cwd", &[0]),
         ],
     ),
     // The functions that return `ok` on BEAM, and the two that codegen gives
@@ -544,7 +614,15 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
         ],
     ),
     ("erts_internal", &[("map_next", &[3]), ("cmp_term", &[2])]),
-    ("init", &[("get_arguments", &[0]), ("get_argument", &[1])]),
+    (
+        "init",
+        &[
+            ("get_arguments", &[0]),
+            ("get_argument", &[1]),
+            ("get_plain_arguments", &[0]),
+            ("stop", &[0, 1]),
+        ],
+    ),
     (
         "net_kernel",
         &[("dflag_unicode_io", &[1]), ("monitor_nodes", &[1, 2])],

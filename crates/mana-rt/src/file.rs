@@ -1,14 +1,8 @@
+//! The functions of `file` that are native because a request to the file server
+//! would copy the data, and the names of POSIX errors.
 //! TODO(io-pool): move the syscalls to a blocking pool.
 
 use super::*;
-
-pub(crate) struct FileEntry {
-    pub(crate) file: std::fs::File,
-    pub(crate) binary: bool,
-}
-
-pub(crate) static FILES: std::sync::Mutex<Handles<FileEntry>> =
-    std::sync::Mutex::new(Handles::new());
 
 pub(crate) fn bytes_to_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let saved = ctx.roots_head;
@@ -72,6 +66,9 @@ pub(crate) fn path_of(t: u64) -> Result<std::path::PathBuf, ()> {
         chardata_flatten(t, &mut bytes)?;
     }
     let s = String::from_utf8(bytes).map_err(|_| ())?;
+    if s.contains('\0') {
+        return Err(());
+    }
     Ok(std::path::PathBuf::from(s))
 }
 
@@ -93,37 +90,6 @@ pub(crate) fn pair_term(ctx: &mut ProcCtx, tag: &[u8], v: u64) -> u64 {
 pub(crate) fn err_tuple(ctx: &mut ProcCtx, e: &std::io::Error) -> u64 {
     let a = posix_atom(e);
     pair_term(ctx, b"error", a)
-}
-
-pub(crate) fn file_handle(ctx: &mut ProcCtx, idx: usize) -> u64 {
-    let p = alloc_nursery(ctx, 3);
-    unsafe {
-        *p = (2 << 8) | KIND_TUPLE;
-        *p.add(1) = atom_intern(b"mana_file");
-        *p.add(2) = ((idx as u64) << 3) | TAG_SMALL;
-    }
-    p as u64
-}
-
-pub(crate) fn file_resolve(t: u64) -> Option<usize> {
-    if t & TAG_MASK != TAG_BOXED || t == 0 {
-        return None;
-    }
-    unsafe {
-        let p = t as *const u64;
-        if *p != (2 << 8) | KIND_TUPLE {
-            return None;
-        }
-        let tag = *p.add(1);
-        if tag & TAG_MASK != TAG_ATOM || atom_bytes(tag) != b"mana_file" {
-            return None;
-        }
-        let idx = *p.add(2);
-        if idx & TAG_MASK != TAG_SMALL {
-            return None;
-        }
-        Some((idx as i64 >> 3) as usize)
-    }
 }
 
 pub(crate) fn civil_datetime(ctx: &mut ProcCtx, secs: i64) -> u64 {
@@ -171,405 +137,34 @@ pub(crate) fn civil_datetime(ctx: &mut ProcCtx, secs: i64) -> u64 {
     pair as u64
 }
 
+fn bad_argument(ctx: &mut ProcCtx) -> u64 {
+    pair_term(ctx, b"error", known().badarg)
+}
+
 #[no_mangle]
-pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64) -> u64 {
-    use std::io::{Read, Seek, Write};
+pub extern "C" fn mana_rt_read_file(ctx: *mut ProcCtx, name: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let ok_atom = || atom_intern(b"ok");
-    match op {
-        F_READ_FILE => {
-            let Ok(path) = path_of(a) else {
-                return raise_badarg(ctx);
-            };
-            match std::fs::read(&path) {
-                Ok(bytes) => {
-                    let bin = bytes_to_new_bin(ctx, &bytes);
-                    pair_term(ctx, b"ok", bin)
-                }
-                Err(e) => err_tuple(ctx, &e),
-            }
+    let Ok(path) = path_of(name) else {
+        return bad_argument(ctx);
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let bin = bytes_to_new_bin(ctx, &bytes);
+            pair_term(ctx, b"ok", bin)
         }
-        F_WRITE_FILE | F_WRITE_FILE3 => {
-            let Ok(path) = path_of(a) else {
-                return raise_badarg(ctx);
-            };
-            let mut data = Vec::new();
-            if iolist_flatten(b, &mut data).is_err() {
-                return raise_badarg(ctx);
-            }
-            let mut append = false;
-            if op == F_WRITE_FILE3 {
-                let mut cur = c;
-                while cur & TAG_MASK == TAG_CONS {
-                    let p = (cur & !TAG_MASK) as *const u64;
-                    let m = unsafe { *p };
-                    if m & TAG_MASK == TAG_ATOM && atom_bytes(m) == b"append" {
-                        append = true;
-                    }
-                    cur = unsafe { *p.add(1) };
-                }
-            }
-            let res = if append {
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                    .and_then(|mut f| f.write_all(&data))
-            } else {
-                std::fs::write(&path, &data)
-            };
-            match res {
-                Ok(()) => ok_atom(),
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_OPEN => {
-            let Ok(path) = path_of(a) else {
-                return raise_badarg(ctx);
-            };
-            let (mut read, mut write, mut append, mut excl, mut binary) =
-                (false, false, false, false, false);
-            let mut cur = b;
-            while cur & TAG_MASK == TAG_CONS {
-                let p = (cur & !TAG_MASK) as *const u64;
-                let m = unsafe { *p };
-                if m & TAG_MASK == TAG_ATOM {
-                    match atom_bytes(m) {
-                        b"read" => read = true,
-                        b"write" => write = true,
-                        b"append" => append = true,
-                        b"exclusive" => excl = true,
-                        b"binary" => binary = true,
-                        _ => {}
-                    }
-                }
-                cur = unsafe { *p.add(1) };
-            }
-            if !read && !write && !append {
-                read = true;
-            }
-            let mut o = std::fs::OpenOptions::new();
-            o.read(read || (!write && !append));
-            if append {
-                o.append(true).create(true);
-            } else if write {
-                o.write(true).create(true);
-                if !read {
-                    o.truncate(true);
-                }
-            }
-            if excl {
-                o.create_new(true);
-            }
-            match o.open(&path) {
-                Ok(file) => {
-                    let idx = FILES.lock().unwrap().insert(FileEntry { file, binary });
-                    let h = file_handle(ctx, idx);
-                    pair_term(ctx, b"ok", h)
-                }
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_CLOSE => {
-            let Some(idx) = file_resolve(a) else {
-                return raise_badarg(ctx);
-            };
-            let closed = FILES.lock().unwrap().remove(idx);
-            if closed.is_some() {
-                ok_atom()
-            } else {
-                pair_term(ctx, b"error", atom_intern(b"ebadf"))
-            }
-        }
-        F_READ => {
-            let Some(idx) = file_resolve(a) else {
-                return raise_badarg(ctx);
-            };
-            if b & TAG_MASK != TAG_SMALL || (b as i64 >> 3) < 0 {
-                return raise_badarg(ctx);
-            }
-            let n = (b as i64 >> 3) as usize;
-            let mut buf = vec![0u8; n];
-            let mut tab = FILES.lock().unwrap();
-            let Some(entry) = tab.get_mut(idx) else {
-                drop(tab);
-                return pair_term(ctx, b"error", atom_intern(b"ebadf"));
-            };
-            let mut got = 0usize;
-            let res = loop {
-                match entry.file.read(&mut buf[got..]) {
-                    Ok(0) => break Ok(got),
-                    Ok(k) => {
-                        got += k;
-                        if got == n {
-                            break Ok(got);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => break Err(e),
-                }
-            };
-            let binary = entry.binary;
-            drop(tab);
-            match res {
-                Ok(0) if n > 0 => atom_intern(b"eof"),
-                Ok(got) => {
-                    let data = if binary {
-                        bytes_to_new_bin(ctx, &buf[..got])
-                    } else {
-                        bytes_to_byte_list(ctx, &buf[..got])
-                    };
-                    pair_term(ctx, b"ok", data)
-                }
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_WRITE => {
-            let Some(idx) = file_resolve(a) else {
-                return raise_badarg(ctx);
-            };
-            let mut data = Vec::new();
-            if iolist_flatten(b, &mut data).is_err() {
-                return raise_badarg(ctx);
-            }
-            let mut tab = FILES.lock().unwrap();
-            let Some(entry) = tab.get_mut(idx) else {
-                drop(tab);
-                return pair_term(ctx, b"error", atom_intern(b"ebadf"));
-            };
-            let res = entry.file.write_all(&data);
-            drop(tab);
-            match res {
-                Ok(()) => ok_atom(),
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_POSITION => {
-            let Some(idx) = file_resolve(a) else {
-                return raise_badarg(ctx);
-            };
-            let seek = |whence: &[u8], n: i64| -> Option<std::io::SeekFrom> {
-                match whence {
-                    b"bof" => u64::try_from(n).ok().map(std::io::SeekFrom::Start),
-                    b"cur" => Some(std::io::SeekFrom::Current(n)),
-                    b"eof" => Some(std::io::SeekFrom::End(n)),
-                    _ => None,
-                }
-            };
-            let loc = if b & TAG_MASK == TAG_SMALL {
-                seek(b"bof", b as i64 >> 3)
-            } else if b & TAG_MASK == TAG_ATOM {
-                seek(atom_bytes(b), 0)
-            } else if b & TAG_MASK == TAG_BOXED && b != 0 {
-                unsafe {
-                    let p = b as *const u64;
-                    if *p == (2 << 8) | KIND_TUPLE
-                        && *p.add(1) & TAG_MASK == TAG_ATOM
-                        && *p.add(2) & TAG_MASK == TAG_SMALL
-                    {
-                        seek(atom_bytes(*p.add(1)), *p.add(2) as i64 >> 3)
-                    } else {
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            let Some(loc) = loc else {
-                return raise_badarg(ctx);
-            };
-            let mut tab = FILES.lock().unwrap();
-            let Some(entry) = tab.get_mut(idx) else {
-                drop(tab);
-                return pair_term(ctx, b"error", atom_intern(b"ebadf"));
-            };
-            let res = entry.file.seek(loc);
-            drop(tab);
-            match res {
-                Ok(pos) => pair_term(ctx, b"ok", ((pos as i64) << 3) as u64 | TAG_SMALL),
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_DELETE => {
-            let Ok(path) = path_of(a) else {
-                return raise_badarg(ctx);
-            };
-            match std::fs::remove_file(&path) {
-                Ok(()) => ok_atom(),
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_RENAME => {
-            let (Ok(from), Ok(to)) = (path_of(a), path_of(b)) else {
-                return raise_badarg(ctx);
-            };
-            match std::fs::rename(&from, &to) {
-                Ok(()) => ok_atom(),
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_MAKE_SYMLINK => {
-            let (Ok(target), Ok(link)) = (path_of(a), path_of(b)) else {
-                return raise_badarg(ctx);
-            };
-            match std::os::unix::fs::symlink(&target, &link) {
-                Ok(()) => ok_atom(),
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_MAKE_DIR => {
-            let Ok(path) = path_of(a) else {
-                return raise_badarg(ctx);
-            };
-            match std::fs::create_dir(&path) {
-                Ok(()) => ok_atom(),
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_DEL_DIR => {
-            let Ok(path) = path_of(a) else {
-                return raise_badarg(ctx);
-            };
-            match std::fs::remove_dir(&path) {
-                Ok(()) => ok_atom(),
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        F_LIST_DIR => {
-            let Ok(path) = path_of(a) else {
-                return raise_badarg(ctx);
-            };
-            let rd = match std::fs::read_dir(&path) {
-                Ok(rd) => rd,
-                Err(e) => return err_tuple(ctx, &e),
-            };
-            let mut names: Vec<Vec<u8>> = Vec::new();
-            for ent in rd {
-                match ent {
-                    Ok(ent) => names.push(ent.file_name().as_encoded_bytes().to_vec()),
-                    Err(e) => return err_tuple(ctx, &e),
-                }
-            }
-            let saved = ctx.roots_head;
-            let mut fr = [0u64, 2, NIL, NIL];
-            fr[0] = saved;
-            ctx.roots_head = fr.as_ptr() as u64;
-            for name in names.iter().rev() {
-                fr[3] = utf8_to_codepoint_list(ctx, name);
-                let cell = alloc_nursery(ctx, 2);
-                unsafe {
-                    *cell = fr[3];
-                    *cell.add(1) = fr[2];
-                }
-                fr[2] = cell as u64 | TAG_CONS;
-            }
-            let list = fr[2];
-            ctx.roots_head = saved;
-            pair_term(ctx, b"ok", list)
-        }
-        F_FILE_INFO | F_FILE_INFO2 | F_LINK_INFO | F_LINK_INFO2 => {
-            use std::os::unix::fs::MetadataExt;
-            let Ok(path) = path_of(a) else {
-                return raise_badarg(ctx);
-            };
-            let mut posix_time = false;
-            if op == F_FILE_INFO2 || op == F_LINK_INFO2 {
-                let mut cur = b;
-                while cur & TAG_MASK == TAG_CONS {
-                    let p = (cur & !TAG_MASK) as *const u64;
-                    let o = unsafe { *p };
-                    if o & TAG_MASK == TAG_BOXED && o != 0 {
-                        unsafe {
-                            let t = o as *const u64;
-                            if *t == (2 << 8) | KIND_TUPLE
-                                && *t.add(1) & TAG_MASK == TAG_ATOM
-                                && atom_bytes(*t.add(1)) == b"time"
-                                && *t.add(2) & TAG_MASK == TAG_ATOM
-                                && atom_bytes(*t.add(2)) == b"posix"
-                            {
-                                posix_time = true;
-                            }
-                        }
-                    }
-                    cur = unsafe { *p.add(1) };
-                }
-            }
-            let found = if op == F_LINK_INFO || op == F_LINK_INFO2 {
-                std::fs::symlink_metadata(&path)
-            } else {
-                std::fs::metadata(&path)
-            };
-            let md = match found {
-                Ok(md) => md,
-                Err(e) => return err_tuple(ctx, &e),
-            };
-            let ftype: &[u8] = if md.is_dir() {
-                b"directory"
-            } else if md.is_file() {
-                b"regular"
-            } else if md.file_type().is_symlink() {
-                b"symlink"
-            } else {
-                b"other"
-            };
-            let access: &[u8] = if md.permissions().readonly() {
-                b"read"
-            } else {
-                b"read_write"
-            };
-            let small = |v: i64| ((v << 3) as u64) | TAG_SMALL;
-            let time_term = |ctx: &mut ProcCtx, secs: i64| -> u64 {
-                if posix_time {
-                    small(secs)
-                } else {
-                    civil_datetime(ctx, secs)
-                }
-            };
-            let saved = ctx.roots_head;
-            let mut fr = [0u64, 3, NIL, NIL, NIL];
-            fr[0] = saved;
-            ctx.roots_head = fr.as_ptr() as u64;
-            fr[2] = time_term(ctx, md.atime());
-            fr[3] = time_term(ctx, md.mtime());
-            fr[4] = time_term(ctx, md.ctime());
-            let p = alloc_nursery(ctx, 15);
-            unsafe {
-                *p = (14 << 8) | KIND_TUPLE;
-                *p.add(1) = atom_intern(b"file_info");
-                *p.add(2) = small(md.size() as i64);
-                *p.add(3) = atom_intern(ftype);
-                *p.add(4) = atom_intern(access);
-                *p.add(5) = fr[2];
-                *p.add(6) = fr[3];
-                *p.add(7) = fr[4];
-                *p.add(8) = small((md.mode() & 0o7777) as i64);
-                *p.add(9) = small(md.nlink() as i64);
-                *p.add(10) = small(0);
-                *p.add(11) = small(0);
-                *p.add(12) = small(md.ino() as i64 & (i64::MAX >> 3));
-                *p.add(13) = small(md.uid() as i64);
-                *p.add(14) = small(md.gid() as i64);
-            }
-            ctx.roots_head = saved;
-            pair_term(ctx, b"ok", p as u64)
-        }
-        F_GET_CWD => match std::env::current_dir() {
-            Ok(p) => {
-                let bytes = p.as_os_str().as_encoded_bytes().to_vec();
-                let l = bytes_to_byte_list(ctx, &bytes);
-                pair_term(ctx, b"ok", l)
-            }
-            Err(e) => err_tuple(ctx, &e),
-        },
-        F_COPY => {
-            let (Ok(from), Ok(to)) = (path_of(a), path_of(b)) else {
-                return raise_badarg(ctx);
-            };
-            match std::fs::copy(&from, &to) {
-                Ok(n) => pair_term(ctx, b"ok", ((n as i64) << 3) as u64 | TAG_SMALL),
-                Err(e) => err_tuple(ctx, &e),
-            }
-        }
-        _ => raise_badarg(ctx),
+        Err(e) => err_tuple(ctx, &e),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_write_file(ctx: *mut ProcCtx, name: u64, data: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut bytes = Vec::new();
+    let (Ok(path), Ok(())) = (path_of(name), iolist_flatten(data, &mut bytes)) else {
+        return bad_argument(ctx);
+    };
+    match std::fs::write(&path, &bytes) {
+        Ok(()) => known().ok,
+        Err(e) => err_tuple(ctx, &e),
     }
 }

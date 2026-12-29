@@ -70,6 +70,8 @@ pub(crate) struct Process {
     pub(crate) has_aliases: bool,
     /// Set once. `process_death` then closes the sockets of the process.
     pub(crate) owns_sockets: AtomicBool,
+    /// Set once. `process_death` then closes the files of the process.
+    pub(crate) owns_files: AtomicBool,
 }
 
 impl Process {
@@ -99,6 +101,7 @@ impl Process {
             recv_deadline: None,
             has_aliases: false,
             owns_sockets: AtomicBool::new(false),
+            owns_files: AtomicBool::new(false),
         }
     }
 }

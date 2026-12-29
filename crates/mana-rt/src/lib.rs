@@ -80,8 +80,8 @@
 //!   `compare.rs` holds term order, equality, and the list and tuple BIFs.
 //!   `maps.rs`, `binary.rs`, `convert.rs`, `io.rs`, `etf.rs`, `re.rs`, and
 //!   `codec.rs` (crypto, zlib) hold the other data BIFs.
-//! * `reactor.rs` holds the mio thread. `tcp.rs`, `file.rs`, and
-//!   `decode_packet.rs` hold sockets, files, and packet decoding.
+//! * `reactor.rs` holds the mio thread. `tcp.rs`, `file.rs`, `prim_file.rs`,
+//!   and `decode_packet.rs` hold sockets, files, and packet decoding.
 //! * `system.rs` holds time, timers, and system info. `ets.rs` holds ets,
 //!   persistent_term, and the application env. `apply.rs` holds the export
 //!   table, apply, and the code BIFs. `entry.rs` holds the start and the end of the
@@ -122,6 +122,7 @@ mod io;
 mod maps;
 mod native;
 mod overflow;
+mod prim_file;
 mod proc;
 mod promoted;
 mod re;
@@ -147,6 +148,7 @@ pub(crate) use handles::*;
 pub(crate) use io::*;
 pub(crate) use maps::*;
 pub(crate) use overflow::*;
+pub(crate) use prim_file::*;
 pub(crate) use proc::*;
 pub(crate) use promoted::*;
 pub(crate) use reactor::*;

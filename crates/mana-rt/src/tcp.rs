@@ -304,8 +304,10 @@ pub extern "C" fn mana_rt_sendfile(
     _opts: u64,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(fidx) = file_resolve(fd_t) else {
-        return raise_badarg(ctx);
+    let file = match raw_file(fd_t) {
+        Some(Ok(file)) => file,
+        Some(Err(e)) => return err_tuple(ctx, &e),
+        None => return pair_term(ctx, b"error", known().badarg),
     };
     let Some(sidx) = sock_resolve(sock) else {
         return raise_badarg(ctx);
@@ -322,7 +324,7 @@ pub extern "C" fn mana_rt_sendfile(
     if let Err(r) = begin_write(ctx, sidx) {
         return r;
     }
-    let sent = send_file(ctx, fidx, sidx, base, want);
+    let sent = send_file(ctx, &file, sidx, base, want);
     end_write(ctx, sidx, ctx.current);
     match sent {
         Ok(sent) => pair_term(ctx, b"ok", (sent << 3) | TAG_SMALL),
@@ -334,7 +336,7 @@ pub extern "C" fn mana_rt_sendfile(
 /// number of bytes. `Err` holds the result of the BIF.
 fn send_file(
     ctx: &mut ProcCtx,
-    fidx: usize,
+    file: &std::fs::File,
     sidx: usize,
     base: u64,
     want: u64,
@@ -351,18 +353,9 @@ fn send_file(
         } else {
             buf.len()
         };
-        let n = {
-            let tab = FILES.lock().unwrap();
-            let Some(entry) = tab.get(fidx) else {
-                return Err(pair_term(ctx, b"error", atom_intern(b"ebadf")));
-            };
-            match entry.file.read_at(&mut buf[..cap], base + sent) {
-                Ok(n) => n,
-                Err(e) => {
-                    drop(tab);
-                    return Err(err_tuple(ctx, &e));
-                }
-            }
+        let n = match file.read_at(&mut buf[..cap], base + sent) {
+            Ok(n) => n,
+            Err(e) => return Err(err_tuple(ctx, &e)),
         };
         if n == 0 {
             break; // EOF: return {ok, Sent} with the real count, like BEAM.

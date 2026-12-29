@@ -289,7 +289,9 @@ pub(crate) fn reachable_funs(
             edges.extend(
                 fun.edges
                     .iter()
-                    .map(|e| (e.clone(), module.clone(), fname.clone())),
+                    .cloned()
+                    .chain(dynamic_edges(&module, &fname))
+                    .map(|e| (e, module.clone(), fname.clone())),
             );
         }
         for (edge, module, fname) in edges.drain(..) {

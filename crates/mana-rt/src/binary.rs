@@ -552,6 +552,23 @@ pub(crate) fn bytes_to_new_bin(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
 }
 
 #[no_mangle]
+pub extern "C" fn mana_rt_iolist_to_iovec(ctx: *mut ProcCtx, data: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut bytes = Vec::new();
+    if iolist_flatten(data, &mut bytes).is_err() {
+        return raise_badarg(ctx);
+    }
+    if bytes.is_empty() {
+        return NIL;
+    }
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    let bin = bytes_to_new_bin(roots.ctx, &bytes);
+    roots.prepend(list, bin);
+    roots.get(list)
+}
+
+#[no_mangle]
 pub extern "C" fn mana_rt_list_to_binary(ctx: *mut ProcCtx, l: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if l != NIL && l & TAG_MASK != TAG_CONS {

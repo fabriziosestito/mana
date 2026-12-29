@@ -34,6 +34,11 @@ impl<T> Handles<T> {
         self.live.remove(&handle)
     }
 
+    /// The newest handle's value, of those that `wanted` accepts.
+    pub(crate) fn last_where(&mut self, wanted: impl Fn(&T) -> bool) -> Option<&mut T> {
+        self.live.values_mut().rev().find(|value| wanted(value))
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
         self.live.iter().map(|(&handle, value)| (handle, value))
     }

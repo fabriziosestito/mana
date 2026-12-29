@@ -819,6 +819,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             ("garbage_collect", 0) => self.atom_term("true"),
             ("garbage_collect", 1) => self.atom_term("true"),
+            ("localtime_to_universaltime", 1) => {
+                let is_dst = self.atom_term("undefined")?;
+                self.call_runtime(f, "mana_rt_localtime_to_universaltime", &[argv[0], is_dst])
+            }
+            // There is no DTrace.
+            ("dt_spread_tag" | "dt_restore_tag", 1) => self.atom_term("true"),
             ("is_port", 1) => self.atom_term("false"),
             ("node", 0) => self.atom_term("nonode@nohost"),
             ("nodes", 0) | ("nodes", 1) => Ok(self.nil()),

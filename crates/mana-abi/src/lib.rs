@@ -147,28 +147,6 @@ pub const C_EXOR: u64 = 3;
 pub const C_PBKDF2: u64 = 4;
 pub const C_HASH_EQUALS: u64 = 5;
 
-/// `mana_rt_file(ctx, op, ...)`.
-pub const F_READ_FILE: u64 = 0;
-pub const F_WRITE_FILE: u64 = 1;
-pub const F_WRITE_FILE3: u64 = 2;
-pub const F_OPEN: u64 = 3;
-pub const F_CLOSE: u64 = 4;
-pub const F_READ: u64 = 5;
-pub const F_WRITE: u64 = 6;
-pub const F_POSITION: u64 = 7;
-pub const F_DELETE: u64 = 8;
-pub const F_RENAME: u64 = 9;
-pub const F_MAKE_DIR: u64 = 10;
-pub const F_DEL_DIR: u64 = 11;
-pub const F_LIST_DIR: u64 = 12;
-pub const F_FILE_INFO: u64 = 13;
-pub const F_FILE_INFO2: u64 = 14;
-pub const F_COPY: u64 = 15;
-pub const F_GET_CWD: u64 = 16;
-pub const F_LINK_INFO: u64 = 17;
-pub const F_LINK_INFO2: u64 = 18;
-pub const F_MAKE_SYMLINK: u64 = 19;
-
 /// The longest `receive ... after` in milliseconds.
 pub const MAX_TIMEOUT_MS: u64 = 0xffff_ffff;
 
@@ -203,7 +181,6 @@ pub const BIF_MODULES: &[&str] = &[
     "ets",
     "application",
     "file",
-    "prim_file",
     "math",
     "re",
     "timer",

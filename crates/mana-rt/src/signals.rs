@@ -114,6 +114,9 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     if p.owns_sockets.load(Ordering::Acquire) {
         socket_owner_died(ctx, pid);
     }
+    if p.owns_files.load(Ordering::Acquire) {
+        file_owner_died(pid);
+    }
     for Watcher {
         ref_id,
         pid: watcher,
