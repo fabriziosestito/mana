@@ -162,6 +162,10 @@ impl<'a> EtfDec<'a> {
         self.pos += n;
         Ok(s)
     }
+    /// A bound for a claimed number of terms. Each term is at least one byte.
+    fn count(&self, claimed: usize) -> usize {
+        claimed.min(self.buf.len() - self.pos)
+    }
     pub(crate) fn u8(&mut self) -> Result<u8, ()> {
         Ok(self.take(1)?[0])
     }
@@ -213,7 +217,7 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
         LIST_EXT => {
             let n = d.u32()? as usize;
             let saved = ctx.roots_head;
-            let mut fr: Vec<u64> = Vec::with_capacity(3 + n);
+            let mut fr: Vec<u64> = Vec::with_capacity(3 + d.count(n));
             fr.push(saved);
             fr.push(0);
             ctx.roots_head = fr.as_ptr() as u64;
@@ -257,7 +261,7 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
                 d.u32()? as usize
             };
             let saved = ctx.roots_head;
-            let mut fr: Vec<u64> = Vec::with_capacity(2 + n);
+            let mut fr: Vec<u64> = Vec::with_capacity(2 + d.count(n));
             fr.push(saved);
             fr.push(0);
             ctx.roots_head = fr.as_ptr() as u64;
@@ -285,7 +289,7 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
         MAP_EXT => {
             let n = d.u32()? as usize;
             let saved = ctx.roots_head;
-            let mut fr: Vec<u64> = Vec::with_capacity(2 + 2 * n);
+            let mut fr: Vec<u64> = Vec::with_capacity(2 + d.count(2 * n));
             fr.push(saved);
             fr.push(0);
             ctx.roots_head = fr.as_ptr() as u64;
