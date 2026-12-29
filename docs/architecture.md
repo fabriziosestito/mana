@@ -186,6 +186,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 ## Known divergences from BEAM
 
 - `phash2` returns different values.
+- The keys of a map are always in term order. BEAM uses another order for atom keys and for maps of more than 32 keys.
 - `is_port/1` returns false for a socket handle.
 - `open_port/2` does not support `{fd, In, Out}`, `{packet, N}`, and `nouse_stdio`. It raises an error that names the option.
 - `file:open/2` does not support the mode `compressed`, and `zlib:inflateInit/2` does not support gzip data.
@@ -195,6 +196,8 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - A regex match does not yield. The match limit is that of BEAM and ends most runaway matches.
 - Compressed bytes differ, and deflate always uses a 32K window.
 - Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
+- `Logger` and `logger` calls do nothing (`TODO(logger)`).
+- `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`).
 - Stacktraces are not built (`TODO(stacktraces)`).
 - ETS supports part of the match spec language and part of the functions of `ets` (`TODO(ets)`).
 - Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
