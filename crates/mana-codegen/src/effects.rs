@@ -706,7 +706,7 @@ pub(crate) fn expr_may_gc(
         | Expr::LetRec { .. }
         | Expr::Map { .. }
         | Expr::CallDyn { .. } => true,
-        Expr::FunRef { .. } => false,
+        Expr::FunRef { module, fun } => module.is_none() && letrec_bound.contains(fun),
         Expr::Fun(fun) => has_captures(fun, letrec_bound),
         Expr::Binary(segs) => !binary_all_const(segs),
         Expr::Apply { target, args } => {
@@ -939,7 +939,11 @@ pub(crate) fn cond_may_gc(
         | Expr::LetRec { .. }
         | Expr::Map { .. }
         | Expr::CallDyn { .. } => *base = true,
-        Expr::FunRef { .. } => {}
+        Expr::FunRef { module, fun } => {
+            if module.is_none() && letrec_bound.contains(fun) {
+                *base = true;
+            }
+        }
         Expr::Fun(fun) => {
             if has_captures(fun, letrec_bound) {
                 *base = true;

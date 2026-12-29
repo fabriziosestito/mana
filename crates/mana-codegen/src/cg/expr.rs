@@ -280,10 +280,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             Expr::FunRef { module, fun } => {
                 if module.is_none() && scope.funs.contains_key(fun) {
-                    return Err(format!(
-                        "letrec-bound fun {}/{} used as a value (unsupported)",
-                        fun.name, fun.arity
-                    ));
+                    // The closure of the group runs the first function of it.
+                    let params: Vec<String> =
+                        (0..fun.arity).map(|i| format!("_letrec{}", i)).collect();
+                    let call = Expr::Apply {
+                        target: ApplyTarget::LocalFun(fun.clone()),
+                        args: params.iter().cloned().map(Expr::Var).collect(),
+                    };
+                    let value = Expr::Fun(Box::new(Fun { params, body: call }));
+                    return self.compile_value(f, &value, scope);
                 }
                 let shim = self.fun_shim(module.as_deref(), fun)?;
                 match module {
