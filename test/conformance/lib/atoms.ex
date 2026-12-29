@@ -22,10 +22,17 @@ defmodule Conf.Atoms do
     for l <- [~c"a\n", ~c"a\tb\r", ~c"\e", ~c"a\b", [127], ~c"a\"b\\", [255, 256], [0, 65]],
         do: :erlang.display(l)
 
+    :erlang.display(:é91 == :"\u{E991}")
+    :erlang.display({é91(), apply(__MODULE__, id(:"\u{E991}"), [])})
     IO.puts(Atom.to_string(:日本))
     limits()
     :ok
   end
+
+  def é91, do: 1
+  def unquote(:"\u{E991}")(), do: 2
+
+  defp id(x), do: :erlang.binary_to_term(:erlang.term_to_binary(x))
 
   # 255 characters, not bytes. The limit comes before a bad character after it.
   defp limits do

@@ -243,13 +243,15 @@ pub(crate) fn mangle(module: &str, f: &FunName) -> String {
     format!("mn_{}_{}_{}", sanitize(module), sanitize(&f.name), f.arity)
 }
 
+/// Distinct names have distinct results. The result never holds `_` or `.`,
+/// which separate the parts of a symbol.
 pub(crate) fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
                 c.to_string()
             } else {
-                format!("_x{:02x}", c as u32)
+                format!("${:x}$", c as u32)
             }
         })
         .collect()
@@ -333,4 +335,26 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     /// stack-passed arguments. LLVM does NOT honor a `tail` hint on such a
     /// call. The call stays a real call.
     pub(crate) const TAILCC: u32 = 18;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_functions_have_distinct_symbols() {
+        let sym = |module: &str, name: &str| {
+            mangle(
+                module,
+                &FunName {
+                    name: name.into(),
+                    arity: 0,
+                },
+            )
+        };
+        assert_ne!(sym("m", "é91"), sym("m", "\u{e991}"));
+        assert_ne!(sym("a", "x5f_b"), sym("a_x5f", "b"));
+        assert_ne!(sym("a_", "b"), sym("a", "_b"));
+        assert_ne!(sym("m", "$e9$"), sym("m", "é"));
+    }
 }
