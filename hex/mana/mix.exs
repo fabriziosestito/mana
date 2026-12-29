@@ -5,7 +5,7 @@ defmodule Mana.MixProject do
     [
       app: :mana,
       version: "0.1.0",
-      elixir: "~> 1.14",
+      elixir: "~> 1.18",
       deps: [],
       description:
         "Compile Elixir to native binaries via mana (Core Erlang → LLVM). " <>

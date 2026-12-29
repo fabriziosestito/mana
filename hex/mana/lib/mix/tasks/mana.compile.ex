@@ -4,8 +4,8 @@ defmodule Mix.Tasks.Mana.Compile do
   @moduledoc """
   Compile this Mix project to a native binary with the mana compiler.
 
-      mix mana.compile --entry Mod.fun/0 [--out DIR] [--bin PATH]
-      mix mana.compile --app [--out DIR] [--bin PATH]
+      mix mana.compile --entry Mod.fun/0 [--out DIR] [--bin PATH] [--no-compile]
+      mix mana.compile --app [--out DIR] [--bin PATH] [--no-compile]
 
   The entry must be a zero-arity function. The binary runs this function and
   exits. The task accepts these entry formats: `Mod.fun/0`, `Nested.Mod.fun/0`,
@@ -14,6 +14,10 @@ defmodule Mix.Tasks.Mana.Compile do
   `--app` boots the project like a release. A generated `Mana.AppBoot` module
   bakes the compile-time config and starts the applications in dependency
   order. Then it parks (see `Mana.Boot`).
+
+  `--no-compile` uses the beams of the last `mix mana.compile`. Concurrent
+  builds of one project need it, because Mix rewrites the consolidated protocols
+  at each compilation.
 
   The standard library and the Hex dependencies arrive through the chase
   loop: the task pulls every module that `manac` reports as missing, dumps
@@ -27,7 +31,7 @@ defmodule Mix.Tasks.Mana.Compile do
 
   use Mix.Task
 
-  @switches [entry: :string, out: :string, bin: :string, app: :boolean]
+  @switches [entry: :string, out: :string, bin: :string, app: :boolean, compile: :boolean]
 
   @impl true
   def run(argv) do
@@ -35,21 +39,11 @@ defmodule Mix.Tasks.Mana.Compile do
 
     Application.put_env(:phoenix, :plug_init_mode, :compile)
 
-    Mix.Task.run("loadpaths", ["--no-validate-compile-env"])
+    compile? = Keyword.get(opts, :compile, true)
+    no_compile = if compile?, do: [], else: ["--no-compile"]
+    Mix.Task.run("loadpaths", ["--no-validate-compile-env" | no_compile])
     Mana.Boot.scrub_compile_env!()
-
-    # The staleness checks of Mix compare compile_env against the CONFIG
-    # FILES, not against put_env at run time. So beams compiled before these
-    # overrides keep the old semantics.
-    marker = Path.join(Mix.Project.build_path(), "mana_init_mode")
-    stamp = "plug_init_mode=compile scrub=v1"
-
-    if File.read(marker) == {:ok, stamp} and marker_fresh?(marker) do
-      Mix.Task.run("compile", ["--no-validate-compile-env"])
-    else
-      Mix.Task.run("compile", ["--force", "--no-validate-compile-env"])
-      File.write!(marker, stamp)
-    end
+    if compile?, do: compile_project()
 
     if opts[:app] && opts[:entry] do
       Mix.raise("--app and --entry are mutually exclusive")
@@ -133,7 +127,8 @@ defmodule Mix.Tasks.Mana.Compile do
 
           beam = dumped_from(core) ->
             if File.exists?(beam) do
-              dump_if_stale(beam, core)
+              # The last build can have had no consolidated protocols.
+              core = dump(consolidated(beam, protocols), out)
               {cs ++ [core], MapSet.put(hv, m)}
             else
               {cs, hv}
@@ -153,6 +148,25 @@ defmodule Mix.Tasks.Mana.Compile do
     for beam <- Path.wildcard(Path.join(Mix.Project.build_path(), "lib/*/ebin/*.beam")),
         uniq: true,
         do: Path.basename(beam, ".beam")
+  end
+
+  defp compile_project do
+    # The staleness checks of Mix compare compile_env against the CONFIG
+    # FILES, not against put_env at run time. So beams compiled before these
+    # overrides keep the old semantics.
+    marker = Path.join(Mix.Project.build_path(), "mana_init_mode")
+    stamp = "plug_init_mode=compile scrub=v1"
+
+    # The lock covers the check too. Otherwise concurrent builds all force a
+    # compilation, and each one deletes the beams that the others read.
+    Mix.Project.with_build_lock(fn ->
+      if File.read(marker) == {:ok, stamp} and marker_fresh?(marker) do
+        Mix.Task.run("compile", ["--no-validate-compile-env"])
+      else
+        Mix.Task.run("compile", ["--force", "--no-validate-compile-env"])
+        File.write!(marker, stamp)
+      end
+    end)
   end
 
   defp build_native_deps!(out) do
