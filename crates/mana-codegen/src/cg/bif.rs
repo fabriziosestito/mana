@@ -201,10 +201,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             // The caller can catch this error.
             "elixir_erl" | "erl_eval" | "beam_lib" | "global" | "global_group" | "net_kernel"
             | "zlib" => {
-                eprintln!(
-                    "manac: warning: {}: call of {bif} stubbed (unsupported BIF)",
+                self.warn(format!(
+                    "{}: call of {bif} stubbed (unsupported BIF)",
                     self.module_name
-                );
+                ));
                 self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
                 let reason = self.eternal_pair("unsupported", self.atom_term(module)?)?;
                 self.emit_raise(f, self.atom_term("error")?, reason)?;

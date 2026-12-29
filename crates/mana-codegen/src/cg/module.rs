@@ -47,10 +47,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 continue;
             }
             if is_partial_module(&self.module_name) && is_nif_stub(&fun.body) {
-                eprintln!(
-                    "manac: warning: {}:{}/{} raises undefined (unsupported BIF)",
+                self.warn(format!(
+                    "{}:{}/{} raises undefined (unsupported BIF)",
                     self.module_name, fname.name, fname.arity
-                );
+                ));
             }
             if let Err(e) = self.compile_fn(fname, fun) {
                 self.warn(format!(

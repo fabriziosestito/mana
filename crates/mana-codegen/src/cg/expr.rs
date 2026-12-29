@@ -361,11 +361,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         Ok(v)
                     }
                 } else if is_native_module(module) {
-                    eprintln!(
-                        "manac: warning: {}: the package of {module} has no function {name}/{}",
+                    self.warn(format!(
+                        "{}: the package of {module} has no function {name}/{}",
                         self.module_name,
                         args.len()
-                    );
+                    ));
                     self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
                     self.emit_raise(f, self.atom_term("error")?, self.atom_term("undef")?)?;
                     Ok(self.i64t.get_undef())
