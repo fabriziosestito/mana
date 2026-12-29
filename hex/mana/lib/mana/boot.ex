@@ -163,6 +163,9 @@ defmodule Mana.Boot do
   can load. `rows/0` holds the rows of the table `ac_tab` for the applications
   that a plain `elixir -e` runs. Both are binaries, because the names of the
   modules would keep all of them in the program.
+
+  The program never calls `'start App'/0`. It names what `application_controller`
+  calls through the data of the application, for the reachability analysis.
   """
   def generate_applications!(out_dir) do
     {order, env_only} =
@@ -180,11 +183,12 @@ defmodule Mana.Boot do
           {app, key} not in @analysis_skip,
           do: {app, key, value}
 
-    defs = [
-      rows: :cerl.c_seq(:cerl.abstract(env), :cerl.abstract(:erlang.term_to_binary(rows()))),
-      files: :cerl.abstract(:erlang.term_to_binary(files)),
-      state: :cerl.abstract(controller_state())
-    ]
+    defs =
+      [
+        rows: :cerl.c_seq(:cerl.abstract(env), :cerl.abstract(:erlang.term_to_binary(rows()))),
+        files: :cerl.abstract(:erlang.term_to_binary(files)),
+        state: :cerl.abstract(controller_state())
+      ] ++ for app <- order, do: {start_name(app), start_body(app, order)}
 
     defs = for {name, body} <- defs, do: {:cerl.c_fname(name, 0), :cerl.c_fun([], body)}
     core = :cerl.c_module(:cerl.c_atom(Mana.Applications), Enum.map(defs, &elem(&1, 0)), defs)
@@ -222,6 +226,38 @@ defmodule Mana.Boot do
           do: {app, if(app in [:kernel, :stdlib], do: :permanent, else: :temporary)}
 
     {:state, [], [], [], running, [], started, [], []}
+  end
+
+  defp start_name(app), do: :"start #{app}"
+
+  defp start_body(app, starts) do
+    props = app_props(app)
+    needs = Keyword.get(props, :applications, []) ++ Keyword.get(props, :included_applications, [])
+
+    applies =
+      for need <- needs, need in starts, do: :cerl.c_apply(:cerl.c_fname(start_name(need), 0), [])
+
+    callbacks =
+      case Keyword.get(props, :mod, []) do
+        [] -> []
+        {:application_starter, [mod, args]} -> callbacks(mod, args)
+        {mod, args} -> callbacks(mod, args)
+      end
+
+    # The program can call the modules in the environment.
+    data = :cerl.abstract({Keyword.get(props, :mod, []), default_env(app)})
+    List.foldr(applies ++ callbacks, data, &:cerl.c_seq/2)
+  end
+
+  defp callbacks(mod, args) do
+    optional =
+      for {name, arity} <- [stop: 1, prep_stop: 1, start_phase: 3, config_change: 3],
+          Code.ensure_loaded?(mod) and function_exported?(mod, name, arity),
+          do: {name, List.duplicate(nil, arity)}
+
+    for {name, args} <- [{:start, [:normal, args]} | optional] do
+      :cerl.c_call(:cerl.c_atom(mod), :cerl.c_atom(name), Enum.map(args, &:cerl.abstract/1))
+    end
   end
 
   defp default_env(app), do: Keyword.get(app_props(app), :env, [])

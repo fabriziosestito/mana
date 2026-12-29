@@ -174,8 +174,11 @@ File operations and stdout break the rule against blocking calls (`TODO(io-pool)
 - `rows/0` holds the rows of the table `ac_tab` for the applications that a plain `elixir -e` runs. The runtime creates the table before the entry function.
 - `state/0` holds the state of the controller with these applications. They have no master.
 - `files/0` holds the data of the `.app` files. The runtime decodes it at the first use, and `application_controller:prim_consult/1` reads it.
+- `'start App'/0` calls the callback module of one application and the `'start App'/0` of the applications that it needs. The program never runs it. It exists for the analysis of reachable functions, because only the data names the callback modules.
 
 `rows/0` and `files/0` return binaries in the external term format. The names of the modules would otherwise keep every module of each application in the program.
+
+A call of `Application.ensure_all_started`, `Application.start`, or their Erlang versions with a literal name keeps the `'start App'/0` of that application. A call with another argument keeps those of all applications that the project depends on. A program without such a call contains none of them.
 
 An `--entry` build does not apply the configuration of the project.
 

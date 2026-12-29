@@ -128,6 +128,17 @@ defmodule ConformanceTest do
   # both runtimes (the native binary and a plain `elixir -pa`, with no Mix
   # on either side). The served landing page facts must agree.
   describe "release-style application boot" do
+    test "a program starts an application that only its .app file describes" do
+      for {name, entry} <- [literal: "BootApp.Entry", dynamic: "BootApp.DynamicEntry"] do
+        out = compile_boot_app("boot_#{name}", ["--entry", "#{entry}.go/0"])
+        env = [{"BOOT_NAME", "boot_dep"}]
+        {output, status} = System.cmd(Path.join(out, "app"), [], env: env)
+        assert {output, status} == boot_app_on_beam(out, "#{entry}.go()", env)
+        assert output =~ "terminate dep :shutdown"
+        assert status == 3
+      end
+    end
+
     @tag timeout: 900_000
     test "phx_app --app serves the landing page identically on both runtimes" do
       phx_dir = Path.expand("../../../examples/phoenix/phx_app", __DIR__)
@@ -148,6 +159,23 @@ defmodule ConformanceTest do
       assert %{root_status: "HTTP/1.1 200 OK", nope_status: "HTTP/1.1 404 Not Found"} =
                Map.take(native, [:root_status, :nope_status])
     end
+  end
+
+  @boot_app Path.expand("../boot_app", __DIR__)
+
+  defp compile_boot_app(name, args) do
+    out = Path.join(System.tmp_dir!(), "mana_#{name}")
+    manac = System.get_env("MANA_BIN") || raise "MANA_BIN not set"
+    env = [{"MANA_BIN", manac}, {"MIX_ENV", "mana"}]
+    opts = [cd: @boot_app, env: env, stderr_to_stdout: true]
+    {log, status} = System.cmd("mix", ["mana.compile", "--out", out | args], opts)
+    assert status == 0, "mana.compile failed:\n#{log}"
+    out
+  end
+
+  defp boot_app_on_beam(out, expr, env) do
+    ebins = Path.wildcard(Path.join(@boot_app, "_build/mana/lib/*/ebin"))
+    System.cmd("elixir", Enum.flat_map([out | ebins], &["-pa", &1]) ++ ["-e", expr], env: env)
   end
 
   defp request_facts(port) do

@@ -435,6 +435,15 @@ pub(crate) fn native_edges(module: &str, fun: &FunName) -> Vec<Edge> {
     out
 }
 
+/// The functions that start the applications that the first argument names.
+pub(crate) fn starts_application(module: &str, name: &str) -> bool {
+    matches!(module, "application" | "Elixir.Application")
+        && matches!(
+            name,
+            "start" | "start_boot" | "ensure_started" | "ensure_all_started"
+        )
+}
+
 /// The callees of a dynamic call that no other rule finds: the layers of a raw
 /// file, and the states of a `gen_statem`.
 pub(crate) fn dynamic_edges(module: &str, fun: &FunName) -> Vec<Edge> {
