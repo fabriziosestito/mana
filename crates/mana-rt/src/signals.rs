@@ -679,20 +679,24 @@ pub(crate) fn demonitor_flush(ctx: &mut ProcCtx, r: u64) {
 }
 
 fn flush_down(p: &mut Process, r: u64) {
-    drain_ingress(p);
-    let is_down_for = |msg: u64| -> bool {
+    remove_messages(p, |msg: u64| -> bool {
         if msg & TAG_MASK != TAG_BOXED || msg == 0 {
             return false;
         }
         let tp = msg as *const u64;
         let h = unsafe { *tp };
         h & 0xff == KIND_TUPLE && h >> 8 == 5 && unsafe { *tp.add(2) } == r
-    };
+    });
+}
+
+/// Removes the messages for which `gone` holds.
+pub(crate) fn remove_messages(p: &mut Process, gone: impl Fn(u64) -> bool) {
+    drain_ingress(p);
     let mut removed_before_cursor = 0;
     let cursor = p.cursor;
     let mut i = 0;
     p.private.retain(|&m| {
-        let keep = !is_down_for(m);
+        let keep = !gone(m);
         if !keep && i < cursor {
             removed_before_cursor += 1;
         }

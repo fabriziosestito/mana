@@ -2,6 +2,8 @@
 //! syscalls (TODO(io-pool)).
 
 use super::*;
+use std::collections::VecDeque;
+use std::io::Write;
 use std::os::fd::AsRawFd;
 
 pub(crate) enum SockSource {
@@ -45,6 +47,10 @@ pub(crate) struct SockEntry {
     pub(crate) writer: Option<usize>,
     pub(crate) opts: SockOpts,
     pub(crate) rbuf: Vec<u8>,
+    /// What the kernel has not taken yet. Only the reactor writes it.
+    pub(crate) output: VecDeque<u8>,
+    /// The error of a write in the reactor, for the next send.
+    pub(crate) send_error: Option<std::io::Error>,
     pub(crate) recv_oct: u64,
     pub(crate) send_oct: u64,
 }
@@ -61,6 +67,8 @@ impl SockEntry {
             writer: None,
             opts,
             rbuf: Vec::new(),
+            output: VecDeque::new(),
+            send_error: None,
             recv_oct: 0,
             send_oct: 0,
         }
@@ -83,6 +91,69 @@ impl SockEntry {
         !waiters.is_empty()
     }
 
+    /// Writes `data` after the queued output, and queues what the kernel does not
+    /// take.
+    pub(crate) fn send(&mut self, idx: usize, mut data: &[u8]) {
+        while self.output.is_empty() && self.send_error.is_none() && !data.is_empty() {
+            match self.write(data) {
+                0 => break,
+                sent => data = &data[sent..],
+            }
+        }
+        if self.send_error.is_none() && !data.is_empty() {
+            self.output.extend(data);
+            self.register(idx);
+        }
+    }
+
+    /// Writes the queued output. True if none is left.
+    fn flush(&mut self) -> bool {
+        while !self.output.is_empty() {
+            let mut output = std::mem::take(&mut self.output);
+            let sent = self.write(output.as_slices().0);
+            if self.send_error.is_some() {
+                break;
+            }
+            output.drain(..sent);
+            self.output = output;
+            if sent == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The number of bytes that the kernel took. It is 0 if the socket is full or
+    /// has an error.
+    fn write(&mut self, data: &[u8]) -> usize {
+        let SockSource::Stream(stream) = &mut self.source else {
+            return 0;
+        };
+        loop {
+            match stream.write(data) {
+                Ok(sent) => {
+                    self.send_oct += sent as u64;
+                    OUTPUT_BYTES.fetch_add(sent as u64, Ordering::Relaxed);
+                    return sent;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::WouldBlock {
+                        self.send_error = Some(e);
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
+
+    fn register(&mut self, idx: usize) {
+        if !self.registered {
+            self.registered = true;
+            REACTOR_CMDS.push(idx);
+        }
+    }
+
     /// Call this under the same `SOCKETS` lock as the syscall that returned
     /// WouldBlock. The reactor drops an edge that finds no waiter.
     pub(crate) fn arm(&mut self, idx: usize, pid: usize, want_read: bool) -> Armed {
@@ -90,10 +161,7 @@ impl SockEntry {
         if !waiters.contains(&pid) {
             waiters.push(pid);
         }
-        if !self.registered {
-            self.registered = true;
-            REACTOR_CMDS.push(idx);
-        }
+        self.register(idx);
         Armed {
             idx,
             pid,
@@ -200,7 +268,7 @@ pub(crate) fn reactor_thread(notifier: Notifier) {
                     woke = true;
                 }
             }
-            if ev.is_writable() || closed {
+            if (ev.is_writable() || closed) && entry.flush() {
                 woke |= entry.wake_waiters(idx, false);
             }
         }

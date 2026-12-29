@@ -362,51 +362,40 @@ fn end_write(ctx: &ProcCtx, idx: usize, pid: usize) {
     }
 }
 
-/// Sends all of `data`. `Err` holds the result of the BIF.
+/// Sends all of `data`. `Err` holds the result of the BIF. After a timeout or
+/// the death of the process, the reactor sends the rest, so that the peer never
+/// gets a part of a message.
 fn send_all(ctx: &mut ProcCtx, idx: usize, data: &[u8]) -> Result<(), u64> {
     let deadline = send_deadline(idx);
-    let mut off = 0usize;
+    let mut unsent = Some(data);
     loop {
-        let step: Result<Result<usize, Armed>, u64> = {
+        let armed = {
             let mut tab = SOCKETS.lock().unwrap();
             let Some(entry) = tab.get_mut(idx) else {
                 drop(tab);
                 return Err(closed_err(ctx));
             };
-            let SockSource::Stream(s) = &mut entry.source else {
+            if !matches!(entry.source, SockSource::Stream(_)) {
                 drop(tab);
                 return Err(raise_badarg(ctx));
-            };
-            match s.write(&data[off..]) {
-                Ok(k) => {
-                    entry.send_oct += k as u64;
-                    OUTPUT_BYTES.fetch_add(k as u64, Ordering::Relaxed);
-                    Ok(Ok(k))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    Ok(Err(entry.arm(idx, ctx.current, false)))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => Err(socket_error(&e, entry.opts.show_econnreset)),
             }
-        };
-        match step {
-            Ok(Ok(k)) => {
-                off += k;
-                if off == data.len() {
-                    clear_waiter(idx, ctx.current, false);
-                    return Ok(());
-                }
+            if let (Some(data), None) = (unsent.take(), &entry.send_error) {
+                entry.send(idx, data);
             }
-            Ok(Err(armed)) => {
-                if !park_on_socket(ctx, armed, deadline) {
-                    return Err(send_timed_out(ctx, idx));
-                }
-            }
-            Err(reason) => {
-                clear_waiter(idx, ctx.current, false);
+            if let Some(e) = entry.send_error.take() {
+                entry.write_waiters.retain(|&w| w != ctx.current);
+                let reason = socket_error(&e, entry.opts.show_econnreset);
+                drop(tab);
                 return Err(pair_term(ctx, b"error", reason));
             }
+            if entry.output.is_empty() {
+                entry.write_waiters.retain(|&w| w != ctx.current);
+                return Ok(());
+            }
+            entry.arm(idx, ctx.current, false)
+        };
+        if !park_on_socket(ctx, armed, deadline) {
+            return Err(send_timed_out(ctx, idx));
         }
     }
 }
@@ -791,7 +780,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
-            close_socket(ctx, idx);
+            close_and_flush(ctx, idx);
             atom_intern(b"ok")
         }
         T_SHUTDOWN => {
@@ -1091,6 +1080,24 @@ fn peer_closed(ctx: &ProcCtx, idx: usize) {
     }
 }
 
+/// The pumps between the removal of a socket and its `tcp_closed` message.
+static CLOSES: AtomicUsize = AtomicUsize::new(0);
+
+/// `gen_tcp:close/1` also removes the `tcp_closed` message of the socket.
+fn close_and_flush(ctx: &ProcCtx, idx: usize) {
+    close_socket(ctx, idx);
+    // A pump does not block or collect there, so the wait is short.
+    while CLOSES.load(Ordering::SeqCst) != 0 {
+        std::thread::yield_now();
+    }
+    remove_messages(cur_proc(ctx), |msg| match tuple_elems(msg) {
+        Some(&[tag, socket]) => {
+            tag == atom_intern(b"tcp_closed") && sock_resolve(socket) == Some(idx)
+        }
+        _ => false,
+    });
+}
+
 fn close_socket(ctx: &ProcCtx, idx: usize) {
     // The drop of the source closes the fd. epoll deregisters it on close.
     let entry = SOCKETS.lock().unwrap().remove(idx);
@@ -1210,9 +1217,13 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                     let msg = shared_tuple(ctx, &[error[0], handle, error[1]]);
                     push_and_wake(ctx, owner, msg);
                 }
-                peer_closed(ctx, idx);
                 let tag = Promoted::immediate(atom_intern(b"tcp_closed"));
-                shared_tuple(ctx, &[tag, handle])
+                let msg = shared_tuple(ctx, &[tag, handle]);
+                CLOSES.fetch_add(1, Ordering::SeqCst);
+                peer_closed(ctx, idx);
+                push_and_wake(ctx, owner, msg);
+                CLOSES.fetch_sub(1, Ordering::SeqCst);
+                return;
             }
         };
         push_and_wake(ctx, owner, msg);
