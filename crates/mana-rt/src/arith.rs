@@ -131,6 +131,16 @@ pub(crate) fn box_float(ctx: &mut ProcCtx, f: f64) -> u64 {
     p as u64
 }
 
+/// The float result of an arithmetic operation. No term holds an infinity or a
+/// NaN, so an overflow raises.
+pub(crate) fn float_result(ctx: &mut ProcCtx, f: f64) -> u64 {
+    if f.is_finite() {
+        box_float(ctx, f)
+    } else {
+        raise_badarith(ctx)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_float_pat(t: u64, bits: u64) -> u64 {
     if t & TAG_MASK != TAG_BOXED || t == 0 {
@@ -212,13 +222,7 @@ pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
                 make_int_mag(ctx, na && !r.is_empty(), &r)
             }
         }
-        AR_FDIV => {
-            let (x, y) = (num_val(a), num_val(b));
-            if y == 0.0 {
-                return raise_badarith(ctx);
-            }
-            box_float(ctx, x / y)
-        }
+        AR_FDIV => float_result(ctx, num_val(a) / num_val(b)),
         AR_BAND | AR_BOR | AR_BXOR => {
             if a & TAG_MASK == TAG_SMALL && b & TAG_MASK == TAG_SMALL {
                 let (x, y) = (a as i64 >> 3, b as i64 >> 3);
@@ -290,16 +294,10 @@ pub extern "C" fn mana_rt_arith(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u
         return raise_badarith(ctx);
     };
     match op {
-        AR_ADD => box_float(ctx, x + y),
-        AR_SUB => box_float(ctx, x - y),
-        AR_MUL => box_float(ctx, x * y),
-        AR_FDIV => {
-            if y == 0.0 {
-                return raise_badarith(ctx);
-            }
-            box_float(ctx, x / y)
-        }
-        AR_IDIV | AR_REM => raise_badarith(ctx),
+        AR_ADD => float_result(ctx, x + y),
+        AR_SUB => float_result(ctx, x - y),
+        AR_MUL => float_result(ctx, x * y),
+        AR_FDIV => float_result(ctx, x / y),
         _ => raise_badarith(ctx),
     }
 }
@@ -307,13 +305,13 @@ pub extern "C" fn mana_rt_arith(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u
 #[no_mangle]
 pub extern "C" fn mana_rt_math(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some((x, _)) = num_of(a) else {
+    // The compiler pads a missing operand with an integer.
+    let (Some((x, _)), Some((y, _))) = (num_of(a), num_of(b)) else {
+        return raise_badarg(ctx);
+    };
+    if !x.is_finite() || !y.is_finite() {
         return raise_badarith(ctx);
-    };
-    let y = match num_of(b) {
-        Some((y, _)) => y,
-        None => 0.0,
-    };
+    }
     let r = match op {
         M_SQRT => x.sqrt(),
         M_POW => x.powf(y),
@@ -334,19 +332,16 @@ pub extern "C" fn mana_rt_math(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u6
         M_CEIL => x.ceil(),
         _ => return raise_badarith(ctx),
     };
-    if r.is_nan() || r.is_infinite() {
-        return raise_badarith(ctx);
-    }
-    box_float(ctx, r)
+    float_result(ctx, r)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_to_float(ctx: *mut ProcCtx, t: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     match num_of(t) {
-        Some((x, true)) => box_float(ctx, x),
+        Some((x, true)) if x.is_finite() => box_float(ctx, x),
         Some((_, false)) => t,
-        None => raise_badarg(ctx),
+        _ => raise_badarg(ctx),
     }
 }
 

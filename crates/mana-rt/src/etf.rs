@@ -318,8 +318,10 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
         NEW_FLOAT_EXT => {
             let bits = u64::from_be_bytes(d.take(8)?.try_into().unwrap());
             let f = f64::from_bits(bits);
-            let ctxp = ctx as *mut ProcCtx;
-            Ok(box_float(unsafe { &mut *ctxp }, f))
+            if !f.is_finite() {
+                return Err(());
+            }
+            Ok(box_float(ctx, f))
         }
         BINARY_EXT => {
             let n = d.u32()? as usize;
