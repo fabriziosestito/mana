@@ -1,6 +1,7 @@
 //! TODO(ets): complete match specs, delete_all, GC of replaced values.
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 use super::*;
 
@@ -488,6 +489,15 @@ pub(crate) fn ets_owner_died(ctx: &mut ProcCtx, pid: usize) {
     }
 }
 
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_whereis(ctx: *mut ProcCtx, name: u64) -> u64 {
+    if name & TAG_MASK != TAG_ATOM {
+        return raise_badarg(unsafe { &mut *ctx });
+    }
+    let id = TABLES.read().ids.get(&name).copied();
+    id.unwrap_or(known().undefined)
+}
+
 /// TODO(ets): the properties of a table. BEAM also raises for a reference that
 /// was never a table.
 #[no_mangle]
@@ -580,6 +590,63 @@ pub extern "C" fn mana_rt_ets_member(ctx: *mut ProcCtx, tab: u64, key: u64) -> u
     let ctx = unsafe { &mut *ctx };
     match TABLES.read().open(ctx, tab, Access::Read) {
         Some(t) => bool_term(t.rows.read().contains_key(&t.key(key))),
+        None => raise_badarg(ctx),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_first(ctx: *mut ProcCtx, tab: u64) -> u64 {
+    step(unsafe { &mut *ctx }, tab, None, false)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_last(ctx: *mut ProcCtx, tab: u64) -> u64 {
+    step(unsafe { &mut *ctx }, tab, None, true)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_next(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
+    step(unsafe { &mut *ctx }, tab, Some(key), false)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_prev(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
+    step(unsafe { &mut *ctx }, tab, Some(key), true)
+}
+
+/// The key after `from`, or the first one. Only an `ordered_set` has a
+/// direction, and only there may `from` be missing from the table.
+fn step(ctx: &mut ProcCtx, tab: u64, from: Option<u64>, back: bool) -> u64 {
+    let tables = TABLES.read();
+    let Some(table) = tables.open(ctx, tab, Access::Read) else {
+        return raise_badarg(ctx);
+    };
+    let ordered = table.kind == ORDERED_SET;
+    let from = from.map(|key| table.key(key));
+    let rows = table.rows.read();
+    if !ordered && from.as_ref().is_some_and(|k| !rows.contains_key(k)) {
+        return raise_badarg(ctx);
+    }
+    let start = from.map_or(Bound::Unbounded, Bound::Excluded);
+    let found = if ordered && back {
+        rows.range((Bound::Unbounded, start)).next_back()
+    } else {
+        rows.range((start, Bound::Unbounded)).next()
+    };
+    found
+        .and_then(|(_, same)| table.key_of(same[0]))
+        .unwrap_or_else(|| atom_intern(b"$end_of_table"))
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_tab2list(ctx: *mut ProcCtx, tab: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let all: Option<Vec<u64>> = TABLES
+        .read()
+        .open(ctx, tab, Access::Read)
+        .map(|t| t.rows.read().values().flatten().copied().collect());
+    match all {
+        Some(rows) => list_of_rows(ctx, &rows),
         None => raise_badarg(ctx),
     }
 }

@@ -152,6 +152,8 @@ pub(crate) fn bif_may_gc(module: &str, name: &str, arity: usize) -> bool {
                 | ("delete_object", 2)
                 | ("match_delete", 2)
                 | ("member", 2)
+                | ("whereis" | "first" | "last", 1)
+                | ("next" | "prev", 2)
         ),
         "persistent_term" => !matches!((name, arity), ("get", 1 | 2) | ("put", 2)),
         _ => is_bif_module(module),

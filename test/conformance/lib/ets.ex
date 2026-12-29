@@ -4,8 +4,11 @@ defmodule Conf.Ets do
   errors for a bad spec. The rows are enough to collect in the middle of a
   select. Then the life of a table: options, names, deletion, the rows of each
   kind of table, atomic inserts, what other processes may do with a table, and
-  what becomes of it when its owner dies. Last, the patterns with a map.
+  what becomes of it when its owner dies. Last, the patterns with a map,
+  whereis, and the walks over a table.
   """
+
+  import Bitwise
 
   def go do
     t = :ets.new(:conf_ets, [:set])
@@ -54,6 +57,7 @@ defmodule Conf.Ets do
     protection()
     owners()
     map_keys()
+    traversal()
     :ok
   end
 
@@ -445,5 +449,70 @@ defmodule Conf.Ets do
     show(:map_delete, fn -> :ets.match_delete(t, {:_, %{_: 1}}) end)
     show(:map_delete, fn -> :ets.match_delete(t, {:_, %{a: 1}}) end)
     show(:map_left, fn -> Enum.sort(:ets.match(t, {:"$1", :_})) end)
+  end
+
+  defp walk(t, start, step), do: Enum.reverse(walk(t, start.(t), step, []))
+  defp walk(_, :"$end_of_table", _, acc), do: acc
+  defp walk(t, key, step, acc), do: walk(t, step.(t, key), step, [key | acc])
+
+  defp traversal do
+    show(:whereis, fn -> :ets.whereis(:conf_ets_unknown) end)
+    show(:whereis, fn -> :ets.whereis("name") end)
+    :ets.new(:conf_ets_where, [:named_table, :private])
+    id = :ets.whereis(:conf_ets_where)
+    show(:whereis, fn -> {is_reference(id), id == :ets.whereis(:conf_ets_where)} end)
+    show(:whereis, fn -> elsewhere(fn -> id == :ets.whereis(:conf_ets_where) end) end)
+    show(:whereis, fn -> :ets.whereis(id) end)
+    show(:whereis, fn -> {:ets.insert(id, {1, 2}), :ets.lookup(:conf_ets_where, 1)} end)
+    show(:whereis, fn -> {:ets.delete(id), :ets.whereis(:conf_ets_where)} end)
+
+    keys = [3, 1.5, :b, 1, "bin", [1, 2], {2, 1}, {9}, :a, 2.0, [], %{a: 1}, 1 <<< 70, -4, 0.0]
+
+    for kind <- [:set, :bag, :duplicate_bag, :ordered_set] do
+      t = :ets.new(:conf_ets_walk, [kind, keypos: 2])
+
+      show(kind, fn ->
+        {:ets.first(t), :ets.last(t), :ets.tab2list(t), try_badarg(fn -> :ets.next(t, 1) end)}
+      end)
+
+      for k <- keys, do: :ets.insert(t, [{:x, k}, {:y, k}])
+      # Only an ordered_set has an order to compare.
+      sort = if kind == :ordered_set, do: & &1, else: &Enum.sort/1
+      show(kind, fn -> sort.(walk(t, &:ets.first/1, &:ets.next/2)) end)
+      show(kind, fn -> sort.(walk(t, &:ets.last/1, &:ets.prev/2)) end)
+      show(kind, fn -> sort.(:ets.tab2list(t)) end)
+      show(kind, fn -> sort.(:ets.match(t, {:_, :"$1"})) end)
+      show(kind, fn -> sort.(:ets.select(t, [{{:"$1", :"$2"}, [], [{{:"$2", :"$1"}}]}])) end)
+      show(kind, fn -> :ets.first(t) == :ets.last(t) end)
+
+      # A key that is not in the table.
+      for k <- [1.0, 2, 1.75, -0.0, :aa, -100, "zzz", {3, 0}] do
+        show(kind, fn -> :ets.next(t, k) end)
+        show(kind, fn -> :ets.prev(t, k) end)
+      end
+
+      for f <- [
+            &:ets.first/1,
+            &:ets.last/1,
+            &:ets.next(&1, 1),
+            &:ets.prev(&1, 1),
+            &:ets.tab2list/1
+          ] do
+        show(:gone, fn -> f.(:conf_ets_where) end)
+      end
+    end
+
+    # 1 and 1.0 are one key, and the last row to come gives the key.
+    t = :ets.new(:conf_ets_same, [:ordered_set])
+    :ets.insert(t, [{1, :int}, {2, :int}, {1.0, :float}])
+    show(:same, fn -> {:ets.first(t), :ets.next(t, 1), :ets.prev(t, 2), :ets.tab2list(t)} end)
+    show(:same, fn -> {:ets.match(t, {1, :"$1"}), :ets.match(t, {1.0, :"$1"})} end)
+    show(:same, fn -> {:ets.insert_new(t, {2.0, :new}), :ets.member(t, 2.0)} end)
+    show(:same, fn -> {:ets.delete(t, 1), :ets.tab2list(t)} end)
+
+    big = :ets.new(:conf_ets_walk, [:ordered_set])
+    for i <- 1..2000, do: :ets.insert(big, {rem(i * 7919, 2000), i})
+    show(:big, fn -> walk(big, &:ets.first/1, &:ets.next/2) == Enum.to_list(0..1999) end)
+    show(:big, fn -> walk(big, &:ets.last/1, &:ets.prev/2) == Enum.to_list(1999..0//-1) end)
   end
 end
