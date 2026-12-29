@@ -151,12 +151,23 @@ const ORDERED_SET: u8 = 1;
 const BAG: u8 = 2;
 const DUPLICATE_BAG: u8 = 3;
 
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Access {
+    None,
+    Read,
+    Write,
+}
+
 /// A row is a tuple that never moves, so it is also a valid result.
 struct Table {
     /// The name of a named table, or the id.
     handle: u64,
     kind: u8,
     keypos: usize,
+    /// None for a table of the runtime.
+    owner: Option<usize>,
+    /// What a process that is not the owner may do.
+    others: Access,
     /// The rows of each key, in insertion order.
     rows: RwLock<BTreeMap<Key, Vec<u64>>>,
 }
@@ -241,7 +252,17 @@ impl Tables {
         self.by_id.get(&self.id(tab))
     }
 
-    fn add(&mut self, name: Option<u64>, options: TableOptions) -> Option<u64> {
+    fn open(&self, ctx: &ProcCtx, tab: u64, access: Access) -> Option<&Table> {
+        self.get(tab)
+            .filter(|t| t.owner == Some(ctx.current) || access <= t.others)
+    }
+
+    fn add(
+        &mut self,
+        name: Option<u64>,
+        owner: Option<usize>,
+        options: TableOptions,
+    ) -> Option<u64> {
         if name.is_some_and(|name| self.ids.contains_key(&name)) {
             return None;
         }
@@ -256,6 +277,8 @@ impl Tables {
                 handle,
                 kind: options.kind,
                 keypos: options.keypos,
+                owner,
+                others: options.others,
                 rows: RwLock::new(BTreeMap::new()),
             },
         );
@@ -278,6 +301,7 @@ struct TableOptions {
     kind: u8,
     named: bool,
     keypos: usize,
+    others: Access,
 }
 
 impl Default for TableOptions {
@@ -286,6 +310,7 @@ impl Default for TableOptions {
             kind: SET,
             named: false,
             keypos: 1,
+            others: Access::Read,
         }
     }
 }
@@ -301,7 +326,10 @@ fn parse_table_options(opts: u64) -> Option<TableOptions> {
                 b"bag" => out.kind = BAG,
                 b"duplicate_bag" => out.kind = DUPLICATE_BAG,
                 b"named_table" => out.named = true,
-                b"public" | b"protected" | b"private" | b"compressed" => {}
+                b"public" => out.others = Access::Write,
+                b"protected" => out.others = Access::Read,
+                b"private" => out.others = Access::None,
+                b"compressed" => {}
                 _ => return None,
             }
             continue;
@@ -362,7 +390,8 @@ fn bool_term(v: bool) -> u64 {
 pub extern "C" fn mana_rt_ets_new(ctx: *mut ProcCtx, name: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let options = parse_table_options(opts).filter(|_| name & TAG_MASK == TAG_ATOM);
-    let handle = options.and_then(|o| TABLES.write().add(o.named.then_some(name), o));
+    let owner = Some(ctx.current);
+    let handle = options.and_then(|o| TABLES.write().add(o.named.then_some(name), owner, o));
     handle.unwrap_or_else(|| raise_badarg(ctx))
 }
 
@@ -370,7 +399,11 @@ pub extern "C" fn mana_rt_ets_new(ctx: *mut ProcCtx, name: u64, opts: u64) -> u6
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_drop(ctx: *mut ProcCtx, tab: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let table = TABLES.write().remove(tab);
+    let table = {
+        let mut tables = TABLES.write();
+        let allowed = tables.open(ctx, tab, Access::Write).is_some();
+        allowed.then(|| tables.remove(tab))
+    };
     match table {
         Some(_) => known().true_a,
         None => raise_badarg(ctx),
@@ -395,14 +428,19 @@ pub extern "C" fn mana_rt_ets_insert(ctx: *mut ProcCtx, tab: u64, obj: u64, new:
     let ctx = unsafe { &mut *ctx };
     let objs = list_elems(obj).unwrap_or_else(|| vec![obj]);
     let tables = TABLES.read();
-    let done = tables.get(tab).and_then(|t| t.insert(&objs, new != 0));
+    let done = tables
+        .open(ctx, tab, Access::Write)
+        .and_then(|t| t.insert(&objs, new != 0));
     done.map_or_else(|| raise_badarg(ctx), bool_term)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_lookup(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let found = TABLES.read().get(tab).map(|t| t.lookup(key));
+    let found = TABLES
+        .read()
+        .open(ctx, tab, Access::Read)
+        .map(|t| t.lookup(key));
     match found {
         Some(rows) => list_of_rows(ctx, &rows),
         None => raise_badarg(ctx),
@@ -442,7 +480,7 @@ pub extern "C" fn mana_rt_ets_lookup_element4(
 fn lookup_element(ctx: &mut ProcCtx, tab: u64, key: u64, pos: u64) -> Option<Option<u64>> {
     let (rows, is_bag) = {
         let tables = TABLES.read();
-        let table = tables.get(tab)?;
+        let table = tables.open(ctx, tab, Access::Read)?;
         (table.lookup(key), table.is_bag())
     };
     if pos & TAG_MASK != TAG_SMALL {
@@ -461,9 +499,10 @@ fn lookup_element(ctx: &mut ProcCtx, tab: u64, key: u64, pos: u64) -> Option<Opt
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_member(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    match TABLES.read().get(tab) {
+    let ctx = unsafe { &mut *ctx };
+    match TABLES.read().open(ctx, tab, Access::Read) {
         Some(t) => bool_term(t.rows.read().contains_key(&t.key(key))),
-        None => raise_badarg(unsafe { &mut *ctx }),
+        None => raise_badarg(ctx),
     }
 }
 
@@ -472,7 +511,7 @@ pub extern "C" fn mana_rt_ets_take(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64
     let ctx = unsafe { &mut *ctx };
     let taken = TABLES
         .read()
-        .get(tab)
+        .open(ctx, tab, Access::Write)
         .map(|t| t.rows.write().remove(&t.key(key)).unwrap_or_default());
     match taken {
         Some(rows) => list_of_rows(ctx, &rows),
@@ -483,21 +522,25 @@ pub extern "C" fn mana_rt_ets_take(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64
 /// `ets:delete/2`
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_delete(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    match TABLES.read().get(tab) {
+    let ctx = unsafe { &mut *ctx };
+    match TABLES.read().open(ctx, tab, Access::Write) {
         Some(t) => {
             t.rows.write().remove(&t.key(key));
             known().true_a
         }
-        None => raise_badarg(unsafe { &mut *ctx }),
+        None => raise_badarg(ctx),
     }
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_delete_object(ctx: *mut ProcCtx, tab: u64, obj: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
     let tables = TABLES.read();
-    let target = tables.get(tab).and_then(|t| Some((t, t.key_of(obj)?)));
+    let target = tables
+        .open(ctx, tab, Access::Write)
+        .and_then(|t| Some((t, t.key_of(obj)?)));
     let Some((table, key)) = target else {
-        return raise_badarg(unsafe { &mut *ctx });
+        return raise_badarg(ctx);
     };
     let key = table.key(key);
     let mut rows = table.rows.write();
@@ -516,7 +559,7 @@ pub extern "C" fn mana_rt_ets_match(ctx: *mut ProcCtx, tab: u64, pattern: u64) -
     let mut matches: Vec<Vec<(i64, u64)>> = Vec::new();
     {
         let tables = TABLES.read();
-        let Some(table) = tables.get(tab) else {
+        let Some(table) = tables.open(ctx, tab, Access::Read) else {
             return raise_badarg(ctx);
         };
         for &row in table.rows.read().values().flatten() {
@@ -543,12 +586,13 @@ pub extern "C" fn mana_rt_ets_match(ctx: *mut ProcCtx, tab: u64, pattern: u64) -
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_match_delete(ctx: *mut ProcCtx, tab: u64, pattern: u64) -> u64 {
-    match TABLES.read().get(tab) {
+    let ctx = unsafe { &mut *ctx };
+    match TABLES.read().open(ctx, tab, Access::Write) {
         Some(t) => {
             t.remove(|row| ets_match_term(pattern, row, &mut Vec::new()));
             known().true_a
         }
-        None => raise_badarg(unsafe { &mut *ctx }),
+        None => raise_badarg(ctx),
     }
 }
 
@@ -838,7 +882,7 @@ pub extern "C" fn mana_rt_ets_select_count(ctx: *mut ProcCtx, tab: u64, spec: u6
     let mut roots = Roots::new(unsafe { &mut *ctx });
     let clauses = parse_match_spec(&mut roots, spec);
     let tables = TABLES.read();
-    let (Some(table), Ok(clauses)) = (tables.get(tab), clauses) else {
+    let (Some(table), Ok(clauses)) = (tables.open(roots.ctx, tab, Access::Read), clauses) else {
         return raise_badarg(roots.ctx);
     };
     let rows = table.rows.read();
@@ -854,7 +898,7 @@ pub extern "C" fn mana_rt_ets_select_delete(ctx: *mut ProcCtx, tab: u64, spec: u
     let mut roots = Roots::new(unsafe { &mut *ctx });
     let clauses = parse_match_spec(&mut roots, spec);
     let tables = TABLES.read();
-    let (Some(table), Ok(clauses)) = (tables.get(tab), clauses) else {
+    let (Some(table), Ok(clauses)) = (tables.open(roots.ctx, tab, Access::Write), clauses) else {
         return raise_badarg(roots.ctx);
     };
     let n = table.remove(|row| row_selected(&roots, &clauses, row));
@@ -870,7 +914,7 @@ pub extern "C" fn mana_rt_ets_select(ctx: *mut ProcCtx, tab: u64, spec: u64) -> 
     let mut hits = Vec::new();
     {
         let tables = TABLES.read();
-        let Some(table) = tables.get(tab) else {
+        let Some(table) = tables.open(roots.ctx, tab, Access::Read) else {
             return raise_badarg(roots.ctx);
         };
         for &row in table.rows.read().values().flatten() {
@@ -907,7 +951,11 @@ pub extern "C" fn mana_rt_seed_uri_defaults(ctx: *mut ProcCtx) {
         (b"wss", 443),
     ];
     let tab = atom_intern(b"elixir_config");
-    TABLES.write().add(Some(tab), TableOptions::default());
+    let options = TableOptions {
+        others: Access::Write,
+        ..Default::default()
+    };
+    TABLES.write().add(Some(tab), None, options);
     for &(scheme, port) in defaults {
         let scheme = bytes_to_new_bin(ctx, scheme);
         let key = [(2 << 8) | KIND_TUPLE, uri, scheme];

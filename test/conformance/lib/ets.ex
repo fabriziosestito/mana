@@ -3,7 +3,7 @@ defmodule Conf.Ets do
   ets match specs: repeated variables, every form of result term, and the
   errors for a bad spec. The rows are enough to collect in the middle of a
   select. Then the life of a table: options, names, deletion, the rows of each
-  kind of table, and atomic inserts.
+  kind of table, atomic inserts, and what other processes may do with a table.
   """
 
   def go do
@@ -50,6 +50,7 @@ defmodule Conf.Ets do
     options()
     unknown_tables()
     Enum.each([:set, :ordered_set, :bag, :duplicate_bag], &rows/1)
+    protection()
     :ok
   end
 
@@ -210,5 +211,81 @@ defmodule Conf.Ets do
       [{{1, :_, :_}, [], [:one]}, {{:"$1", :_, :_}, [], [:"$1"]}],
       :bad
     ]
+  end
+
+  # Runs `f` in a new process and returns its result.
+  defp elsewhere(f) do
+    me = self()
+    spawn(fn -> send(me, {:elsewhere, try_badarg(f)}) end)
+
+    receive do
+      {:elsewhere, result} -> result
+    end
+  end
+
+  defp protection do
+    for access <- [[], [:protected], [:private], [:public], [:public, :private]] do
+      t = :ets.new(:conf_ets_access, access)
+      :ets.insert(t, [{1, :a}, {2, :b}])
+
+      for f <- [
+            &:ets.lookup(&1, 1),
+            &:ets.lookup_element(&1, 1, 2),
+            &:ets.lookup_element(&1, 9, 2, :default),
+            &:ets.member(&1, 1),
+            &:ets.match(&1, {1, :"$1"}),
+            &:ets.select(&1, [{{1, :"$1"}, [], [:"$1"]}]),
+            &:ets.select_count(&1, [{:_, [], [true]}]),
+            &(:ets.info(&1) == :undefined),
+            &:ets.insert(&1, []),
+            &:ets.insert(&1, {3, :c}),
+            &:ets.insert_new(&1, {4, :d}),
+            &:ets.take(&1, 1),
+            &:ets.delete(&1, 2),
+            &:ets.delete_object(&1, {3, :c}),
+            &:ets.match_delete(&1, {5, :_}),
+            &:ets.select_delete(&1, [{{4, :_}, [], [true]}]),
+            &:ets.delete/1
+          ] do
+        :erlang.display({access, elsewhere(fn -> f.(t) end)})
+      end
+
+      :erlang.display({access, try_badarg(fn -> Enum.sort(:ets.lookup(t, 1)) end)})
+    end
+
+    concurrent_access()
+  end
+
+  defp concurrent_access do
+    t = :ets.new(:conf_ets_shared, [:public])
+    bag = :ets.new(:conf_ets_shared, [:public, :bag])
+    me = self()
+
+    pids =
+      for p <- 1..8 do
+        spawn(fn ->
+          won =
+            Enum.count(1..300, fn i ->
+              true = :ets.insert(t, {{p, i}, "row #{i}", [p | i]})
+              [{_, _, [^p | ^i]}] = :ets.lookup(t, {p, i})
+              true = :ets.insert(bag, [{:all, {p, i}}, {i, p}])
+              if rem(i, 3) == 0, do: :ets.delete(t, {p, i})
+              :ets.insert_new(t, {{:first, i}, p})
+            end)
+
+          send(me, {:done, self(), won})
+        end)
+      end
+
+    won =
+      for pid <- pids do
+        receive do
+          {:done, ^pid, won} -> won
+        end
+      end
+
+    :erlang.display({:won, Enum.sum(won)})
+    :erlang.display({:left, :ets.select_count(t, [{{{:"$1", :"$2"}, :_, :_}, [], [true]}])})
+    :erlang.display({:bag, length(:ets.lookup(bag, :all)), Enum.sort(:ets.lookup(bag, 7))})
   end
 end
