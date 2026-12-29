@@ -244,13 +244,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if let Some((args, caller)) = args {
             let callee = self.rt_fn("mana_rt_note_error_args", || {
                 let mut params = vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
-                params.resize(5, BasicMetadataTypeEnum::IntType(self.i64t));
+                params.resize(6, BasicMetadataTypeEnum::IntType(self.i64t));
                 self.ctx.void_type().fn_type(&params, false)
             });
             let module = self.atom_term(&self.module_name)?;
             let function = self.atom_term(&caller.name)?;
+            let arity = self
+                .i64t
+                .const_int(((caller.arity as u64) << 3) | TAG_SMALL, false);
             let mut argv: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
-            argv.extend([reason, module, function, args?].map(BasicMetadataValueEnum::from));
+            argv.extend([reason, module, function, args?, arity].map(BasicMetadataValueEnum::from));
             self.builder.build_call(callee, &argv, "").map_err(be)?;
         }
         self.emit_raise(f, class, reason)

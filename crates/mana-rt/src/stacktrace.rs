@@ -17,7 +17,8 @@ pub(crate) struct ErrorSite {
 
 #[derive(Clone, Copy)]
 enum SiteArgs {
-    List(u64),
+    /// A list, or the arity if the arguments are not known.
+    Term(u64),
     Terms([u64; 3], usize),
 }
 
@@ -33,7 +34,9 @@ pub(crate) fn note_error_site(ctx: &mut ProcCtx, module: &str, function: &str, a
     });
 }
 
-/// Notes the call of `erlang:error/2` with `reason` and `args`.
+/// Notes the call of `erlang:error/2` with `reason` and `args` in a function of
+/// `arity`. The atom `none` or any other term that is not a list means that there
+/// are no arguments.
 #[no_mangle]
 pub extern "C" fn mana_rt_note_error_args(
     ctx: *mut ProcCtx,
@@ -41,14 +44,16 @@ pub extern "C" fn mana_rt_note_error_args(
     module: u64,
     function: u64,
     args: u64,
+    arity: u64,
 ) {
     let ctx = unsafe { &mut *ctx };
+    let is_list = args == NIL || args & TAG_MASK == TAG_CONS;
     // An immediate does not tell one error from another.
     ctx.error_site = (!is_immediate(reason)).then_some(ErrorSite {
         reason,
         module,
         function,
-        args: SiteArgs::List(args),
+        args: SiteArgs::Term(if is_list { args } else { arity }),
     });
 }
 
@@ -68,7 +73,7 @@ pub extern "C" fn mana_rt_build_stacktrace(ctx: *mut ProcCtx) -> u64 {
         return NIL;
     };
     let args = match site.args {
-        SiteArgs::List(list) => promote_term(ctx, list),
+        SiteArgs::Term(args) => promote_term(ctx, args),
         SiteArgs::Terms(terms, len) => {
             let terms: Vec<Promoted> = terms[..len].iter().map(|&t| promote_term(ctx, t)).collect();
             shared_list(ctx, &terms)
