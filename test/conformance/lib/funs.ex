@@ -28,6 +28,13 @@ defmodule Conf.Funs do
 
     :erlang.display(pick.({:a, 7}))
     :erlang.display(pick.({:b, 7}))
+    unicode_names(1)
+  end
+
+  defp unicode_names(été) do
+    naïve = été + 1
+    日本 = fn λ -> λ + naïve end
+    :erlang.display(日本.(été))
   end
 
   defp triple(x), do: x * 3

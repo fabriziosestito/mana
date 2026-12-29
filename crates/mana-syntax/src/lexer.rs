@@ -228,22 +228,22 @@ impl<'a> Lexer<'a> {
                 self.pos -= 1;
                 Ok(Tok::Var(self.lex_name()))
             }
-            other => Err(format!(
-                "line {}: unexpected character '{}'",
-                self.line, other as char
-            )),
+            other => match self.rest_of_char(other) {
+                c if c.is_alphabetic() => Ok(Tok::Var(format!("{c}{}", self.lex_name()))),
+                c => Err(format!("line {}: unexpected character '{c}'", self.line)),
+            },
         }
     }
 
     fn lex_name(&mut self) -> String {
         let start = self.pos;
-        while let Some(c) = self.peek() {
-            // Variable names that Elixir generates contain '?' and '!'.
-            if c.is_ascii_alphanumeric() || c == b'_' || c == b'@' || c == b'?' || c == b'!' {
-                self.bump();
-            } else {
-                break;
-            }
+        // Variable names that Elixir generates contain '?', '!', and any
+        // character that an identifier can have. No other token starts with
+        // a character outside ASCII.
+        while self.peek().is_some_and(|c| {
+            !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'?' | b'!')
+        }) {
+            self.bump();
         }
         String::from_utf8_lossy(&self.src[start..self.pos]).into_owned()
     }
@@ -406,5 +406,31 @@ pub fn tokenize(src: &str) -> LexResult<Vec<(Tok, usize)>> {
         if done {
             return Ok(out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexes_variables_outside_ascii() {
+        let toks: Vec<Tok> = tokenize("_Élan Äß_é1 Ünused _日本@1")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        let var = |v: &str| Tok::Var(v.into());
+        assert_eq!(
+            toks,
+            [
+                var("_Élan"),
+                var("Äß_é1"),
+                var("Ünused"),
+                var("_日本@1"),
+                Tok::Eof
+            ]
+        );
+        assert!(tokenize("×").is_err());
     }
 }
