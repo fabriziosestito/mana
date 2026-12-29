@@ -344,12 +344,9 @@ pub extern "C" fn mana_rt_monitor3(ctx: *mut ProcCtx, kind: u64, item: u64, opts
     }
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_demonitor(ctx: *mut ProcCtx, r: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if r & 0xF != REF_TAG4 {
-        return 0;
-    }
+/// Returns whether the monitor was active. If not, its 'DOWN' message can be in
+/// the mailbox.
+fn remove_monitor(ctx: &mut ProcCtx, r: u64) -> bool {
     drop_alias(r, true);
     let ref_id = r >> 4;
     let me = ctx.current;
@@ -365,16 +362,14 @@ pub extern "C" fn mana_rt_demonitor(ctx: *mut ProcCtx, r: u64) -> u64 {
         ls.monitoring.retain(|&(rid, _)| rid != ref_id);
         t
     };
-    if let Some(t) = target {
-        if let Some(cell) = proc_ref(ctx.global, t) {
-            unsafe { proc_mut(cell) }
-                .lstate
-                .lock()
-                .monitors_on_me
-                .retain(|w| w.ref_id != ref_id);
-        }
+    if let Some(cell) = target.and_then(|t| proc_ref(ctx.global, t)) {
+        unsafe { proc_mut(cell) }
+            .lstate
+            .lock()
+            .monitors_on_me
+            .retain(|w| w.ref_id != ref_id);
     }
-    1
+    target.is_some()
 }
 
 pub(crate) struct Alias {
@@ -507,30 +502,44 @@ impl SpawnOpts {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_demonitor_flush(ctx: *mut ProcCtx, r: u64) -> u64 {
-    let res = mana_rt_demonitor(ctx, r);
+pub extern "C" fn mana_rt_demonitor(ctx: *mut ProcCtx, r: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    if res == 0 {
-        return 0;
+    let (mut flush, mut info) = (false, false);
+    let mut cur = opts;
+    while cur & TAG_MASK == TAG_CONS {
+        let p = (cur & !TAG_MASK) as *const u64;
+        let opt = unsafe { *p };
+        match (opt & TAG_MASK == TAG_ATOM).then(|| atom_bytes(opt)) {
+            Some(b"flush") => flush = true,
+            Some(b"info") => info = true,
+            _ => return raise_badarg(ctx),
+        }
+        cur = unsafe { *p.add(1) };
     }
-    let me = ctx.current;
-    let cell = proc_ref(ctx.global, me).unwrap();
-    let p = unsafe { proc_mut(cell) };
-    while let Some(m) = p.ingress.pop() {
-        p.private.push_back(m);
+    if cur != NIL || r & 0xF != REF_TAG4 {
+        return raise_badarg(ctx);
     }
+    let active = remove_monitor(ctx, r);
+    if flush && !active {
+        flush_down(cur_proc(ctx), r);
+    }
+    if active || !info {
+        known().true_a
+    } else {
+        known().false_a
+    }
+}
+
+fn flush_down(p: &mut Process, r: u64) {
+    drain_ingress(p);
     let is_down_for = |msg: u64| -> bool {
         if msg & TAG_MASK != TAG_BOXED || msg == 0 {
             return false;
         }
         let tp = msg as *const u64;
         let h = unsafe { *tp };
-        h & 0xff == KIND_TUPLE
-            && h >> 8 == 5
-            && unsafe { *tp.add(1) } == known().down_up
-            && unsafe { *tp.add(2) } == r
+        h & 0xff == KIND_TUPLE && h >> 8 == 5 && unsafe { *tp.add(2) } == r
     };
-    let before = p.private.len();
     let mut removed_before_cursor = 0;
     let cursor = p.cursor;
     let mut i = 0;
@@ -543,11 +552,6 @@ pub extern "C" fn mana_rt_demonitor_flush(ctx: *mut ProcCtx, r: u64) -> u64 {
         keep
     });
     p.cursor -= removed_before_cursor;
-    if p.private.len() != before {
-        2
-    } else {
-        1
-    }
 }
 
 #[no_mangle]

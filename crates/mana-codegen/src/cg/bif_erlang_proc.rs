@@ -104,15 +104,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("demonitor", 1) => {
-                self.builder
+            ("demonitor", 1 | 2) => {
+                let opts = argv.get(1).copied().unwrap_or(self.nil());
+                let call = self
+                    .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_demonitor"),
-                        &[self.ctx_val().into(), argv[0].into()],
-                        "",
+                        self.rt_ptt_i64("mana_rt_demonitor"),
+                        &[self.ctx_val().into(), argv[0].into(), opts.into()],
+                        "demon",
                     )
                     .map_err(be)?;
-                self.atom_term("true")
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
             }
             ("spawn_link", 1) | ("spawn_monitor", 1) => {
                 let fname = if name == "spawn_link" {
@@ -424,18 +427,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .map_err(be)?;
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
-            }
-            ("demonitor", 2) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_pt_i64("mana_rt_demonitor_flush"),
-                        &[self.ctx_val().into(), argv[0].into()],
-                        "demon2",
-                    )
-                    .map_err(be)?;
-                let _ = call_result(call)?;
-                self.atom_term("true")
             }
             ("process_info", 2) => {
                 let call = self

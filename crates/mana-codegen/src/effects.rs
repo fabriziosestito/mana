@@ -78,6 +78,8 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("function_exported", 3)
             | ("monitor", 2)
             | ("monitor", 3)
+            | ("demonitor", 1)
+            | ("demonitor", 2)
             | ("system_info", 1)
             | ("statistics", 1)
             | ("is_process_alive", 1)

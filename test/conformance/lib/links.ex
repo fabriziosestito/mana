@@ -48,6 +48,8 @@ defmodule Conf.Links do
       50 -> :erlang.display(:demonitor_ok)
     end
 
+    demonitor_options()
+
     # exit/2 with kill: the target cannot trap it, and the reason becomes killed.
     {victim, vref} = :erlang.spawn_monitor(fn -> waiter() end)
     :erlang.exit(victim, :kill)
@@ -97,6 +99,44 @@ defmodule Conf.Links do
     # its signals, and a process that spawns with a link never reports noproc.
     :erlang.process_flag(:trap_exit, true)
     :erlang.display({:bad_reasons, short_lived(1000, 0)})
+  end
+
+  # Each option list runs on a live monitor, and on one whose DOWN message is in
+  # the mailbox.
+  defp demonitor_options do
+    for opts <- [[], [:info], [:flush], [:flush, :info], [:info, :flush]] do
+      {pid, ref} = :erlang.spawn_monitor(fn -> receive do: (:go -> :ok) end)
+      :erlang.display({opts, :live, :erlang.demonitor(ref, opts), down?(ref)})
+      send(pid, :go)
+
+      {_pid, ref} = :erlang.spawn_monitor(fn -> :ok end)
+      wait_dead()
+      send(self(), :other)
+      :erlang.display({opts, :down, :erlang.demonitor(ref, opts), down?(ref)})
+      :erlang.display({:again, :erlang.demonitor(ref, opts)})
+      receive do: (:other -> :ok)
+    end
+
+    ref = :erlang.make_ref()
+
+    for args <- [[ref, [:nope]], [ref, [:info | :flush]], [ref, :info], [:not_a_ref, []], [:not_a_ref]] do
+      result =
+        try do
+          :erlang.apply(:erlang, :demonitor, args)
+        catch
+          class, reason -> {class, reason}
+        end
+
+      :erlang.display(result)
+    end
+  end
+
+  defp down?(ref) do
+    receive do
+      {:DOWN, ^ref, _, _, _} -> true
+    after
+      0 -> false
+    end
   end
 
   defp short_lived(0, bad), do: bad
