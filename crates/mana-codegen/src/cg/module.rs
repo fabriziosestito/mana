@@ -235,8 +235,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     &[(1_000_000_000u64 << 3) | TAG_SMALL],
                 ),
                 ("os", "unsetenv", 1) => ("mana_rt_os_putenv", 0, &[0]),
-                // TODO(bitstring): Float.round/ceil/floor decompose IEEE
-                // bits with sub-byte segments.
+                // TODO(bitstring): these functions decompose the bits of a
+                // float with sub-byte segments.
+                ("Elixir.Float", "ratio", 1) => ("mana_rt_float_ratio", 0, &[]),
                 ("Elixir.Float", "round", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_ROUND]),
                 ("Elixir.Float", "ceil", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_CEIL]),
                 ("Elixir.Float", "floor", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_FLOOR]),
