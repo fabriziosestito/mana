@@ -25,15 +25,32 @@ impl ObjCache {
         }) {
             if age.as_secs() > 3600 {
                 let _ = filetime_touch(&p);
+                let _ = filetime_touch(&p.with_extension("warn"));
             }
         }
         Some(p)
     }
 
-    pub(crate) fn put(&self, key: &blake3::Hash, obj: &Path) -> CgResult<PathBuf> {
+    pub(crate) fn warnings(&self, key: &blake3::Hash) -> Vec<String> {
+        std::fs::read_to_string(self.path_for(key).with_extension("warn"))
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// The warnings of the compile are stored too, so that a hit repeats them.
+    pub(crate) fn put(
+        &self,
+        key: &blake3::Hash,
+        obj: &Path,
+        warnings: &[String],
+    ) -> CgResult<PathBuf> {
         let dst = self.path_for(key);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("cache dir: {}", e))?;
+        }
+        if !warnings.is_empty() {
+            std::fs::write(dst.with_extension("warn"), warnings.join("\n"))
+                .map_err(|e| format!("cache write: {}", e))?;
         }
         let tmp = dst.with_extension(format!("o.tmp-{}", std::process::id()));
         std::fs::copy(obj, &tmp).map_err(|e| format!("cache write: {}", e))?;
@@ -137,7 +154,7 @@ pub fn compile_program(
     let t = std::time::Instant::now();
     let Reach {
         funs: reachable,
-        missing_modules: missing_mods,
+        missing: missing_mods,
         dyn_natives,
     } = reachable_funs(
         units,
@@ -219,6 +236,7 @@ pub fn compile_program(
                     if let (Some(c), Some(key)) = (cache, key.as_ref()) {
                         if let Some(cached) = c.get(key) {
                             hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            print_warnings(&c.warnings(key));
                             return Ok(Some(cached));
                         }
                     }
@@ -242,12 +260,19 @@ pub fn compile_program(
                     };
                     let context = Context::create();
                     let cg = Cg::new(&context, &m.name, &gc_set, &raise_set);
-                    *cg.missing_modules.borrow_mut() = missing_mods.clone();
+                    *cg.missing.borrow_mut() = missing_mods.clone();
                     cg.is_entry_module.set(entry_here.is_some());
                     cg.compile(m, include, entry_here)?;
                     if entry_here.is_some() {
                         cg.export_natives(&dyn_natives)?;
                     }
+                    let warnings: Vec<String> = cg
+                        .warnings
+                        .take()
+                        .iter()
+                        .map(|w| w.replace('\n', " "))
+                        .collect();
+                    print_warnings(&warnings);
                     if dump_ir {
                         eprintln!("{}", cg.module.print_to_string().to_string());
                     }
@@ -265,7 +290,7 @@ pub fn compile_program(
                         eprintln!("manac: cache miss: {}", m.name);
                     }
                     if let (Some(c), Some(key)) = (cache, key.as_ref()) {
-                        return Ok(Some(c.put(key, &obj)?));
+                        return Ok(Some(c.put(key, &obj, &warnings)?));
                     }
                     Ok(Some(obj))
                 })
@@ -294,6 +319,12 @@ pub fn compile_program(
             misses,
         },
     ))
+}
+
+fn print_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("manac: warning: {}", w);
+    }
 }
 
 pub(crate) fn action_key(
@@ -390,7 +421,14 @@ pub(crate) fn action_key(
     }
     let mut missing_hit: Vec<&String> = missing
         .iter()
-        .filter(|mm| dep_lines.iter().any(|d| d.starts_with(&format!("{}:", mm))))
+        .filter(|mm| {
+            // A module, or `Module:Function/Arity`.
+            let used = |d: &String| {
+                d.strip_prefix(mm.as_str())
+                    .is_some_and(|rest| rest.starts_with([':', ' ']))
+            };
+            dep_lines.iter().any(used)
+        })
         .collect();
     missing_hit.sort();
     h.update(b"missing\0");

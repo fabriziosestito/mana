@@ -839,7 +839,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         name: &str,
         args: &[IntValue<'ctx>],
     ) -> CgResult<IntValue<'ctx>> {
-        if self.missing_modules.borrow().contains(module) {
+        if self.is_missing(module, name, args.len()) {
             return self.emit_missing_call_abort(f, module, name, args.len());
         }
         let callee = self.remote_fn(module, name, args.len());

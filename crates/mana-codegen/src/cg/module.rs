@@ -42,10 +42,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 continue;
             }
             if let Err(e) = self.compile_fn(fname, fun) {
-                eprintln!(
-                    "manac: warning: {}:{}/{} stubbed (unsupported: {})",
+                self.warn(format!(
+                    "{}:{}/{} stubbed (unsupported: {})",
                     self.module_name, fname.name, fname.arity, e
-                );
+                ));
                 let msg = format!("{}:{}/{}: {}", self.module_name, fname.name, fname.arity, e);
                 let fv = self.fns.borrow()[fname];
                 self.emit_unsupported_stub(fv, &msg)?;
@@ -117,6 +117,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
+    /// The module, or only this function of it, is not in the program.
+    pub(crate) fn is_missing(&self, module: &str, name: &str, arity: usize) -> bool {
+        let missing = self.missing.borrow();
+        missing.contains(module) || missing.contains(&format!("{module}:{name}/{arity}"))
+    }
+
     pub(crate) fn emit_missing_call_abort(
         &self,
         f: FunctionValue<'ctx>,
@@ -125,7 +131,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         arity: usize,
     ) -> CgResult<IntValue<'ctx>> {
         let call = format!("{module}:{name}/{arity}");
-        self.emit_call_abort(f, &format!("call into missing module {call}"))
+        self.emit_call_abort(f, &format!("call of missing function {call}"))
     }
 
     /// Aborts when the call is reached, and lets the rest of the function
@@ -372,6 +378,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok((yield_bb, cont))
     }
 
+    pub(crate) fn warn(&self, msg: String) {
+        self.warnings.borrow_mut().push(msg);
+    }
+
     pub(crate) fn drain_lifts(&self) -> CgResult<()> {
         loop {
             // A `while let` scrutinee holds the RefMut across the body, and
@@ -380,10 +390,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let Some(l) = next else { break };
             let f = self.lifted.borrow()[l.f_index];
             if let Err(e) = self.compile_lift(f, &l) {
-                eprintln!(
-                    "manac: warning: {} lifted fun stubbed (unsupported: {})",
+                self.warn(format!(
+                    "{} lifted fun stubbed (unsupported: {})",
                     self.module_name, e
-                );
+                ));
                 let msg = format!("{}: anonymous fun: {}", self.module_name, e);
                 self.emit_unsupported_stub(f, &msg)?;
             }

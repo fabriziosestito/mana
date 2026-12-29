@@ -166,7 +166,8 @@ pub(crate) struct Cg<'ctx, 'p> {
     pub(crate) eternal_alloc: Cell<bool>,
     pub(crate) static_bytes_count: Cell<usize>,
     pub(crate) exports: RefCell<Vec<(FunName, FunctionValue<'ctx>)>>,
-    pub(crate) missing_modules: RefCell<HashSet<String>>,
+    pub(crate) missing: RefCell<HashSet<String>>,
+    pub(crate) warnings: RefCell<Vec<String>>,
     /// The export table entries of the native functions: the function, its C
     /// wrapper, and its fun code.
     pub(crate) native_exports:
@@ -311,7 +312,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             eternal_alloc: Cell::new(false),
             static_bytes_count: Cell::new(0),
             exports: RefCell::new(Vec::new()),
-            missing_modules: RefCell::new(HashSet::new()),
+            missing: RefCell::new(HashSet::new()),
+            warnings: RefCell::new(Vec::new()),
             native_exports: RefCell::new(Vec::new()),
             behaviours: RefCell::new(Vec::new()),
             is_entry_module: Cell::new(false),

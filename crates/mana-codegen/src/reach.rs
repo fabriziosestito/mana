@@ -46,7 +46,8 @@ pub(crate) enum Edge {
 
 pub(crate) struct Reach {
     pub funs: HashSet<(String, FunName)>,
-    pub missing_modules: HashSet<String>,
+    /// Modules, and functions as `Module:Function/Arity`.
+    pub missing: HashSet<String>,
     /// Native functions that a dynamic call can name. They need an entry in the
     /// export table.
     pub dyn_natives: BTreeSet<(String, FunName)>,
@@ -111,6 +112,8 @@ pub(crate) fn reachable_funs(
     // TODO(behaviour-seeding): write that rule.
     let mut mentioned: BTreeSet<String> = BTreeSet::new();
     let mut missing_dyn: BTreeSet<String> = BTreeSet::new();
+    let mut missing_funs: std::collections::BTreeMap<String, (String, FunName)> =
+        std::collections::BTreeMap::new();
     let mut missing_modules: std::collections::BTreeMap<String, (String, FunName)> =
         Default::default();
     let mut mentioned_dyn: BTreeSet<String> = BTreeSet::new();
@@ -314,10 +317,9 @@ pub(crate) fn reachable_funs(
             if defs.contains_key(&(tmod.as_str(), &tfun)) {
                 work.push((tmod, tfun));
             } else if have_module.contains(tmod.as_str()) {
-                return Err(format!(
-                    "function {}:{}/{} (required by {}:{}/{}) is not defined",
-                    tmod, tfun.name, tfun.arity, module, fname.name, fname.arity
-                ));
+                missing_funs
+                    .entry(format!("{}:{}/{}", tmod, tfun.name, tfun.arity))
+                    .or_insert_with(|| (module.clone(), fname.clone()));
             } else if let Some(parse_err) = poisoned.get(&tmod) {
                 return Err(format!(
                     "module '{}' (required by {}:{}/{}) failed to parse: {}",
@@ -408,7 +410,17 @@ pub(crate) fn reachable_funs(
             }
         }
     }
-    let missing_set: HashSet<String> = missing_modules.keys().cloned().collect();
+    for (f, (rm, rf)) in &missing_funs {
+        eprintln!(
+            "manac: warning: function {} (required by {}:{}/{}) is not defined",
+            f, rm, rf.name, rf.arity
+        );
+    }
+    let missing_set: HashSet<String> = missing_modules
+        .keys()
+        .chain(missing_funs.keys())
+        .cloned()
+        .collect();
     if std::env::var("MANA_DEBUG_SEED").is_ok() {
         eprintln!(
             "manac: seed debug: mentioned={} pairs={} seeded={} to_string1={} chars_int_seeded={}",
@@ -423,7 +435,7 @@ pub(crate) fn reachable_funs(
     }
     Ok(Reach {
         funs: seen,
-        missing_modules: missing_set,
+        missing: missing_set,
         dyn_natives,
     })
 }

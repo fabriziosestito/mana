@@ -461,14 +461,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if module.is_some()
             && !is_bif(target_mod, &fname.name, fname.arity)
-            && self.missing_modules.borrow().contains(target_mod)
+            && self.is_missing(target_mod, &fname.name, fname.arity)
         {
             let shim = self.declare_compiled(&sym, fname.arity + 1);
             shim.set_linkage(Linkage::LinkOnceODR);
             let saved_bb = self.builder.get_insert_block();
             let msg = format!(
-                "fun {}:{}/{}: module '{}' is not compiled",
-                target_mod, fname.name, fname.arity, target_mod
+                "fun {}:{}/{} is not compiled",
+                target_mod, fname.name, fname.arity
             );
             self.emit_unsupported_stub(shim, &msg)?;
             if let Some(bb) = saved_bb {
@@ -526,7 +526,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.frame_skip.set(saved_skip);
             if let Err(e) = r {
                 let msg = format!("fun {}:{}/{}: {}", target_mod, fname.name, fname.arity, e);
-                eprintln!("manac: warning: {} stubbed", msg);
+                self.warn(format!("{} stubbed", msg));
                 self.emit_unsupported_stub(shim, &msg)?;
             }
             if let Some(bb) = saved_bb {
