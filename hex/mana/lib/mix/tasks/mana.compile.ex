@@ -75,7 +75,20 @@ defmodule Mix.Tasks.Mana.Compile do
           Mix.raise("no compiled module #{inspect(mod)} at #{entry_beam}")
         end
 
+        unless Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity) do
+          Mix.raise("undefined entry function #{Exception.format_mfa(mod, fun, arity)}")
+        end
+
         {mod, fun, arity, beams}
+      end
+
+    # The generated module of an --app build sets the environment itself.
+    {mod, fun, entry_cores} =
+      if opts[:app] do
+        {mod, fun, []}
+      else
+        {boot, core} = Mana.Boot.generate_entry!(out, mod, fun)
+        {boot, :main, [core]}
       end
 
     protocols = consolidated_dir!(out)
@@ -86,6 +99,8 @@ defmodule Mix.Tasks.Mana.Compile do
         dump_if_stale(consolidated(beam, protocols), core)
         core
       end
+
+    cores = cores ++ entry_cores
 
     path_dep_mods =
       for {dep_app, dep_path} <- Mix.Project.deps_paths(),

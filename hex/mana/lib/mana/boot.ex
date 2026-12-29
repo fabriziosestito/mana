@@ -155,6 +155,46 @@ defmodule Mana.Boot do
     end
   end
 
+  # What `elixir -e` loads before it runs the code.
+  @entry_apps [:kernel, :stdlib, :compiler, :elixir]
+
+  # Only the compiler reads it. The analysis would keep all of Macro for it.
+  @entry_skip [elixir: :dbg_callback]
+
+  @doc """
+  Writes the Core Erlang of the module that starts an `--entry` build. Its
+  `main/0` sets the default environment of the applications that a plain
+  `elixir -e` loads, and calls `mod.fun()`. Returns the module and the path.
+  """
+  def generate_entry!(out_dir, mod, fun) do
+    call = fn m, f, args ->
+      :cerl.c_call(:cerl.c_atom(m), :cerl.c_atom(f), Enum.map(args, &:cerl.abstract/1))
+    end
+
+    set_env =
+      for app <- @entry_apps,
+          {key, value} <- Enum.sort(default_env(app)),
+          {app, key} not in @entry_skip,
+          do: call.(:application, :set_env, [app, key, value])
+
+    body = List.foldr(set_env, call.(mod, fun, []), &:cerl.c_seq/2)
+    main = :cerl.c_fname(:main, 0)
+    module = Mana.EntryBoot
+    core = :cerl.c_module(:cerl.c_atom(module), [main], [{main, :cerl.c_fun([], body)}])
+
+    path = Path.join(out_dir, "#{module}.core")
+    File.write!(path, :unicode.characters_to_binary(:core_pp.format(core)))
+    {module, path}
+  end
+
+  # From the file, because Mix and the config of the project change the
+  # environment of the running applications.
+  defp default_env(app) do
+    file = :filename.join([:code.lib_dir(app), ~c"ebin", ~c"#{app}.app"])
+    {:ok, [{:application, ^app, spec}]} = :file.consult(file)
+    Keyword.get(spec, :env, [])
+  end
+
   defp runtime_config_body do
     path = Path.join([Path.dirname(Mix.Project.project_file()), "config", "runtime.exs"])
 

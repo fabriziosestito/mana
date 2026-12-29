@@ -149,6 +149,8 @@ These operations break the rule against blocking calls:
 
 ## Application boot
 
+An `--entry` build starts in a generated `Mana.EntryBoot` module. It sets the default environment of the applications that a plain `elixir -e` loads, and calls the entry function. It does not apply the configuration of the project.
+
 `mix mana.compile --app` generates a `Mana.AppBoot` module that replaces the boot script of a release:
 
 - It holds the merged compile-time configuration as data.
