@@ -95,43 +95,6 @@ pub extern "C" fn mana_rt_unicode_to_nfc_list(ctx: *mut ProcCtx, t: u64) -> u64 
     utf8_to_codepoint_list(ctx, nfc.as_bytes())
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_unicode_to_binary(ctx: *mut ProcCtx, t: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let mut out = Vec::new();
-    match chardata_flatten(t, &mut out) {
-        Ok(()) => bytes_to_new_bin(ctx, &out),
-        Err(()) => raise_badarg(ctx),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_unicode_to_list(ctx: *mut ProcCtx, t: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let mut bytes = Vec::new();
-    if chardata_flatten(t, &mut bytes).is_err() {
-        return raise_badarg(ctx);
-    }
-    let Ok(s) = std::str::from_utf8(&bytes) else {
-        return raise_badarg(ctx);
-    };
-    let cps: Vec<u64> = s.chars().map(|c| ((c as u64) << 3) | TAG_SMALL).collect();
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 1, NIL];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    for &cp in cps.iter().rev() {
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = cp;
-            *cell.add(1) = fr[2];
-        }
-        fr[2] = cell as u64 | TAG_CONS;
-    }
-    ctx.roots_head = saved;
-    fr[2]
-}
-
 pub(crate) fn bytes_to_charlist(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, NIL];

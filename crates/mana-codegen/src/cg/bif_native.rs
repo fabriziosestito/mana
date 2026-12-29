@@ -552,13 +552,23 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let helper = match (name, argv.len()) {
-            ("characters_to_binary", 1..=3) => "mana_rt_unicode_to_binary",
-            ("characters_to_list", 1 | 2) => "mana_rt_unicode_to_list",
-            ("characters_to_nfc_list", 1) => "mana_rt_unicode_to_nfc_list",
+        let mut argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+        let (helper, arity) = match (name, argv.len()) {
+            ("characters_to_binary", 1..=3) => ("mana_rt_unicode_to_binary", 3),
+            ("characters_to_list", 1 | 2) => ("mana_rt_unicode_to_list", 2),
+            ("characters_to_nfc_list", 1) => ("mana_rt_unicode_to_nfc_list", 1),
             _ => return Err(format!("unsupported BIF unicode:{}/{}", name, argv.len())),
         };
+        while argv.len() < arity {
+            argv.push(self.atom_term("unicode")?);
+        }
+        let callee = self.rt_fn(helper, || {
+            let mut params = vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
+            params.resize(1 + arity, BasicMetadataTypeEnum::IntType(self.i64t));
+            self.i64t.fn_type(&params, false)
+        });
+        let mut call_args: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+        call_args.extend(argv.iter().map(|&v| BasicMetadataValueEnum::from(v)));
         let call = self
             .builder
             .build_call(

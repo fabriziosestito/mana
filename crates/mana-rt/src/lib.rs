@@ -127,6 +127,7 @@ mod signals;
 mod system;
 mod tcp;
 mod term;
+mod unicode;
 
 pub(crate) use apply::*;
 pub(crate) use arith::*;
