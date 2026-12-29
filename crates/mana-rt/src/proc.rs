@@ -256,7 +256,13 @@ pub extern "C" fn mana_rt_unregister(ctx: *mut ProcCtx, name: u64) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_process_info2(ctx: *mut ProcCtx, pid: u64, item: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    if pid & 0xF != PID_TAG4 || item & TAG_MASK != TAG_ATOM {
+    if pid & 0xF != PID_TAG4 {
+        return raise_badarg(ctx);
+    }
+    if item == NIL || item & TAG_MASK == TAG_CONS {
+        return process_info_list(ctx, pid, item);
+    }
+    if item & TAG_MASK != TAG_ATOM || !PROCESS_INFO_ITEMS.contains(&atom_bytes(item)) {
         return raise_badarg(ctx);
     }
     let id = (pid >> 4) as usize;
@@ -355,8 +361,83 @@ pub extern "C" fn mana_rt_process_info2(ctx: *mut ProcCtx, pid: u64, item: u64) 
             }
             t as u64
         }
+        // TODO(process-info): the items that the runtime does not track.
         _ => known().undefined,
     }
+}
+
+/// The items of BEAM. Any other item is a badarg.
+const PROCESS_INFO_ITEMS: &[&[u8]] = &[
+    b"async_dist",
+    b"backtrace",
+    b"binary",
+    b"catchlevel",
+    b"current_function",
+    b"current_location",
+    b"current_stacktrace",
+    b"dictionary",
+    b"error_handler",
+    b"garbage_collection",
+    b"garbage_collection_info",
+    b"group_leader",
+    b"heap_size",
+    b"initial_call",
+    b"label",
+    b"last_calls",
+    b"links",
+    b"memory",
+    b"message_queue_data",
+    b"message_queue_len",
+    b"messages",
+    b"min_bin_vheap_size",
+    b"min_heap_size",
+    b"monitored_by",
+    b"monitors",
+    b"parent",
+    b"priority",
+    b"priority_messages",
+    b"reductions",
+    b"registered_name",
+    b"sequential_trace_token",
+    b"stack_size",
+    b"status",
+    b"suspending",
+    b"total_heap_size",
+    b"trace",
+    b"trap_exit",
+];
+
+fn process_info_list(ctx: &mut ProcCtx, pid: u64, items: u64) -> u64 {
+    let mut names = Vec::new();
+    let mut cur = items;
+    while cur & TAG_MASK == TAG_CONS {
+        let p = (cur & !TAG_MASK) as *const u64;
+        let item = unsafe { *p };
+        if item & TAG_MASK != TAG_ATOM || !PROCESS_INFO_ITEMS.contains(&atom_bytes(item)) {
+            return raise_badarg(ctx);
+        }
+        names.push(item);
+        cur = unsafe { *p.add(1) };
+    }
+    if cur != NIL {
+        return raise_badarg(ctx);
+    }
+    let id = (pid >> 4) as usize;
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    for &item in names.iter().rev() {
+        let info = mana_rt_process_info2(roots.ctx, pid, item);
+        let pair = if type_rank(info) == 5 {
+            info
+        } else {
+            shared_tuple(roots.ctx, &[item, info])
+        };
+        roots.prepend(list, pair);
+    }
+    if proc_ref(roots.ctx.global, id).is_none() {
+        return known().undefined;
+    }
+    roots.get(list)
 }
 
 #[no_mangle]
