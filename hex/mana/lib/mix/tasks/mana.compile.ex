@@ -78,10 +78,12 @@ defmodule Mix.Tasks.Mana.Compile do
         {mod, fun, arity, beams}
       end
 
+    protocols = consolidated_dir!(out)
+
     cores =
       for beam <- beams do
         core = Path.join(out, Path.basename(beam, ".beam") <> ".core")
-        dump_if_stale(beam, core)
+        dump_if_stale(consolidated(beam, protocols), core)
         core
       end
 
@@ -394,8 +396,10 @@ defmodule Mix.Tasks.Mana.Compile do
   defp locate_and_dump(module, out, cut) do
     case locate_beam(module, cut) do
       {:ok, beam} ->
+        beam = consolidated(beam, consolidated_dir(out))
+
         cache =
-          if String.starts_with?(beam, Mix.Project.build_path()) do
+          if String.starts_with?(beam, [Mix.Project.build_path(), out]) do
             Path.join(out, "core-cache")
           else
             shared_cache_dir()
@@ -408,6 +412,41 @@ defmodule Mix.Tasks.Mana.Compile do
 
       :error ->
         :error
+    end
+  end
+
+  # Reachability finds the implementations of a protocol only in the
+  # consolidated module, because no other code names them.
+  defp consolidated(beam, dir) do
+    path = Path.join(dir, Path.basename(beam))
+    if File.exists?(path), do: path, else: beam
+  end
+
+  # Mix removes its directory when the project disables the consolidation.
+  defp consolidated_dir(out) do
+    dir = Mix.Project.consolidation_path()
+    if File.dir?(dir), do: dir, else: Path.join(out, "consolidated")
+  end
+
+  defp consolidated_dir!(out) do
+    own = Path.join(out, "consolidated")
+    dir = consolidated_dir(out)
+    # The manifest of the last build can still name the beams in `own`.
+    if dir == own, do: consolidate_protocols!(own), else: File.rm_rf!(own)
+    dir
+  end
+
+  defp consolidate_protocols!(dir) do
+    otp = :code.lib_dir()
+    paths = Enum.reject(:code.get_path(), &:lists.prefix(otp, &1))
+    File.mkdir_p!(dir)
+
+    for protocol <- Protocol.extract_protocols(paths) do
+      impls = Protocol.extract_impls(protocol, paths)
+      {:ok, binary} = Protocol.consolidate(protocol, impls)
+      path = Path.join(dir, "#{protocol}.beam")
+      # The core files are stale when the time of the beam file changes.
+      if File.read(path) != {:ok, binary}, do: File.write!(path, binary)
     end
   end
 
@@ -462,7 +501,7 @@ defmodule Mix.Tasks.Mana.Compile do
 
   defp core_module(core), do: Path.basename(core, ".core")
 
-  defp manifest_header, do: "mana-manifest v1 #{System.version()}-otp#{System.otp_release()}"
+  defp manifest_header, do: "mana-manifest v2 #{System.version()}-otp#{System.otp_release()}"
 
   defp read_manifest(out) do
     case File.read(Path.join(out, "manifest")) do
