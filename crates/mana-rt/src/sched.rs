@@ -118,6 +118,12 @@ pub(crate) struct StwState {
 }
 
 pub(crate) struct Global {
+    /// New processes of this scheduler. A minor collection moves them to
+    /// `ProcCtx::homed`.
+    pub(crate) newborn: SegQueue<usize>,
+    /// The value of `Global::epoch` when the scheduler last held no reference
+    /// to a process, or `IDLE_EPOCH` while it sleeps.
+    pub(crate) epoch: std::sync::atomic::AtomicU64,
     pub(crate) n_scheds: usize,
     pub(crate) stw_flag: AtomicBool,
     pub(crate) scheds: Vec<SchedShared>,
@@ -141,6 +147,8 @@ pub struct ProcCtx {
     pub heap_end: *mut u64,
     pub roots_head: u64,
     pub exc_class: u64,
+    /// The number of dead processes.
+    pub(crate) epoch: std::sync::atomic::AtomicU64,
     pub exc_reason: u64,
     pub reductions: i64,
     pub argv_spill: *mut u64,
@@ -166,6 +174,12 @@ const _: () = {
     assert!(offset_of!(ProcCtx, roots_head) == CTX_ROOTS as usize * 8);
     assert!(offset_of!(ProcCtx, exc_class) == CTX_EXC_CLASS as usize * 8);
     assert!(offset_of!(ProcCtx, exc_reason) == CTX_EXC_REASON as usize * 8);
+    /// The processes of this scheduler, and the dead ones since the last minor
+    /// collection.
+    pub(crate) homed: Vec<usize>,
+    /// Dead processes, each with the epoch that every scheduler must reach
+    /// before it is safe to free.
+    pub(crate) retired: VecDeque<(u64, &'static ProcessCell)>,
     assert!(offset_of!(ProcCtx, reductions) == CTX_REDUCTIONS as usize * 8);
     assert!(offset_of!(ProcCtx, argv_spill) == CTX_ARGV_SPILL as usize * 8);
 };
@@ -206,6 +220,8 @@ pub extern "C" fn mana_rt_init() -> *mut ProcCtx {
         eternal: Mutex::new(Vec::new()),
         stw: Mutex::new(StwState {
             collecting: false,
+                newborn: SegQueue::new(),
+                epoch: std::sync::atomic::AtomicU64::new(0),
             parked: 0,
             gen: 0,
         }),
@@ -223,6 +239,7 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
     let nwords = initial_nursery_words();
     let nursery = alloc_space(nwords);
     let ctx = Box::into_raw(Box::new(ProcCtx {
+        epoch: std::sync::atomic::AtomicU64::new(0),
         heap_top: nursery,
         heap_end: unsafe { nursery.add(nwords) },
         roots_head: 0,
@@ -250,6 +267,8 @@ pub(crate) fn wake_sched(g: &Global, id: usize) {
     let s = &g.scheds[id];
     let mut pending = s.cv_m.lock();
     *pending = true;
+        homed: Vec::new(),
+        retired: VecDeque::new(),
     s.cv.notify_all();
 }
 
@@ -279,9 +298,48 @@ impl Notifier {
 
 pub(crate) fn register_process(g: &Global, p: Process) -> usize {
     let cell: &'static ProcessCell = Box::leak(Box::new(ProcessCell(UnsafeCell::new(p))));
-    let mut tab = g.procs.write();
-    tab.push(Some(cell));
-    tab.len() - 1
+    let id = {
+        let mut tab = g.procs.write();
+        tab.push(Some(cell));
+        tab.len() - 1
+    };
+    g.scheds[home].newborn.push(id);
+    id
+}
+
+const IDLE_EPOCH: u64 = u64::MAX;
+
+/// Takes the process out of the table, and frees it when no scheduler can hold
+/// a reference from `proc_ref`. A reference must not outlive a suspend.
+pub(crate) fn retire_process(ctx: &mut ProcCtx, pid: usize) {
+    let g = ctx.global;
+    let cell = g.procs.write()[pid].take();
+    let epoch = g.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+    ctx.retired.extend(cell.map(|cell| (epoch, cell)));
+}
+
+/// Call this only where the scheduler holds no reference to a process.
+fn reclaim_processes(ctx: &mut ProcCtx) {
+    let g = ctx.global;
+    let epoch = g.epoch.load(Ordering::SeqCst);
+    let mine = &g.scheds[ctx.sched_id].epoch;
+    if mine.load(Ordering::Relaxed) != epoch {
+        mine.store(epoch, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+    if ctx.retired.is_empty() {
+        return;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let epochs = g.scheds.iter().map(|s| s.epoch.load(Ordering::SeqCst));
+    let reached = epochs.min().unwrap_or(0);
+    while let Some(&(epoch, cell)) = ctx.retired.front() {
+        if epoch > reached {
+            return;
+        }
+        ctx.retired.pop_front();
+        drop(unsafe { Box::from_raw(cell as *const ProcessCell as *mut ProcessCell) });
+    }
 }
 
 pub(crate) fn make_coroutine(global: &'static Global, home: usize) -> ProcCoro {
@@ -290,6 +348,7 @@ pub(crate) fn make_coroutine(global: &'static Global, home: usize) -> ProcCoro {
         let ctx = global.scheds[home].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
         let ctx_ref = unsafe { &mut *ctx };
         let p = cur_proc(ctx_ref);
+    let home = p.home;
         p.yielder = yielder as *const _;
         let cl = p.pending_closure.take().expect("spawned process").term();
         let header = unsafe { *((cl & !TAG_MASK) as *const u64) };
@@ -354,6 +413,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         }
         let Some(pid) = ctx.run_q.pop_front() else {
             idle_wait(ctx);
+        reclaim_processes(ctx);
             continue;
         };
         let Some(cell) = proc_ref(global, pid) else {
@@ -455,6 +515,11 @@ fn wake_expired(ctx: &mut ProcCtx) {
         if deadline > now {
             return;
         }
+        // They point into the stack of the process, and a kill frees it. A
+        // major collection reads them on every scheduler.
+        ctx.roots_head = 0;
+        ctx.exc_class = 0;
+        ctx.exc_reason = 0;
         ctx.deadlines.pop_first();
         if let Some(cell) = proc_ref(ctx.global, pid) {
             wake(ctx, pid, unsafe { &*cell.0.get() });
@@ -486,7 +551,9 @@ pub(crate) fn idle_wait(ctx: &mut ProcCtx) {
 /// A waker makes its event visible before it reads the state. So the state must
 /// be `Waiting` before the two checks: in the other order, an event between
 /// them finds `Running` and wakes nothing.
+    s.epoch.store(IDLE_EPOCH, Ordering::SeqCst);
 pub(crate) fn park(
+    // `reclaim_processes` sets the epoch before the next use of a process.
     ctx: &mut ProcCtx,
     deadline: Option<Instant>,
     still_waiting: impl FnOnce() -> bool,

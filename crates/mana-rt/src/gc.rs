@@ -151,13 +151,15 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
         ctx.exc_reason = forward_minor(ctx, &mut old, ctx.exc_reason, &mut worklist);
 
         {
+            let mut homed = std::mem::take(&mut ctx.homed);
+            while let Some(id) = g.scheds[ctx.sched_id].newborn.pop() {
+                homed.push(id);
+            }
             let tab = g.procs.read();
-            for (id, slot) in tab.iter().enumerate() {
-                let Some(cell) = slot else { continue };
+            homed.retain(|&id| tab[id].is_some());
+            for &id in &homed {
+                let Some(cell) = tab[id] else { continue };
                 let p = proc_mut(cell);
-                if p.home != ctx.sched_id {
-                    continue;
-                }
                 if id != ctx.current {
                     if !p.dirty.swap(false, Ordering::AcqRel) {
                         continue;
@@ -175,6 +177,8 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
                     *m = forward_minor(ctx, &mut old, *m, &mut worklist);
                 }
             }
+            drop(tab);
+            ctx.homed = homed;
         }
 
         for (pa, is_cons) in std::mem::take(&mut ctx.fresh_eternals) {

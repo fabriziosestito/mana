@@ -104,7 +104,7 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         };
         std::mem::replace(&mut *p.lstate.lock(), dead)
     };
-    g.procs.write()[pid] = None;
+    retire_process(ctx, pid);
     if let Some(mut coro) = p.coro.take() {
         // Frees the stack of a killed process. An unwind would cross the
         // compiled frames.
