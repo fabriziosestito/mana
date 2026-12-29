@@ -855,6 +855,9 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
         Expr::Case { arg, clauses } => {
             collect_edges(arg, out, letrec_bound);
             for c in clauses {
+                for p in &c.patterns {
+                    p.for_each_expr(&mut |x| collect_edges(x, out, letrec_bound));
+                }
                 collect_edges(&c.guard, out, letrec_bound);
                 collect_edges(&c.body, out, letrec_bound);
             }

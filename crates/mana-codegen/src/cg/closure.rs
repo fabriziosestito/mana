@@ -99,6 +99,10 @@ pub(crate) fn free_vars(e: &Expr, bound: &mut HashSet<String>, out: &mut BTreeSe
                     .into_iter()
                     .filter(|v| bound.insert(v.clone()))
                     .collect();
+                // A segment size can name a variable of the same pattern.
+                for p in &c.patterns {
+                    p.for_each_expr(&mut |x| free_vars(x, bound, out));
+                }
                 free_vars(&c.guard, bound, out);
                 free_vars(&c.body, bound, out);
                 for v in added {
