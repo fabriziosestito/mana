@@ -491,7 +491,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let (helper, arity) = match (name, argv.len()) {
             ("characters_to_binary", 1..=3) => ("mana_rt_unicode_to_binary", 3),
             ("characters_to_list", 1 | 2) => ("mana_rt_unicode_to_list", 2),
-            ("characters_to_nfc_list", 1) => ("mana_rt_unicode_to_nfc_list", 1),
             _ => return Err(format!("unsupported BIF unicode:{}/{}", name, argv.len())),
         };
         while argv.len() < arity {

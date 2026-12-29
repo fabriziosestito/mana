@@ -2,7 +2,14 @@ use crate::*;
 
 /// BIF modules where only the functions in `NATIVE_FUNS` are native. The rest
 /// is compiled from the beam.
-pub(crate) const PARTIAL_MODULES: &[&str] = &["maps", "io", "erts_internal", "file"];
+pub(crate) const PARTIAL_MODULES: &[&str] = &[
+    "maps",
+    "io",
+    "erts_internal",
+    "file",
+    "re",
+    "unicode",
+];
 
 /// A registered gen_server that an application of BEAM starts. There is no such
 /// application here, so the program starts it before the entry if it can reach
@@ -54,6 +61,7 @@ pub(crate) fn nif(module: &str, name: &str, arity: usize) -> Option<&'static str
         ("os", "getpid", 0) => "mana_rt_os_getpid",
         ("os", "putenv", 2) => "mana_rt_os_putenv",
         ("string", "list_to_float", 1) => "mana_rt_scan_float",
+        ("unicode", "bin_is_7bit", 1) => "mana_rt_bin_is_7bit",
         _ => return None,
     })
 }
@@ -593,7 +601,6 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
         &[
             ("characters_to_binary", &[1, 2, 3]),
             ("characters_to_list", &[1, 2]),
-            ("characters_to_nfc_list", &[1]),
         ],
     ),
     (

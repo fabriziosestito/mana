@@ -388,3 +388,12 @@ pub extern "C" fn mana_rt_unicode_to_list(ctx: *mut ProcCtx, data: u64, input: u
     };
     characters(ctx, data, input, Output::List(Vec::new()))
 }
+
+#[no_mangle]
+pub extern "C" fn mana_rt_bin_is_7bit(ctx: *mut ProcCtx, t: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if bin_parts(t).is_none() {
+        return raise_badarg(ctx);
+    }
+    bool_term(bin_bytes(ctx, t).is_ascii())
+}

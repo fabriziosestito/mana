@@ -69,21 +69,6 @@ pub(crate) fn chardata_flatten(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_unicode_to_nfc_list(ctx: *mut ProcCtx, t: u64) -> u64 {
-    use unicode_normalization::UnicodeNormalization;
-    let ctx = unsafe { &mut *ctx };
-    let mut bytes = Vec::new();
-    if chardata_flatten(t, &mut bytes).is_err() {
-        return raise_badarg(ctx);
-    }
-    let Ok(s) = std::str::from_utf8(&bytes) else {
-        return raise_badarg(ctx);
-    };
-    let nfc: String = s.nfc().collect();
-    utf8_to_codepoint_list(ctx, nfc.as_bytes())
-}
-
 pub(crate) fn bytes_to_charlist(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, NIL];
