@@ -1,6 +1,8 @@
 //! TODO(ets): complete match specs, ordered
 //! tables, delete_all, GC of replaced values.
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 pub(crate) fn eternal_deep_copy(t: u64) -> u64 {
@@ -112,6 +114,38 @@ pub extern "C" fn mana_rt_pt_get(
         None => raise_badarg(ctx),
     }
 }
+
+/// A key in a runtime table. With `exact`, 1 and 1.0 are two keys.
+struct Key {
+    term: u64,
+    exact: bool,
+}
+
+impl Key {
+    fn exact(term: u64) -> Key {
+        Key { term, exact: true }
+    }
+}
+
+impl Ord for Key {
+    fn cmp(&self, other: &Key) -> std::cmp::Ordering {
+        compare_terms(self.term, other.term, self.exact)
+    }
+}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Key) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Key) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Key {}
 
 pub(crate) type KvStore = std::sync::Mutex<Option<Vec<(u64, u64, u64)>>>;
 
@@ -878,30 +912,21 @@ pub(crate) fn ets_lookup_element_impl(
     Ok(out)
 }
 
-pub(crate) const APP_ENV_TAB: u64 = 0b111;
+static APP_ENV: Mutex<BTreeMap<Key, u64>> = Mutex::new(BTreeMap::new());
 
 #[no_mangle]
-pub extern "C" fn mana_rt_app_set_env(ctx: *mut ProcCtx, app: u64, key: u64, val: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 3, app, key, val];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    let kp = alloc_nursery(ctx, 3);
-    unsafe {
-        *kp = (2 << 8) | KIND_TUPLE;
-        *kp.add(1) = fr[2];
-        *kp.add(2) = fr[3];
+pub extern "C" fn mana_rt_app_set_env(_ctx: *mut ProcCtx, app: u64, key: u64, val: u64) -> u64 {
+    let pair = [(2 << 8) | KIND_TUPLE, app, key];
+    let val = eternal_deep_copy(val);
+    let mut env = APP_ENV.lock();
+    match env.get_mut(&Key::exact(pair.as_ptr() as u64)) {
+        Some(slot) => *slot = val,
+        None => {
+            let key = eternal_deep_copy(pair.as_ptr() as u64);
+            env.insert(Key::exact(key), val);
+        }
     }
-    fr[2] = kp as u64;
-    let op = alloc_nursery(ctx, 3);
-    unsafe {
-        *op = (2 << 8) | KIND_TUPLE;
-        *op.add(1) = fr[2];
-        *op.add(2) = fr[4];
-    }
-    ctx.roots_head = saved;
-    mana_rt_ets_insert(ctx, APP_ENV_TAB, op as u64, 0)
+    known().ok
 }
 
 #[no_mangle]
@@ -913,21 +938,11 @@ pub extern "C" fn mana_rt_app_get_env(
     wrap_ok: u64,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let guard = ETS_STORE.lock().unwrap();
-    let found = guard.as_ref().and_then(|rows| {
-        rows.iter()
-            .find(|&&(t, k, _)| {
-                t == APP_ENV_TAB && {
-                    let p = k as *const u64;
-                    unsafe {
-                        mana_rt_eq_exact(*p.add(1), app) == 1
-                            && mana_rt_eq_exact(*p.add(2), key) == 1
-                    }
-                }
-            })
-            .map(|&(_, _, tuple)| unsafe { *(tuple as *const u64).add(2) })
-    });
-    drop(guard);
+    let pair = [(2 << 8) | KIND_TUPLE, app, key];
+    let found = APP_ENV
+        .lock()
+        .get(&Key::exact(pair.as_ptr() as u64))
+        .copied();
     match found {
         Some(v) if wrap_ok != 0 => {
             let p = alloc_nursery(ctx, 3);
