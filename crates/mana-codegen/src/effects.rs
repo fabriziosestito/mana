@@ -7,6 +7,15 @@ pub(crate) fn is_raise(primop: &str) -> bool {
     )
 }
 
+/// The timeout of `recv_wait_timeout` is a literal that BEAM accepts.
+pub(crate) fn valid_timeout(args: &[Expr]) -> bool {
+    match args {
+        [Expr::Lit(Literal::Int(ms))] => (0..=MAX_TIMEOUT_MS as i64).contains(ms),
+        [Expr::Lit(Literal::Atom(a))] => a == "infinity",
+        _ => false,
+    }
+}
+
 pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
     matches!(
         (name, arity),
@@ -27,6 +36,7 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("bsl", 2)
             | ("bsr", 2)
             | ("bnot", 1)
+            | ("get_module_info", 1)
             | ("get_module_info", 2)
             | ("decode_packet", 3)
             | ("process_flag", 2)
@@ -58,6 +68,15 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("spawn_opt", 4)
             | ("spawn_monitor", 1)
             | ("make_fun", 3)
+            | ("link", 1)
+            | ("unlink", 1)
+            | ("exit", 2)
+            | ("!", 2)
+            | ("send", 2)
+            | ("send", 3)
+            | ("node", 1)
+            | ("function_exported", 3)
+            | ("monitor", 2)
             | ("monitor", 3)
             | ("system_info", 1)
             | ("statistics", 1)
@@ -208,13 +227,14 @@ fn erlang_never_gc(name: &str, arity: usize) -> bool {
             | ("self" | "make_ref" | "node", 0)
             | ("!", 2)
             | ("send", 2 | 3)
+            | ("node", 1)
             | ("link" | "unlink", 1)
             | ("monitor" | "exit" | "process_flag" | "register", 2)
             | ("demonitor", 1 | 2)
             | ("whereis" | "unregister" | "is_process_alive", 1)
             | ("put", 2)
             | ("get" | "erase", 1)
-            | ("send_after" | "start_timer", 3 | 4)
+            | ("send_after", 3 | 4)
             | ("cancel_timer", 1 | 2)
             | ("monotonic_time" | "system_time" | "unique_integer", 0 | 1)
             | ("convert_time_unit" | "function_exported", 3)
@@ -612,6 +632,7 @@ pub(crate) fn expr_may_raise(
         }
         Expr::CallDyn { .. } => true,
         Expr::PrimOp { name, .. } if is_raise(name) => true,
+        Expr::PrimOp { name, args } if name == "recv_wait_timeout" => !valid_timeout(args),
         Expr::PrimOp { args, .. } => args
             .iter()
             .any(|a| expr_may_raise(a, cur_mod, raise_set, letrec_bound)),
@@ -837,6 +858,11 @@ pub(crate) fn cond_may_raise(
         }
         Expr::CallDyn { .. } => *base = true,
         Expr::PrimOp { name, .. } if is_raise(name) => *base = true,
+        Expr::PrimOp { name, args } if name == "recv_wait_timeout" => {
+            if !valid_timeout(args) {
+                *base = true;
+            }
+        }
         Expr::PrimOp { args, .. } => args
             .iter()
             .for_each(|a| cond_may_raise(a, cur_mod, letrec_bound, base, deps)),

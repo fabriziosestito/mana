@@ -59,6 +59,8 @@ pub(crate) struct Process {
     /// The current receive has clauses and reads the mailbox.
     pub(crate) recv_scanning: bool,
     pub(crate) recv_deadline: Option<Instant>,
+    /// Set once. `process_death` then ends the aliases of the process.
+    pub(crate) has_aliases: bool,
     /// Set once. `process_death` then closes the sockets of the process.
     pub(crate) owns_sockets: AtomicBool,
 }
@@ -82,15 +84,25 @@ impl Process {
             dirty: AtomicBool::new(true),
             recv_scanning: false,
             recv_deadline: None,
+            has_aliases: false,
             owns_sockets: AtomicBool::new(false),
         }
     }
 }
 
+pub(crate) struct Watcher {
+    pub(crate) ref_id: u64,
+    pub(crate) pid: usize,
+    /// The registered name that the watcher monitored.
+    pub(crate) name: Option<u64>,
+    /// The first element of the message.
+    pub(crate) tag: Eternal,
+}
+
 #[derive(Default)]
 pub(crate) struct LinkState {
     pub(crate) links: Vec<usize>,
-    pub(crate) monitors_on_me: Vec<(u64, usize)>,
+    pub(crate) monitors_on_me: Vec<Watcher>,
     pub(crate) monitoring: Vec<(u64, usize)>,
     pub(crate) trap_exit: bool,
     pub(crate) pending_kill: Option<Promoted>,
@@ -106,6 +118,12 @@ unsafe impl Sync for ProcessCell {}
 
 pub(crate) struct SchedShared {
     pub(crate) inject: SegQueue<usize>,
+    /// New processes of this scheduler. A minor collection moves them to
+    /// `ProcCtx::homed`.
+    pub(crate) newborn: SegQueue<usize>,
+    /// The value of `Global::epoch` when the scheduler last held no reference
+    /// to a process, or `IDLE_EPOCH` while it sleeps.
+    pub(crate) epoch: std::sync::atomic::AtomicU64,
     pub(crate) cv: Condvar,
     pub(crate) cv_m: Mutex<bool>,
     pub(crate) ctx_addr: AtomicUsize,
@@ -118,12 +136,6 @@ pub(crate) struct StwState {
 }
 
 pub(crate) struct Global {
-    /// New processes of this scheduler. A minor collection moves them to
-    /// `ProcCtx::homed`.
-    pub(crate) newborn: SegQueue<usize>,
-    /// The value of `Global::epoch` when the scheduler last held no reference
-    /// to a process, or `IDLE_EPOCH` while it sleeps.
-    pub(crate) epoch: std::sync::atomic::AtomicU64,
     pub(crate) n_scheds: usize,
     pub(crate) stw_flag: AtomicBool,
     pub(crate) scheds: Vec<SchedShared>,
@@ -135,6 +147,8 @@ pub(crate) struct Global {
     pub(crate) stw: Mutex<StwState>,
     pub(crate) stw_cv: Condvar,
     pub(crate) spawn_rr: AtomicUsize,
+    /// The number of dead processes.
+    pub(crate) epoch: std::sync::atomic::AtomicU64,
     pub(crate) shutdown: AtomicBool,
     pub(crate) gc_log: bool,
     pub(crate) gc_poison: bool,
@@ -147,8 +161,6 @@ pub struct ProcCtx {
     pub heap_end: *mut u64,
     pub roots_head: u64,
     pub exc_class: u64,
-    /// The number of dead processes.
-    pub(crate) epoch: std::sync::atomic::AtomicU64,
     pub exc_reason: u64,
     pub reductions: i64,
     pub argv_spill: *mut u64,
@@ -162,6 +174,12 @@ pub struct ProcCtx {
     pub(crate) deadlines: BTreeSet<(Instant, usize)>,
     pub(crate) current: usize,
     pub(crate) current_cell: usize,
+    /// The processes of this scheduler, and the dead ones since the last minor
+    /// collection.
+    pub(crate) homed: Vec<usize>,
+    /// Dead processes, each with the epoch that every scheduler must reach
+    /// before it is safe to free.
+    pub(crate) retired: VecDeque<(u64, &'static ProcessCell)>,
     /// `(address, is_cons)` of the eternal terms allocated since the last minor
     /// collection. Only these can have young fields.
     pub(crate) fresh_eternals: Vec<(usize, bool)>,
@@ -174,12 +192,6 @@ const _: () = {
     assert!(offset_of!(ProcCtx, roots_head) == CTX_ROOTS as usize * 8);
     assert!(offset_of!(ProcCtx, exc_class) == CTX_EXC_CLASS as usize * 8);
     assert!(offset_of!(ProcCtx, exc_reason) == CTX_EXC_REASON as usize * 8);
-    /// The processes of this scheduler, and the dead ones since the last minor
-    /// collection.
-    pub(crate) homed: Vec<usize>,
-    /// Dead processes, each with the epoch that every scheduler must reach
-    /// before it is safe to free.
-    pub(crate) retired: VecDeque<(u64, &'static ProcessCell)>,
     assert!(offset_of!(ProcCtx, reductions) == CTX_REDUCTIONS as usize * 8);
     assert!(offset_of!(ProcCtx, argv_spill) == CTX_ARGV_SPILL as usize * 8);
 };
@@ -208,6 +220,8 @@ pub extern "C" fn mana_rt_init() -> *mut ProcCtx {
         scheds: (0..n)
             .map(|_| SchedShared {
                 inject: SegQueue::new(),
+                newborn: SegQueue::new(),
+                epoch: std::sync::atomic::AtomicU64::new(0),
                 cv: Condvar::new(),
                 cv_m: Mutex::new(false),
                 ctx_addr: AtomicUsize::new(0),
@@ -220,13 +234,12 @@ pub extern "C" fn mana_rt_init() -> *mut ProcCtx {
         eternal: Mutex::new(Vec::new()),
         stw: Mutex::new(StwState {
             collecting: false,
-                newborn: SegQueue::new(),
-                epoch: std::sync::atomic::AtomicU64::new(0),
             parked: 0,
             gen: 0,
         }),
         stw_cv: Condvar::new(),
         spawn_rr: AtomicUsize::new(1),
+        epoch: std::sync::atomic::AtomicU64::new(0),
         shutdown: AtomicBool::new(false),
         gc_log: std::env::var_os("MANA_GC_LOG").is_some(),
         gc_poison: cfg!(debug_assertions) || std::env::var_os("MANA_GC_POISON").is_some(),
@@ -239,7 +252,6 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
     let nwords = initial_nursery_words();
     let nursery = alloc_space(nwords);
     let ctx = Box::into_raw(Box::new(ProcCtx {
-        epoch: std::sync::atomic::AtomicU64::new(0),
         heap_top: nursery,
         heap_end: unsafe { nursery.add(nwords) },
         roots_head: 0,
@@ -255,6 +267,8 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
         deadlines: BTreeSet::new(),
         current: usize::MAX,
         current_cell: 0,
+        homed: Vec::new(),
+        retired: VecDeque::new(),
         fresh_eternals: Vec::new(),
     }));
     global.scheds[sched_id]
@@ -267,8 +281,6 @@ pub(crate) fn wake_sched(g: &Global, id: usize) {
     let s = &g.scheds[id];
     let mut pending = s.cv_m.lock();
     *pending = true;
-        homed: Vec::new(),
-        retired: VecDeque::new(),
     s.cv.notify_all();
 }
 
@@ -297,6 +309,7 @@ impl Notifier {
 }
 
 pub(crate) fn register_process(g: &Global, p: Process) -> usize {
+    let home = p.home;
     let cell: &'static ProcessCell = Box::leak(Box::new(ProcessCell(UnsafeCell::new(p))));
     let id = {
         let mut tab = g.procs.write();
@@ -348,7 +361,6 @@ pub(crate) fn make_coroutine(global: &'static Global, home: usize) -> ProcCoro {
         let ctx = global.scheds[home].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
         let ctx_ref = unsafe { &mut *ctx };
         let p = cur_proc(ctx_ref);
-    let home = p.home;
         p.yielder = yielder as *const _;
         let cl = p.pending_closure.take().expect("spawned process").term();
         let header = unsafe { *((cl & !TAG_MASK) as *const u64) };
@@ -401,6 +413,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         if global.shutdown.load(Ordering::Acquire) {
             return;
         }
+        reclaim_processes(ctx);
         park_if_stw(ctx);
         drain_timer_deliveries(ctx);
         drain_io_wakes(ctx);
@@ -413,7 +426,6 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         }
         let Some(pid) = ctx.run_q.pop_front() else {
             idle_wait(ctx);
-        reclaim_processes(ctx);
             continue;
         };
         let Some(cell) = proc_ref(global, pid) else {
@@ -503,6 +515,11 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
             }
         }
         ctx.current = usize::MAX;
+        // They point into the stack of the process, and a kill frees it. A
+        // major collection reads them on every scheduler.
+        ctx.roots_head = 0;
+        ctx.exc_class = 0;
+        ctx.exc_reason = 0;
     }
 }
 
@@ -515,11 +532,6 @@ fn wake_expired(ctx: &mut ProcCtx) {
         if deadline > now {
             return;
         }
-        // They point into the stack of the process, and a kill frees it. A
-        // major collection reads them on every scheduler.
-        ctx.roots_head = 0;
-        ctx.exc_class = 0;
-        ctx.exc_reason = 0;
         ctx.deadlines.pop_first();
         if let Some(cell) = proc_ref(ctx.global, pid) {
             wake(ctx, pid, unsafe { &*cell.0.get() });
@@ -539,7 +551,9 @@ pub(crate) fn idle_wait(ctx: &mut ProcCtx) {
     let timeout = nearest
         .map(|(dl, _)| dl.saturating_duration_since(Instant::now()))
         .unwrap_or(Duration::from_millis(100));
+    s.epoch.store(IDLE_EPOCH, Ordering::SeqCst);
     s.cv.wait_for(&mut pending, timeout);
+    // `reclaim_processes` sets the epoch before the next use of a process.
     *pending = false;
 }
 
@@ -551,9 +565,7 @@ pub(crate) fn idle_wait(ctx: &mut ProcCtx) {
 /// A waker makes its event visible before it reads the state. So the state must
 /// be `Waiting` before the two checks: in the other order, an event between
 /// them finds `Running` and wakes nothing.
-    s.epoch.store(IDLE_EPOCH, Ordering::SeqCst);
 pub(crate) fn park(
-    // `reclaim_processes` sets the epoch before the next use of a process.
     ctx: &mut ProcCtx,
     deadline: Option<Instant>,
     still_waiting: impl FnOnce() -> bool,

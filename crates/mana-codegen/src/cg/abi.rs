@@ -300,19 +300,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })
     }
 
-    pub(crate) fn rt_send(&self) -> FunctionValue<'ctx> {
-        self.rt_fn("mana_rt_send", || {
-            self.ctx.void_type().fn_type(
-                &[
-                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                ],
-                false,
-            )
-        })
-    }
-
     pub(crate) fn rt_recv_wait(&self) -> FunctionValue<'ctx> {
         self.rt_fn("mana_rt_recv_wait", || {
             self.i64t.fn_type(

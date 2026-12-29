@@ -298,6 +298,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     )
                     .map_err(be)?;
                 let timed_out = call_result(call)?.into_int_value();
+                let timed_out = if valid_timeout(args) {
+                    timed_out
+                } else {
+                    self.check_exc(f, timed_out)?
+                };
                 let c = self
                     .builder
                     .build_int_compare(

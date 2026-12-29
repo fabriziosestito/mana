@@ -39,8 +39,13 @@ defmodule Conf.Timer do
 
     :erlang.display(bad([{:abs, :maybe}]))
     :erlang.display(bad([:nope]))
+    :erlang.display(length(many(3000, [])))
     :ok
   end
+
+  # start_timer allocates, so the accumulator must survive a collection.
+  defp many(0, acc), do: Enum.map(acc, fn {n, ref} -> {n, :erlang.cancel_timer(ref)} end)
+  defp many(n, acc), do: many(n - 1, [{n, :erlang.start_timer(60_000, self(), {:m, n})} | acc])
 
   defp wait(ref) do
     receive do

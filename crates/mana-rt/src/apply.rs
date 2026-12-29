@@ -219,7 +219,7 @@ pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -
     let Some(&code) = export_table().get(&(m, f, n as u64)) else {
         if atom_bytes(f) == b"module_info" && module_is_compiled(m) {
             if n == 0 {
-                return NIL;
+                return module_info_all(ctx, m);
             }
             if n == 1 {
                 return module_info_item(ctx, m, argv[0]);
@@ -244,7 +244,29 @@ pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -
     unsafe { call_export(ctx, code, &argv[..n]).unwrap_or_else(|| raise_undef(ctx)) }
 }
 
+fn module_info_all(ctx: &mut ProcCtx, m: u64) -> u64 {
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    for name in [&b"compile"[..], b"attributes", b"exports", b"module"] {
+        let item = atom_intern(name);
+        let value = module_info_item(roots.ctx, m, item);
+        let value = roots.push(value);
+        let t = alloc_nursery(roots.ctx, 3);
+        unsafe {
+            *t = (2 << 8) | KIND_TUPLE;
+            *t.add(1) = item;
+            *t.add(2) = roots.get(value);
+        }
+        roots.truncate(value);
+        roots.prepend(list, t as u64);
+    }
+    roots.get(list)
+}
+
 pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
+    if item & TAG_MASK != TAG_ATOM {
+        return raise_badarg(ctx);
+    }
     match atom_bytes(item) {
         b"module" => m,
         b"attributes" => {
@@ -277,6 +299,10 @@ pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
                 .filter(|(km, _, _)| *km == m)
                 .map(|(_, kf, ka)| (*kf, *ka))
                 .collect();
+            // The export table leaves them out, because this file defines them.
+            let info = atom_intern(b"module_info");
+            fs.retain(|&(f, _)| f != info);
+            fs.extend([(info, 0), (info, 1)]);
             fs.sort_by(|a, b| atom_bytes(a.0).cmp(atom_bytes(b.0)).then(a.1.cmp(&b.1)));
             let saved = ctx.roots_head;
             let mut fr = [0u64, 2, NIL, 0];
@@ -300,8 +326,19 @@ pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
             ctx.roots_head = saved;
             fr[2]
         }
-        _ => NIL,
+        // The binary does not keep the compile options, the hash or the NIFs.
+        b"compile" | b"md5" | b"native" | b"nifs" => NIL,
+        _ => raise_badarg(ctx),
     }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_get_module_info_all(ctx: *mut ProcCtx, m: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if m & TAG_MASK != TAG_ATOM {
+        return raise_badarg(ctx);
+    }
+    module_info_all(ctx, m)
 }
 
 #[no_mangle]
@@ -476,9 +513,9 @@ pub extern "C" fn mana_rt_code_ensure_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_function_exported(_ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
-    if a & TAG_MASK != TAG_SMALL {
-        return known().false_a;
+pub extern "C" fn mana_rt_function_exported(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
+    if m & TAG_MASK != TAG_ATOM || f & TAG_MASK != TAG_ATOM || a & TAG_MASK != TAG_SMALL {
+        return raise_badarg(unsafe { &mut *ctx });
     }
     let arity = (a as i64 >> 3) as u64;
     if export_table().contains_key(&(m, f, arity)) {

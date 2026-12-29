@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[no_mangle]
 pub extern "C" fn mana_rt_os_getenv(ctx: *mut ProcCtx, name: u64) -> u64 {
@@ -603,6 +603,7 @@ pub(crate) struct Timers {
     /// By deadline, then by reference. References increase, so timers with one
     /// deadline fire in the order of their start.
     pub(crate) entries: BTreeMap<(std::time::Instant, u64), TimerEntry>,
+    pub(crate) deadlines: HashMap<u64, std::time::Instant>,
     pub(crate) notifier: Notifier,
     pub(crate) thread_started: bool,
 }
@@ -636,7 +637,8 @@ pub(crate) fn timer_thread() {
                 if first.key().0 > now {
                     break;
                 }
-                let e = first.remove();
+                let ((_, ref_id), e) = first.remove_entry();
+                t.deadlines.remove(&ref_id);
                 let pid = e.dest_pid.or_else(|| {
                     e.dest_name.and_then(|name| {
                         NAME_REGISTRY
@@ -716,7 +718,10 @@ pub extern "C" fn mana_rt_send_after(
     let Ok([abs]) = timer_bool_opts(opts, [(b"abs", false)]) else {
         return raise_badarg(ctx);
     };
-    if ms & TAG_MASK != TAG_SMALL || (!abs && (ms as i64 >> 3) < 0) {
+    // The clock of BEAM counts nanoseconds in 63 bits.
+    const MAX_MS: i64 = i64::MAX / 1_000_000;
+    let range = if abs { i64::MIN } else { 0 }..=MAX_MS;
+    if ms & TAG_MASK != TAG_SMALL || !range.contains(&(ms as i64 >> 3)) {
         return raise_badarg(ctx);
     }
     let start = if abs {
@@ -750,6 +755,7 @@ pub extern "C" fn mana_rt_send_after(
     let mut guard = TIMERS.lock().unwrap();
     let t = guard.get_or_insert_with(|| Timers {
         entries: BTreeMap::new(),
+        deadlines: HashMap::new(),
         notifier: Notifier::new(ctx.global),
         thread_started: false,
     });
@@ -767,6 +773,7 @@ pub extern "C" fn mana_rt_send_after(
         msg: payload,
     };
     t.entries.insert((deadline, r >> 4), entry);
+    t.deadlines.insert(r >> 4, deadline);
     drop(guard);
     TIMER_CV.notify_one();
     r
@@ -803,12 +810,11 @@ fn cancel_timer_entry(ref_id: u64) -> u64 {
     let Some(t) = guard.as_mut() else {
         return known().false_a;
     };
-    let Some(&key) = t.entries.keys().find(|key| key.1 == ref_id) else {
+    let Some(deadline) = t.deadlines.remove(&ref_id) else {
         return known().false_a;
     };
-    t.entries.remove(&key);
-    let left = key
-        .0
+    t.entries.remove(&(deadline, ref_id));
+    let left = deadline
         .saturating_duration_since(std::time::Instant::now())
         .as_millis() as u64;
     (left << 3) | TAG_SMALL

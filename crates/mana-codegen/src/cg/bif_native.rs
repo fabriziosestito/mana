@@ -571,11 +571,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         call_args.extend(argv.iter().map(|&v| BasicMetadataValueEnum::from(v)));
         let call = self
             .builder
-            .build_call(
-                self.rt_pt_i64(helper),
-                &[self.ctx_val().into(), argv[0].into()],
-                "uconv",
-            )
+            .build_call(callee, &call_args, "uconv")
             .map_err(be)?;
         let v = call_result(call)?.into_int_value();
         self.check_exc(f, v)
@@ -976,11 +972,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("close", 1) => Some(F_CLOSE),
             ("read", 2) => Some(F_READ),
             ("write", 2) => Some(F_WRITE),
-            ("make_symlink", 2) => Some(F_MAKE_SYMLINK),
             ("position", 2) => Some(F_POSITION),
             ("delete", 1) => Some(F_DELETE),
             ("rename", 2) => Some(F_RENAME),
             ("make_dir", 1) => Some(F_MAKE_DIR),
+            ("make_symlink", 2) => Some(F_MAKE_SYMLINK),
             ("del_dir", 1) => Some(F_DEL_DIR),
             ("list_dir", 1) | ("list_dir_all", 1) => Some(F_LIST_DIR),
             ("read_file_info", 1) => Some(F_FILE_INFO),

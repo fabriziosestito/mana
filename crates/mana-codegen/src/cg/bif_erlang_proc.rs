@@ -75,36 +75,34 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .map_err(be)?;
                 Ok(call_result(call)?.into_int_value())
             }
-            ("link", 1) => {
-                self.builder
+            ("link" | "unlink" | "node", 1) => {
+                let helper = match name {
+                    "link" => "mana_rt_link",
+                    "unlink" => "mana_rt_unlink",
+                    _ => "mana_rt_node1",
+                };
+                let call = self
+                    .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_link"),
+                        self.rt_pt_i64(helper),
                         &[self.ctx_val().into(), argv[0].into()],
-                        "",
+                        "link",
                     )
                     .map_err(be)?;
-                self.atom_term("true")
-            }
-            ("unlink", 1) => {
-                self.builder
-                    .build_call(
-                        self.rt_pt_i64("mana_rt_unlink"),
-                        &[self.ctx_val().into(), argv[0].into()],
-                        "",
-                    )
-                    .map_err(be)?;
-                self.atom_term("true")
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
             }
             ("monitor", 2) => {
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_monitor"),
-                        &[self.ctx_val().into(), argv[1].into()],
+                        self.rt_ptt_i64("mana_rt_monitor"),
+                        &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
                         "mref",
                     )
                     .map_err(be)?;
-                Ok(call_result(call)?.into_int_value())
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
             }
             ("demonitor", 1) => {
                 self.builder
@@ -195,40 +193,49 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("exit", 2) => {
+            ("exit" | "!" | "send", 2) => {
+                let helper = if name == "exit" {
+                    "mana_rt_exit2"
+                } else {
+                    "mana_rt_send"
+                };
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_fn("mana_rt_exit2", || {
-                            self.i64t.fn_type(
-                                &[
-                                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                ],
-                                false,
-                            )
-                        }),
+                        self.rt_ptt_i64(helper),
                         &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                        "",
+                        "sig",
                     )
                     .map_err(be)?;
-                let _ = call;
-                self.atom_term("true")
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
             }
-            ("!", 2) | ("send", 2) | ("send", 3) => {
-                self.builder
+            ("send" | "monitor", 3) => {
+                let helper = if name == "send" {
+                    "mana_rt_send3"
+                } else {
+                    "mana_rt_monitor3"
+                };
+                let callee = self.rt_fn(helper, || {
+                    let int = BasicMetadataTypeEnum::IntType(self.i64t);
+                    let ctx = BasicMetadataTypeEnum::PointerType(self.ptrt);
+                    self.i64t.fn_type(&[ctx, int, int, int], false)
+                });
+                let call = self
+                    .builder
                     .build_call(
-                        self.rt_send(),
-                        &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                        "",
+                        callee,
+                        &[
+                            self.ctx_val().into(),
+                            argv[0].into(),
+                            argv[1].into(),
+                            argv[2].into(),
+                        ],
+                        "sig3",
                     )
                     .map_err(be)?;
-                if argv.len() == 3 {
-                    self.atom_term("ok")
-                } else {
-                    Ok(argv[1])
-                }
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
             }
             ("apply", 3) | ("apply", 2) => {
                 let helper = if argv.len() == 3 {
@@ -442,18 +449,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("monitor", 3) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_ptt_i64("mana_rt_monitor3"),
-                        &[self.ctx_val().into(), argv[1].into(), argv[2].into()],
-                        "mon3",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
             ("send_after", 3 | 4) | ("start_timer", 3 | 4) => {
                 let opts = argv.get(3).copied().unwrap_or_else(|| self.nil());
                 let callee = self.rt_fn("mana_rt_send_after", || {
@@ -579,7 +574,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("get_module_info", 1) => Ok(self.nil()),
+            ("get_module_info", 1) => {
+                let call = self
+                    .builder
+                    .build_call(
+                        self.rt_pt_i64("mana_rt_get_module_info_all"),
+                        &[self.ctx_val().into(), argv[0].into()],
+                        "gmi",
+                    )
+                    .map_err(be)?;
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
+            }
             ("module_loaded", 1) => {
                 let call = self
                     .builder
@@ -773,7 +779,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         "fexp",
                     )
                     .map_err(be)?;
-                Ok(call_result(call)?.into_int_value())
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
             }
             ("system_info", 1) => {
                 let call = self
@@ -816,7 +823,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("garbage_collect", 0) => self.atom_term("true"),
             ("garbage_collect", 1) => self.atom_term("true"),
             ("is_port", 1) => self.atom_term("false"),
-            ("node", 0) | ("node", 1) => self.atom_term("nonode@nohost"),
+            ("node", 0) => self.atom_term("nonode@nohost"),
             ("nodes", 0) | ("nodes", 1) => Ok(self.nil()),
             ("is_alive", 0) => self.atom_term("false"),
             _ => return Ok(None),
