@@ -184,9 +184,9 @@ An `--entry` build does not apply the configuration of the project.
 
 `mix mana.compile --app` generates a `Mana.AppBoot` module that replaces the boot script of a release:
 
-- It holds the merged compile-time configuration as data.
+- It holds the merged compile-time configuration as data and sets it before it starts an application.
 - It contains the code of `config/runtime.exs`, which runs at boot and reads the environment of the process.
-- It calls `start/2` on the callback module of each application in dependency order.
+- It starts the applications in dependency order with `application:start(App, permanent)`. If one of them ends or cannot start, the program ends with status 1.
 
 The task removes the code reloader, live reload, and watchers from the configuration, because a native binary has no build tools. Plugs initialize at compile time.
 

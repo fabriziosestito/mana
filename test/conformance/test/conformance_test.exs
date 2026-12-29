@@ -128,6 +128,17 @@ defmodule ConformanceTest do
   # both runtimes (the native binary and a plain `elixir -pa`, with no Mix
   # on either side). The served landing page facts must agree.
   describe "release-style application boot" do
+    test "boot_app starts, stops and fails as on BEAM" do
+      out = compile_boot_app("boot", ["--app"])
+
+      for mode <- ~w(stop stop_status stop_inside sigterm sigquit restart permanent_ends halt
+                     error raises bad_return child_fails phase_fails) do
+        env = [{"BOOT_MODE", mode}]
+        native = System.cmd(Path.join(out, "app"), [], env: env)
+        assert {mode, native} == {mode, boot_app_on_beam(out, "Mana.AppBoot.main()", env)}
+      end
+    end
+
     test "a program starts an application that only its .app file describes" do
       for {name, entry} <- [literal: "BootApp.Entry", dynamic: "BootApp.DynamicEntry"] do
         out = compile_boot_app("boot_#{name}", ["--entry", "#{entry}.go/0"])
