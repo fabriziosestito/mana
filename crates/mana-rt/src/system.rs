@@ -223,6 +223,104 @@ pub extern "C" fn mana_rt_phash2(ctx: *mut ProcCtx, t: u64, range: u64) -> u64 {
     (((h % modulus) as i64) << 3) as u64 | TAG_SMALL
 }
 
+const PHASH: [u32; 14] = [
+    268440163, 268439161, 268435459, 268436141, 268438633, 268437017, 268438039, 268437511,
+    268439627, 268440479, 268440577, 268440581, 268440593, 268440611,
+];
+
+/// The hash of an atom in the atom table of BEAM.
+fn atom_hash(name: &[u8]) -> u32 {
+    // Text that is latin1 has the hash of its latin1 bytes.
+    let mut hash = 0u32;
+    let mut bytes = name.iter().copied().peekable();
+    while let Some(mut b) = bytes.next() {
+        if b & 0xfe == 0xc2 {
+            if let Some(next) = bytes.next_if(|n| n & 0xc0 == 0x80) {
+                b = (b << 6) | (next & 0x3f);
+            }
+        }
+        hash = (hash << 4).wrapping_add(b as u32);
+        let high = hash & 0xf000_0000;
+        hash ^= high >> 24;
+        hash ^= high;
+    }
+    hash
+}
+
+/// `erlang:phash/2` is the same on every BEAM. The order of the elements of
+/// `dict` and of version 1 of `sets` depends on it.
+fn phash_term(ctx: &ProcCtx, t: u64, hash: &mut u32) {
+    let step = |hash: &mut u32, prime: usize, v: u32| {
+        *hash = hash.wrapping_mul(PHASH[prime - 1]).wrapping_add(v);
+    };
+    if let Some((negative, mag)) = int_mag(t) {
+        let high = mag
+            .last()
+            .map_or(4, |&limb| if limb >> 32 == 0 { 4 } else { 8 });
+        let limbs = if mag.is_empty() { vec![0] } else { mag };
+        for (i, limb) in limbs.iter().enumerate() {
+            let len = if i + 1 == limbs.len() { high } else { 8 };
+            for b in &limb.to_le_bytes()[..len] {
+                step(hash, 2, *b as u32);
+            }
+        }
+        *hash = hash.wrapping_mul(PHASH[if negative { 3 } else { 2 }]);
+        return;
+    }
+    if let Some(elems) = tuple_elems(t) {
+        for &e in elems {
+            phash_term(ctx, e, hash);
+        }
+        return step(hash, 9, elems.len() as u32);
+    }
+    if bin_parts(t).is_some() {
+        let bytes = bin_bytes(ctx, t);
+        for &b in bytes {
+            step(hash, 1, b as u32);
+        }
+        return step(hash, 4, bytes.len() as u32);
+    }
+    if let Some((x, _)) = num_of(t) {
+        let bits = if x == 0.0 { 0 } else { x.to_bits() };
+        return step(hash, 6, (bits >> 32) as u32 ^ bits as u32);
+    }
+    match t & TAG_MASK {
+        _ if t == NIL => step(hash, 3, 1),
+        TAG_ATOM => step(hash, 1, atom_hash(atom_bytes(t))),
+        TAG_CONS => {
+            let mut cur = t;
+            while cur & TAG_MASK == TAG_CONS {
+                let p = (cur & !TAG_MASK) as *const u64;
+                let head = unsafe { *p };
+                match small_int(head).and_then(|c| u8::try_from(c).ok()) {
+                    Some(b) => step(hash, 2, b as u32),
+                    None => phash_term(ctx, head, hash),
+                }
+                cur = unsafe { *p.add(1) };
+            }
+            phash_term(ctx, cur, hash);
+            *hash = hash.wrapping_mul(PHASH[7]);
+        }
+        TAG_PID => step(hash, 5, (t >> 4) as u32),
+        _ => {
+            let mut wide = 0;
+            phash2_term(ctx, t, &mut wide);
+            step(hash, 13, (wide as u32).wrapping_add(PHASH[13]));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_phash(ctx: *mut ProcCtx, t: u64, range: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(range) = small_int(range).filter(|r| (1..=1 << 32).contains(r)) else {
+        return raise_badarg(ctx);
+    };
+    let mut hash = 0;
+    phash_term(ctx, t, &mut hash);
+    ((1 + hash as u64 % range as u64) << 3) | TAG_SMALL
+}
+
 pub(crate) static UNIQUE_INTEGER: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(1);
 

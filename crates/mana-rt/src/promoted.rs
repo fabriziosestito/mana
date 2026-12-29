@@ -42,7 +42,7 @@ impl From<Eternal> for Promoted {
     }
 }
 
-fn is_immediate(t: u64) -> bool {
+pub(crate) fn is_immediate(t: u64) -> bool {
     matches!(t & TAG_MASK, TAG_SMALL | TAG_ATOM | TAG_PID) || t == NIL
 }
 

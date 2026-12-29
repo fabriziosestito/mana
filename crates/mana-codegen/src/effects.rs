@@ -171,6 +171,18 @@ pub(crate) fn erlang_may_raise(name: &str, args: &[Expr]) -> bool {
             | ("iolist_to_iovec", 1)
             | ("md5" | "md5_final", 1)
             | ("md5_update", 2)
+            | ("crc32" | "adler32", 1 | 2)
+            | ("crc32_combine" | "adler32_combine", 3)
+            | ("phash", 2)
+            | ("external_size", 1 | 2)
+            | (
+                "append" | "subtract" | "append_element" | "delete_element",
+                2
+            )
+            | ("insert_element", 3)
+            | ("make_tuple", 2 | 3)
+            | ("is_record", 2)
+            | ("size" | "bitstring_to_list", 1)
             | ("time_offset", 1)
             | ("open_port", 2)
             | ("port_close", 1)

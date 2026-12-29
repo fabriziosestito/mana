@@ -166,6 +166,37 @@ pub extern "C" fn mana_rt_pd_keys(ctx: *mut ProcCtx) -> u64 {
     roots.get(list)
 }
 
+/// `erlang:erase/0`
+#[no_mangle]
+pub extern "C" fn mana_rt_pd_erase_all(ctx: *mut ProcCtx) -> u64 {
+    let all = mana_rt_pd_get_all(ctx);
+    cur_proc(unsafe { &*ctx }).pdict.lock().clear();
+    all
+}
+
+/// `erlang:get_keys/1`: the keys of a value.
+#[no_mangle]
+pub extern "C" fn mana_rt_pd_keys_of(ctx: *mut ProcCtx, v: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let keys: Vec<u64> = cur_proc(ctx)
+        .pdict
+        .lock()
+        .iter()
+        .filter(|&&(_, x)| mana_rt_eq_exact(x, v) == 1)
+        .map(|&(k, _)| k)
+        .collect();
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    for &k in &keys {
+        roots.push(k);
+    }
+    for i in 0..keys.len() {
+        let key = roots.get(list + 1 + i);
+        roots.prepend(list, key);
+    }
+    roots.get(list)
+}
+
 pub(crate) fn is_proc_lib(p: &Process) -> bool {
     let key = atom_intern(b"$initial_call");
     p.pdict.lock().iter().any(|&(k, _)| k == key)

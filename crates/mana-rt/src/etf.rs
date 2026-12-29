@@ -351,6 +351,16 @@ pub extern "C" fn mana_rt_term_to_binary(ctx: *mut ProcCtx, t: u64, _opts: u64) 
 }
 
 #[no_mangle]
+pub extern "C" fn mana_rt_external_size(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut out = vec![VERSION_MAGIC];
+    if etf_encode(ctx, t, &mut out).is_err() {
+        return raise_badarg(ctx);
+    }
+    ((out.len() as u64) << 3) | TAG_SMALL
+}
+
+#[no_mangle]
 pub extern "C" fn mana_rt_binary_to_term(ctx: *mut ProcCtx, bin: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let Some((bp, blen)) = bin_parts(bin) else {

@@ -435,3 +435,157 @@ pub extern "C" fn mana_rt_lists_keyfind(
     }
     known().false_a
 }
+
+/// A tuple of the words that `fill` writes. It gets the new elements and the
+/// roots `terms`, in their order.
+fn build_tuple(
+    ctx: &mut ProcCtx,
+    len: usize,
+    terms: &[u64],
+    fill: impl FnOnce(&mut [u64], &dyn Fn(usize) -> u64),
+) -> u64 {
+    let mut roots = Roots::new(ctx);
+    for &t in terms {
+        roots.push(t);
+    }
+    let p = alloc_nursery(roots.ctx, 1 + len);
+    let elems = unsafe {
+        *p = ((len as u64) << 8) | KIND_TUPLE;
+        std::ptr::write_bytes(p.add(1), 0, len);
+        std::slice::from_raw_parts_mut(p.add(1), len)
+    };
+    fill(elems, &|i| roots.get(i));
+    p as u64
+}
+
+/// The most elements that BEAM allows.
+const MAX_TUPLE: i64 = (1 << 24) - 1;
+
+fn tuple_index(t: u64, max: usize) -> Option<usize> {
+    small_int(t)
+        .and_then(|i| usize::try_from(i).ok())
+        .filter(|&i| (1..=max).contains(&i))
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_insert_element(ctx: *mut ProcCtx, index: u64, tuple: u64, v: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(n) = tuple_elems(tuple).map(<[u64]>::len) else {
+        return raise_badarg(ctx);
+    };
+    let Some(at) = tuple_index(index, n + 1).map(|i| i - 1) else {
+        return raise_badarg(ctx);
+    };
+    build_tuple(ctx, n + 1, &[tuple, v], |out, root| {
+        let old = tuple_elems(root(0)).unwrap();
+        out[..at].copy_from_slice(&old[..at]);
+        out[at] = root(1);
+        out[at + 1..].copy_from_slice(&old[at..]);
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_append_element(ctx: *mut ProcCtx, tuple: u64, v: u64) -> u64 {
+    match tuple_elems(tuple) {
+        Some(elems) => {
+            let index = ((elems.len() as u64 + 1) << 3) | TAG_SMALL;
+            mana_rt_insert_element(ctx, index, tuple, v)
+        }
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_delete_element(ctx: *mut ProcCtx, index: u64, tuple: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(n) = tuple_elems(tuple).map(<[u64]>::len) else {
+        return raise_badarg(ctx);
+    };
+    let Some(at) = tuple_index(index, n).map(|i| i - 1) else {
+        return raise_badarg(ctx);
+    };
+    build_tuple(ctx, n - 1, &[tuple], |out, root| {
+        let old = tuple_elems(root(0)).unwrap();
+        out[..at].copy_from_slice(&old[..at]);
+        out[at..].copy_from_slice(&old[at + 1..]);
+    })
+}
+
+/// `init` is a list of `{Position, Value}`.
+#[no_mangle]
+pub extern "C" fn mana_rt_make_tuple(ctx: *mut ProcCtx, arity: u64, v: u64, init: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let arity = small_int(arity).filter(|n| (0..=MAX_TUPLE).contains(n));
+    let (Some(n), Some(init)) = (arity, list_elems(init)) else {
+        return raise_badarg(ctx);
+    };
+    let n = n as usize;
+    let valid = init
+        .iter()
+        .all(|&t| matches!(tuple_elems(t), Some(&[at, _]) if tuple_index(at, n).is_some()));
+    if !valid {
+        return raise_badarg(ctx);
+    }
+    let terms: Vec<u64> = std::iter::once(v).chain(init).collect();
+    build_tuple(ctx, n, &terms, |out, root| {
+        out.fill(root(0));
+        for i in 1..terms.len() {
+            if let Some(&[at, v]) = tuple_elems(root(i)) {
+                out[(at >> 3) as usize - 1] = v;
+            }
+        }
+    })
+}
+
+/// `erlang:is_record/2`
+#[no_mangle]
+pub extern "C" fn mana_rt_is_record2(ctx: *mut ProcCtx, t: u64, tag: u64) -> u64 {
+    if tag & TAG_MASK != TAG_ATOM {
+        return raise_badarg(unsafe { &mut *ctx });
+    }
+    let k = known();
+    match tuple_elems(t) {
+        Some([first, ..]) if *first == tag => k.true_a,
+        _ => k.false_a,
+    }
+}
+
+/// `erlang:size/1` of a tuple or a binary.
+#[no_mangle]
+pub extern "C" fn mana_rt_size(ctx: *mut ProcCtx, t: u64) -> u64 {
+    match tuple_elems(t)
+        .map(<[u64]>::len)
+        .or(bin_parts(t).map(|p| p.1))
+    {
+        Some(n) => ((n as u64) << 3) | TAG_SMALL,
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+/// `erts_debug:same/2`
+#[no_mangle]
+pub extern "C" fn mana_rt_same(_: *mut ProcCtx, a: u64, b: u64) -> u64 {
+    bool_term(a == b)
+}
+
+/// `erts_debug:flat_size/1`: the words on the heap without sharing.
+#[no_mangle]
+pub extern "C" fn mana_rt_flat_size(_: *mut ProcCtx, t: u64) -> u64 {
+    let mut words = 0;
+    let mut todo = vec![t];
+    while let Some(t) = todo.pop() {
+        if is_immediate(t) {
+            continue;
+        }
+        if t & TAG_MASK == TAG_CONS {
+            let p = (t & !TAG_MASK) as *const u64;
+            words += 2;
+            todo.extend(unsafe { [*p, *p.add(1)] });
+            continue;
+        }
+        let p = t as *mut u64;
+        words += 1 + payload_words(unsafe { *p });
+        unsafe { scan_fields(p, false, &mut |slot| todo.push(*slot)) };
+    }
+    ((words as u64) << 3) | TAG_SMALL
+}

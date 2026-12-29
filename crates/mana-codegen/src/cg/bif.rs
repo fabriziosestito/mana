@@ -175,7 +175,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if let Some(v) = self.bif_lists_tuples_maps(f, name, &argv)? {
             return Ok(v);
         }
+        let small = |n: u64| self.i64t.const_int((n << 3) | TAG_SMALL, false);
         match (name, argv.len()) {
+            ("make_tuple", 2) | ("external_size", 1) => argv.push(self.nil()),
+            ("crc32", 1) => argv.insert(0, small(0)),
+            ("adler32", 1) => argv.insert(0, small(1)),
             ("time_offset", 0) => argv.push(self.atom_term("native")?),
             _ => {}
         }
