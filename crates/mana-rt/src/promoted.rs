@@ -127,6 +127,21 @@ pub(crate) fn shared_list(ctx: &mut ProcCtx, items: &[Promoted]) -> Promoted {
     Promoted(tail)
 }
 
+/// A map with atom keys, which are in term order.
+pub(crate) fn shared_atom_map(ctx: &mut ProcCtx, pairs: &[(&[u8], Promoted)]) -> Promoted {
+    let n = pairs.len();
+    let p = alloc_shared(ctx, 1 + 2 * n);
+    debug_assert!(pairs.is_sorted_by_key(|(k, _)| *k));
+    unsafe {
+        *p = ((n as u64) << 8) | KIND_MAP;
+        for (i, (k, v)) in pairs.iter().enumerate() {
+            *p.add(1 + i) = atom_intern(k);
+            *p.add(1 + n + i) = v.0;
+        }
+    }
+    Promoted(p as u64)
+}
+
 pub(crate) fn shared_bin(ctx: &mut ProcCtx, bytes: &[u8]) -> Promoted {
     let words = 1 + bytes.len().div_ceil(8);
     let p = alloc_shared(ctx, words);

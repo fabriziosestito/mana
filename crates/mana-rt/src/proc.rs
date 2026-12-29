@@ -2,7 +2,11 @@ use super::*;
 
 #[no_mangle]
 pub extern "C" fn mana_rt_spawn_link(ctx: *mut ProcCtx, closure: u64) -> u64 {
-    spawn_fun(unsafe { &mut *ctx }, closure, true, None).unwrap_or(0)
+    let opts = SpawnOpts {
+        link: true,
+        ..SpawnOpts::default()
+    };
+    spawn_fun(unsafe { &mut *ctx }, closure, opts).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -11,21 +15,20 @@ pub extern "C" fn mana_rt_spawn_monitor(ctx: *mut ProcCtx, closure: u64) -> u64 
     if fun_arity(closure) != Some(0) {
         return 0;
     }
-    spawn_fun(
-        unsafe { &mut *ctx },
-        closure,
-        false,
-        Some(MonitorOpts::new()),
-    )
-    .unwrap_or(0)
+    let opts = SpawnOpts {
+        monitor: Some(MonitorOpts::new()),
+        ..SpawnOpts::default()
+    };
+    spawn_fun(unsafe { &mut *ctx }, closure, opts).unwrap_or(0)
 }
 
 /// Returns `None` if `fun` is not a fun. A wrong arity is an error of the new
 /// process.
-fn spawn_fun(ctx: &mut ProcCtx, fun: u64, link: bool, monitor: Option<MonitorOpts>) -> Option<u64> {
+fn spawn_fun(ctx: &mut ProcCtx, fun: u64, opts: SpawnOpts) -> Option<u64> {
     fun_arity(fun)?;
     let closure = promote_term(ctx, fun);
-    Some(spawn_process(ctx, closure, link, monitor))
+    let origin = Origin::fun(Some(ctx.current));
+    Some(spawn_process(ctx, closure, origin, opts))
 }
 
 pub(crate) fn spawn_mfa_inner(
@@ -33,22 +36,30 @@ pub(crate) fn spawn_mfa_inner(
     m: u64,
     f: u64,
     args: u64,
-    link: bool,
-    monitor: Option<MonitorOpts>,
+    opts: SpawnOpts,
 ) -> u64 {
     let mfa = [m, f, args].map(|t| promote_term(ctx, t));
     let pending = shared_tuple(ctx, &mfa);
-    spawn_process(ctx, pending, link, monitor)
+    let origin = Origin {
+        module: m,
+        function: f,
+        arity: proper_list_len(args, usize::MAX).unwrap_or(0),
+        ..Origin::fun(Some(ctx.current))
+    };
+    spawn_process(ctx, pending, origin, opts)
 }
 
 /// `closure` is a fun or an `{M, F, Args}` tuple. Returns the pid,
 /// or `{Pid, Ref}` with `monitor`.
-fn spawn_process(
-    ctx: &mut ProcCtx,
-    closure: Promoted,
-    link: bool,
-    monitor: Option<MonitorOpts>,
-) -> u64 {
+fn spawn_process(ctx: &mut ProcCtx, closure: Promoted, mut origin: Origin, opts: SpawnOpts) -> u64 {
+    if let Some(priority) = opts.priority {
+        origin.priority = AtomicU64::new(priority);
+    }
+    if let Some(data) = opts.message_queue_data {
+        origin.message_queue_data = AtomicU64::new(data);
+    }
+    let leader = cur_proc(ctx).origin.group_leader.load(Ordering::Relaxed);
+    origin.group_leader = AtomicU64::new(leader);
     let global = ctx.global;
     let home = if global.n_scheds == 1 {
         0
@@ -61,14 +72,17 @@ fn spawn_process(
             home,
             make_coroutine(global, home, new_stack(STACK_BYTES)),
             Some(closure),
+            origin,
         ),
     );
     let pid = make_pid(id);
     // Before the process is in a queue: it can exit as soon as it runs.
-    if link {
+    if opts.link {
         mana_rt_link(ctx, pid);
     }
-    let monitor_ref = monitor.map(|opts| monitor_process(ctx, Some(id), None, opts));
+    let monitor_ref = opts
+        .monitor
+        .map(|opts| monitor_process(ctx, Some(id), None, opts));
     if home == ctx.sched_id {
         ctx.run_q.push_back(id);
     } else {
@@ -87,7 +101,11 @@ pub extern "C" fn mana_rt_spawn_link_mfa(ctx: *mut ProcCtx, m: u64, f: u64, args
     if m & TAG_MASK != TAG_ATOM || f & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
-    spawn_mfa_inner(ctx, m, f, args, true, None)
+    let opts = SpawnOpts {
+        link: true,
+        ..SpawnOpts::default()
+    };
+    spawn_mfa_inner(ctx, m, f, args, opts)
 }
 
 #[no_mangle]
@@ -102,10 +120,10 @@ pub extern "C" fn mana_rt_spawn_opt_mfa(
     if m & TAG_MASK != TAG_ATOM || f & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctxr);
     }
-    let Some(SpawnOpts { link, monitor }) = SpawnOpts::parse(opts) else {
+    let Some(opts) = SpawnOpts::parse(opts) else {
         return raise_badarg(ctxr);
     };
-    spawn_mfa_inner(ctxr, m, f, args, link, monitor)
+    spawn_mfa_inner(ctxr, m, f, args, opts)
 }
 
 #[no_mangle]
@@ -280,199 +298,12 @@ pub extern "C" fn mana_rt_unregister(ctx: *mut ProcCtx, name: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_process_info2(ctx: *mut ProcCtx, pid: u64, item: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if pid & 0xF != PID_TAG4 {
-        return raise_badarg(ctx);
-    }
-    if item == NIL || item & TAG_MASK == TAG_CONS {
-        return process_info_list(ctx, pid, item);
-    }
-    if item & TAG_MASK != TAG_ATOM || !PROCESS_INFO_ITEMS.contains(&atom_bytes(item)) {
-        return raise_badarg(ctx);
-    }
-    let id = (pid >> 4) as usize;
-    let Some(cell) = proc_ref(ctx.global, id) else {
-        return known().undefined;
-    };
-    let p = unsafe { proc_mut(cell) };
-    match atom_bytes(item) {
-        b"registered_name" => {
-            let guard = NAME_REGISTRY.lock().unwrap();
-            let name = guard
-                .as_ref()
-                .and_then(|m| m.iter().find(|&(_, &p)| p == id).map(|(&n, _)| n));
-            drop(guard);
-            match name {
-                Some(n) => {
-                    let t = alloc_nursery(ctx, 3);
-                    unsafe {
-                        *t = (2 << 8) | KIND_TUPLE;
-                        *t.add(1) = item;
-                        *t.add(2) = n;
-                    }
-                    t as u64
-                }
-                None => NIL, // BEAM returns [] for an unnamed live process.
-            }
-        }
-        b"dictionary" => {
-            let saved = ctx.roots_head;
-            let mut fr = [0u64, 1, 0];
-            fr[0] = saved;
-            ctx.roots_head = fr.as_ptr() as u64;
-            fr[2] = pdict_to_list(ctx, id);
-            let t = alloc_nursery(ctx, 3);
-            unsafe {
-                *t = (2 << 8) | KIND_TUPLE;
-                *t.add(1) = item;
-                *t.add(2) = fr[2];
-            }
-            ctx.roots_head = saved;
-            t as u64
-        }
-        b"trap_exit" => {
-            let v = if p.lstate.lock().trap_exit {
-                known().true_a
-            } else {
-                known().false_a
-            };
-            let t = alloc_nursery(ctx, 3);
-            unsafe {
-                *t = (2 << 8) | KIND_TUPLE;
-                *t.add(1) = item;
-                *t.add(2) = v;
-            }
-            t as u64
-        }
-        b"links" => {
-            let links = p.lstate.lock().links.clone();
-            let saved = ctx.roots_head;
-            let mut fr = [saved, 1, NIL];
-            ctx.roots_head = fr.as_ptr() as u64;
-            for linked in links {
-                let cell = alloc_nursery(ctx, 2);
-                unsafe {
-                    *cell = make_pid(linked);
-                    *cell.add(1) = fr[2];
-                }
-                fr[2] = cell as u64 | TAG_CONS;
-            }
-            let t = alloc_nursery(ctx, 3);
-            unsafe {
-                *t = (2 << 8) | KIND_TUPLE;
-                *t.add(1) = item;
-                *t.add(2) = fr[2];
-            }
-            ctx.roots_head = saved;
-            t as u64
-        }
-        b"current_stacktrace" => {
-            // TODO(stacktraces): the runtime does not build stacktraces.
-            let t = alloc_nursery(ctx, 3);
-            unsafe {
-                *t = (2 << 8) | KIND_TUPLE;
-                *t.add(1) = item;
-                *t.add(2) = NIL;
-            }
-            t as u64
-        }
-        b"message_queue_len" => {
-            let n = p.private.len() + p.ingress.len();
-            let t = alloc_nursery(ctx, 3);
-            unsafe {
-                *t = (2 << 8) | KIND_TUPLE;
-                *t.add(1) = item;
-                *t.add(2) = ((n as u64) << 3) | TAG_SMALL;
-            }
-            t as u64
-        }
-        // TODO(process-info): the items that the runtime does not track.
-        _ => known().undefined,
-    }
-}
-
-/// The items of BEAM. Any other item is a badarg.
-const PROCESS_INFO_ITEMS: &[&[u8]] = &[
-    b"async_dist",
-    b"backtrace",
-    b"binary",
-    b"catchlevel",
-    b"current_function",
-    b"current_location",
-    b"current_stacktrace",
-    b"dictionary",
-    b"error_handler",
-    b"garbage_collection",
-    b"garbage_collection_info",
-    b"group_leader",
-    b"heap_size",
-    b"initial_call",
-    b"label",
-    b"last_calls",
-    b"links",
-    b"memory",
-    b"message_queue_data",
-    b"message_queue_len",
-    b"messages",
-    b"min_bin_vheap_size",
-    b"min_heap_size",
-    b"monitored_by",
-    b"monitors",
-    b"parent",
-    b"priority",
-    b"priority_messages",
-    b"reductions",
-    b"registered_name",
-    b"sequential_trace_token",
-    b"stack_size",
-    b"status",
-    b"suspending",
-    b"total_heap_size",
-    b"trace",
-    b"trap_exit",
-];
-
-fn process_info_list(ctx: &mut ProcCtx, pid: u64, items: u64) -> u64 {
-    let mut names = Vec::new();
-    let mut cur = items;
-    while cur & TAG_MASK == TAG_CONS {
-        let p = (cur & !TAG_MASK) as *const u64;
-        let item = unsafe { *p };
-        if item & TAG_MASK != TAG_ATOM || !PROCESS_INFO_ITEMS.contains(&atom_bytes(item)) {
-            return raise_badarg(ctx);
-        }
-        names.push(item);
-        cur = unsafe { *p.add(1) };
-    }
-    if cur != NIL {
-        return raise_badarg(ctx);
-    }
-    let id = (pid >> 4) as usize;
-    let mut roots = Roots::new(ctx);
-    let list = roots.push(NIL);
-    for &item in names.iter().rev() {
-        let info = mana_rt_process_info2(roots.ctx, pid, item);
-        let pair = if type_rank(info) == 5 {
-            info
-        } else {
-            shared_tuple(roots.ctx, &[item, info].map(Promoted::immediate)).term()
-        };
-        roots.prepend(list, pair);
-    }
-    if proc_ref(roots.ctx.global, id).is_none() {
-        return known().undefined;
-    }
-    roots.get(list)
-}
-
-#[no_mangle]
 pub extern "C" fn mana_rt_spawn_opt_fun(ctx: *mut ProcCtx, fun: u64, opts: u64) -> u64 {
     let ctxr = unsafe { &mut *ctx };
-    let Some(SpawnOpts { link, monitor }) = SpawnOpts::parse(opts) else {
+    let Some(opts) = SpawnOpts::parse(opts) else {
         return raise_badarg(ctxr);
     };
-    spawn_fun(ctxr, fun, link, monitor).unwrap_or_else(|| raise_badarg(ctxr))
+    spawn_fun(ctxr, fun, opts).unwrap_or_else(|| raise_badarg(ctxr))
 }
 
 #[no_mangle]
@@ -489,7 +320,7 @@ pub extern "C" fn mana_rt_self(ctx: *mut ProcCtx) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn mana_rt_spawn(ctx: *mut ProcCtx, closure: u64) -> u64 {
-    spawn_fun(unsafe { &mut *ctx }, closure, false, None).unwrap_or(0)
+    spawn_fun(unsafe { &mut *ctx }, closure, SpawnOpts::default()).unwrap_or(0)
 }
 
 /// Returns the message.

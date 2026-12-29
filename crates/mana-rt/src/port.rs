@@ -682,6 +682,26 @@ pub(crate) fn port_owner_died(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
 }
 
 /// Runs `f` on an open port.
+fn shared_ports(ctx: &mut ProcCtx, has: impl Fn(&Port) -> bool) -> Vec<Promoted> {
+    let ids: Vec<usize> = {
+        let ports = PORTS.lock();
+        ports
+            .iter()
+            .filter(|(_, p)| has(p))
+            .map(|(id, _)| id)
+            .collect()
+    };
+    ids.into_iter().map(|id| shared_port(ctx, id)).collect()
+}
+
+pub(crate) fn ports_linked_to(ctx: &mut ProcCtx, pid: usize) -> Vec<Promoted> {
+    shared_ports(ctx, |port| port.links.contains(&pid))
+}
+
+pub(crate) fn ports_monitored_by(ctx: &mut ProcCtx, pid: usize) -> Vec<Promoted> {
+    shared_ports(ctx, |port| port.monitors.iter().any(|&(_, p)| p == pid))
+}
+
 fn with_port<T>(t: u64, f: impl FnOnce(&mut Port) -> T) -> Option<T> {
     PORTS.lock().get_mut(port_id(t)?).map(f)
 }

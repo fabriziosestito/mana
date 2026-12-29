@@ -74,6 +74,39 @@ pub(crate) struct Process {
     pub(crate) has_ports: AtomicBool,
     /// Set once. `process_death` then closes the files of the process.
     pub(crate) owns_files: AtomicBool,
+    pub(crate) origin: Origin,
+    /// The reductions of the slices that ended.
+    pub(crate) reductions: AtomicU64,
+    /// Where `message_queue` finds the answer of another scheduler.
+    pub(crate) queue_reply: Mutex<Option<Option<QueueInfo>>>,
+}
+
+/// What `process_info` tells of the start of a process, and the settings that
+/// have no effect here.
+pub(crate) struct Origin {
+    pub(crate) parent: Option<usize>,
+    pub(crate) module: u64,
+    pub(crate) function: u64,
+    pub(crate) arity: usize,
+    pub(crate) priority: AtomicU64,
+    pub(crate) message_queue_data: AtomicU64,
+    /// The pid of the group leader, or 0 for the one of the runtime.
+    pub(crate) group_leader: AtomicU64,
+}
+
+impl Origin {
+    /// The origin of a process that starts with a fun.
+    pub(crate) fn fun(parent: Option<usize>) -> Origin {
+        Origin {
+            parent,
+            module: atom_intern(b"erlang"),
+            function: atom_intern(b"apply"),
+            arity: 2,
+            priority: AtomicU64::new(known().normal),
+            message_queue_data: AtomicU64::new(atom_intern(b"on_heap")),
+            group_leader: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Process {
@@ -81,6 +114,7 @@ impl Process {
         home: usize,
         (coro, stack_guard): (ProcCoro, usize),
         pending_closure: Option<Promoted>,
+        origin: Origin,
     ) -> Process {
         Process {
             home,
@@ -105,6 +139,9 @@ impl Process {
             owns_sockets: AtomicBool::new(false),
             owns_files: AtomicBool::new(false),
             has_ports: AtomicBool::new(false),
+            origin,
+            reductions: AtomicU64::new(0),
+            queue_reply: Mutex::new(None),
         }
     }
 }
@@ -121,6 +158,8 @@ pub(crate) struct Watcher {
 pub(crate) struct Monitoring {
     pub(crate) ref_id: u64,
     pub(crate) pid: usize,
+    /// The registered name that the owner monitored.
+    pub(crate) name: Option<u64>,
 }
 
 #[derive(Default)]
@@ -145,9 +184,11 @@ pub(crate) struct SchedShared {
     /// New processes of this scheduler. A minor collection moves them to
     /// `ProcCtx::homed`.
     pub(crate) newborn: SegQueue<usize>,
+    /// Questions about the processes of this scheduler.
+    pub(crate) queue_requests: SegQueue<QueueRequest>,
     /// The value of `Global::epoch` when the scheduler last held no reference
     /// to a process, or `IDLE_EPOCH` while it sleeps.
-    pub(crate) epoch: std::sync::atomic::AtomicU64,
+    pub(crate) epoch: AtomicU64,
     pub(crate) cv: Condvar,
     pub(crate) cv_m: Mutex<bool>,
     pub(crate) ctx_addr: AtomicUsize,
@@ -172,7 +213,7 @@ pub(crate) struct Global {
     pub(crate) stw_cv: Condvar,
     pub(crate) spawn_rr: AtomicUsize,
     /// The number of dead processes.
-    pub(crate) epoch: std::sync::atomic::AtomicU64,
+    pub(crate) epoch: AtomicU64,
     pub(crate) shutdown: AtomicBool,
     pub(crate) gc_log: bool,
     pub(crate) gc_poison: bool,
@@ -246,7 +287,8 @@ pub extern "C" fn mana_rt_init() -> *mut ProcCtx {
             .map(|_| SchedShared {
                 inject: SegQueue::new(),
                 newborn: SegQueue::new(),
-                epoch: std::sync::atomic::AtomicU64::new(0),
+                queue_requests: SegQueue::new(),
+                epoch: AtomicU64::new(0),
                 cv: Condvar::new(),
                 cv_m: Mutex::new(false),
                 ctx_addr: AtomicUsize::new(0),
@@ -264,7 +306,7 @@ pub extern "C" fn mana_rt_init() -> *mut ProcCtx {
         }),
         stw_cv: Condvar::new(),
         spawn_rr: AtomicUsize::new(1),
-        epoch: std::sync::atomic::AtomicU64::new(0),
+        epoch: AtomicU64::new(0),
         shutdown: AtomicBool::new(false),
         gc_log: std::env::var_os("MANA_GC_LOG").is_some(),
         gc_poison: cfg!(debug_assertions) || std::env::var_os("MANA_GC_POISON").is_some(),
@@ -419,6 +461,21 @@ pub(crate) fn make_coroutine(
     })
 }
 
+/// A coroutine for a process of the runtime. `body` returns the result of the
+/// process, as a compiled function does.
+pub(crate) fn make_native_coroutine(
+    global: &'static Global,
+    home: usize,
+    body: impl FnOnce(&mut ProcCtx) -> u64 + 'static,
+) -> (ProcCoro, usize) {
+    coroutine_with_stack(new_stack(STACK_BYTES), move |yielder, _| {
+        let ctx = global.scheds[home].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
+        let ctx = unsafe { &mut *ctx };
+        cur_proc(ctx).yielder = yielder as *const _;
+        body(ctx)
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcCtx) -> u64) -> u64 {
     let global = unsafe { (*ctx).global };
@@ -434,7 +491,7 @@ pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcC
             let v = entry(ctx);
             finish_entry(ctx_ref, v)
         });
-        let pid = register_process(global, Process::new(0, coro, None));
+        let pid = register_process(global, Process::new(0, coro, None, Origin::fun(None)));
         debug_assert_eq!(pid, 0);
         unsafe { (*ctx).run_q.push_back(0) };
     }
@@ -470,6 +527,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         drain_port_events(ctx);
         drain_io_wakes(ctx);
         drain_io_active(ctx);
+        answer_queue_requests(ctx);
 
         // On every pass: a busy run queue must not hold back the other wakes.
         wake_expired(ctx);
@@ -519,6 +577,8 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         let resumed = coro.resume(());
         leave_stack();
         exit_if_stopped();
+        let spent = (REDUCTIONS_PER_SLICE - ctx.reductions).max(1) as u64;
+        p.reductions.fetch_add(spent, Ordering::Relaxed);
         match resumed {
             CoroutineResult::Yield(()) => {
                 if p.hibernating {

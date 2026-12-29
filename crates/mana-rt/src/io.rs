@@ -25,6 +25,11 @@ pub extern "C" fn mana_rt_io_put_chars(ctx: *mut ProcCtx, device: u64, data: u64
     if chardata_flatten(data, &mut out).is_err() || std::str::from_utf8(&out).is_err() {
         return raise_badarg(ctx);
     }
+    if let Some(leader) = other_leader(ctx) {
+        if atom_bytes(device) == b"standard_io" {
+            return leader_put_chars(ctx, leader, &out);
+        }
+    }
     if write_device(device, &out).is_err() {
         return raise_badarg(ctx);
     }

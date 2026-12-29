@@ -75,7 +75,8 @@
 //!   holds promotion and the types of the terms that can leave a scheduler.
 //! * `signals.rs` holds links, monitors, and exit signals. `proc.rs` holds
 //!   the spawn, send, and receive primops, the process dictionary, and the
-//!   name registry.
+//!   name registry. `process_info.rs` holds what a program can ask about a
+//!   process, and `group_leader.rs` the I/O server of the runtime.
 //! * `arith.rs` holds numbers, and `bigint.rs` holds the limb math.
 //!   `compare.rs` holds term order, equality, and the list and tuple BIFs.
 //!   `maps.rs`, `binary.rs`, `convert.rs`, `io.rs`, `etf.rs`, `re.rs`,
@@ -96,7 +97,7 @@
 use std::cell::UnsafeCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_queue::SegQueue;
@@ -122,6 +123,7 @@ mod ets;
 mod file;
 mod gc;
 mod gc_verify;
+mod group_leader;
 mod handles;
 mod io;
 mod maps;
@@ -131,6 +133,7 @@ mod overflow;
 mod port;
 mod prim_file;
 mod proc;
+mod process_info;
 mod promoted;
 mod re;
 mod reactor;
@@ -153,6 +156,7 @@ pub(crate) use ets::*;
 pub(crate) use file::*;
 pub(crate) use gc::*;
 pub(crate) use gc_verify::*;
+pub(crate) use group_leader::*;
 pub(crate) use handles::*;
 pub(crate) use io::*;
 pub(crate) use maps::*;
@@ -161,6 +165,7 @@ pub(crate) use overflow::*;
 pub(crate) use port::*;
 pub(crate) use prim_file::*;
 pub(crate) use proc::*;
+pub(crate) use process_info::*;
 pub(crate) use promoted::*;
 pub(crate) use reactor::*;
 pub(crate) use sched::*;

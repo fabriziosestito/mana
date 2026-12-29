@@ -122,6 +122,9 @@ pub(crate) fn walk_proc_shared_roots(p: &mut Process, mut f: impl FnMut(*mut u64
             f(v as *mut u64);
         }
     }
+    if let Some(Some(info)) = &mut *p.queue_reply.lock() {
+        f(info.messages.gc_slot());
+    }
     let mut ls = p.lstate.lock();
     if let Some(reason) = &mut ls.pending_kill {
         f(reason.gc_slot());

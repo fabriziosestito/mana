@@ -177,7 +177,7 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     if p.has_aliases {
         ALIASES.lock().unwrap().retain(|_, alias| alias.pid != pid);
     }
-    for Monitoring { ref_id, pid } in ls.monitoring {
+    for Monitoring { ref_id, pid, .. } in ls.monitoring {
         forget_watcher(g, pid, ref_id);
     }
 }
@@ -266,7 +266,7 @@ pub extern "C" fn mana_rt_unlink(ctx: *mut ProcCtx, pid: u64) -> u64 {
 }
 
 /// The name or pid that a 'DOWN' message shows.
-fn monitored_object(ctx: &mut ProcCtx, pid: usize, name: Option<u64>) -> Promoted {
+pub(crate) fn monitored_object(ctx: &mut ProcCtx, pid: usize, name: Option<u64>) -> Promoted {
     match name {
         Some(name) => shared_tuple(ctx, &[name, node_name()].map(Promoted::immediate)),
         None => Promoted::immediate(make_pid(pid)),
@@ -327,11 +327,11 @@ pub(crate) fn monitor_process(
     let me = ctx.current;
     let monitored = id.is_some_and(|id| {
         // This side first, as in `mana_rt_link`.
-        cur_proc(ctx)
-            .lstate
-            .lock()
-            .monitoring
-            .push(Monitoring { ref_id, pid: id });
+        cur_proc(ctx).lstate.lock().monitoring.push(Monitoring {
+            ref_id,
+            pid: id,
+            name,
+        });
         proc_ref(ctx.global, id).is_some_and(|cell| {
             let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
             if !ls.dead {
@@ -521,7 +521,7 @@ pub extern "C" fn mana_rt_unalias(ctx: *mut ProcCtx, alias: u64) -> u64 {
 }
 
 /// The elements of a proper list of options.
-fn list_items(list: u64) -> Option<Vec<u64>> {
+pub(crate) fn list_items(list: u64) -> Option<Vec<u64>> {
     let mut items = Vec::new();
     let mut cur = list;
     while cur & TAG_MASK == TAG_CONS {
@@ -549,7 +549,11 @@ pub(crate) fn option_pair(t: u64) -> Option<(&'static [u8], u64)> {
     (name & TAG_MASK == TAG_ATOM).then(|| (atom_bytes(name), value))
 }
 
-fn is_one_of(t: u64, names: &[&[u8]]) -> bool {
+pub(crate) const PRIORITIES: &[&[u8]] = &[b"low", b"normal", b"high", b"max"];
+
+pub(crate) const QUEUE_DATA: &[&[u8]] = &[b"on_heap", b"off_heap"];
+
+pub(crate) fn is_one_of(t: u64, names: &[&[u8]]) -> bool {
     t & TAG_MASK == TAG_ATOM && names.contains(&atom_bytes(t))
 }
 
@@ -586,18 +590,19 @@ impl MonitorOpts {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct SpawnOpts {
     pub(crate) link: bool,
     pub(crate) monitor: Option<MonitorOpts>,
+    pub(crate) priority: Option<u64>,
+    pub(crate) message_queue_data: Option<u64>,
 }
 
 impl SpawnOpts {
-    /// The options that set heap sizes and priorities have no effect.
+    /// The options that set heap sizes have no effect, and `process_info` only
+    /// reports the priority and the kind of the message queue.
     pub(crate) fn parse(list: u64) -> Option<SpawnOpts> {
-        let mut opts = SpawnOpts {
-            link: false,
-            monitor: None,
-        };
+        let mut opts = SpawnOpts::default();
         for item in list_items(list)? {
             if is_one_of(item, &[b"link"]) {
                 opts.link = true;
@@ -614,8 +619,14 @@ impl SpawnOpts {
                     opts.monitor = Some(MonitorOpts::parse(value)?);
                     true
                 }
-                b"priority" => is_one_of(value, &[b"low", b"normal", b"high", b"max"]),
-                b"message_queue_data" => is_one_of(value, &[b"on_heap", b"off_heap"]),
+                b"priority" => {
+                    opts.priority = Some(value);
+                    is_one_of(value, PRIORITIES)
+                }
+                b"message_queue_data" => {
+                    opts.message_queue_data = Some(value);
+                    is_one_of(value, QUEUE_DATA)
+                }
                 b"async_dist" => is_one_of(value, &[b"true", b"false"]),
                 b"fullsweep_after" | b"min_heap_size" | b"min_bin_vheap_size" => size,
                 b"max_heap_size" => size || type_rank(value) == 6,
@@ -655,6 +666,12 @@ pub extern "C" fn mana_rt_demonitor(ctx: *mut ProcCtx, r: u64, opts: u64) -> u64
         known().true_a
     } else {
         known().false_a
+    }
+}
+
+pub(crate) fn demonitor_flush(ctx: &mut ProcCtx, r: u64) {
+    if !remove_monitor(ctx, r) {
+        flush_down(cur_proc(ctx), r);
     }
 }
 

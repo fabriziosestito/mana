@@ -359,14 +359,26 @@ pub extern "C" fn mana_rt_process_flag(ctx: *mut ProcCtx, flag: u64, value: u64)
     if flag & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
+    let size = value & TAG_MASK == TAG_SMALL && value as i64 >= 0;
+    let boolean = value == known().true_a || value == known().false_a;
+    let small = |v: usize| ((v as u64) << 3) | TAG_SMALL;
+    let origin = &cur_proc(ctx).origin;
     match atom_bytes(flag) {
-        b"trap_exit" => mana_rt_trap_exit(ctxp, value),
-        b"priority" => atom_intern(b"normal"),
-        b"message_queue_data" => atom_intern(b"off_heap"),
-        b"min_heap_size" | b"min_bin_vheap_size" | b"max_heap_size" | b"fullsweep_after" => {
-            TAG_SMALL
+        b"trap_exit" if boolean => mana_rt_trap_exit(ctxp, value),
+        b"priority" if is_one_of(value, PRIORITIES) => {
+            origin.priority.swap(value, Ordering::Relaxed)
         }
-        b"sensitive" | b"error_handler" => known().false_a,
+        b"message_queue_data" if is_one_of(value, QUEUE_DATA) => {
+            origin.message_queue_data.swap(value, Ordering::Relaxed)
+        }
+        // The settings below have no effect.
+        b"min_heap_size" if size => small(MIN_HEAP_SIZE),
+        b"min_bin_vheap_size" if size => small(MIN_BIN_VHEAP_SIZE),
+        b"fullsweep_after" if size => small(FULLSWEEP_AFTER),
+        b"max_heap_size" if size || type_rank(value) == 6 => max_heap_size(ctx).term(),
+        b"save_calls" if size => small(0),
+        b"sensitive" | b"async_dist" if boolean => known().false_a,
+        b"error_handler" if value & TAG_MASK == TAG_ATOM => atom_intern(b"error_handler"),
         _ => raise_badarg(ctx),
     }
 }
