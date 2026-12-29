@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 #[no_mangle]
 pub extern "C" fn mana_rt_os_getenv(ctx: *mut ProcCtx, name: u64) -> u64 {
@@ -529,15 +530,15 @@ pub extern "C" fn mana_rt_timer_tc(ctx: *mut ProcCtx, fun: u64, args: u64) -> u6
 // TODO(timer-gc): GC integration for the timer heap.
 
 pub(crate) struct TimerEntry {
-    pub(crate) deadline: std::time::Instant,
-    pub(crate) ref_id: u64,
     pub(crate) dest_pid: Option<usize>,
     pub(crate) dest_name: Option<u64>,
     pub(crate) msg: Eternal,
 }
 
 pub(crate) struct Timers {
-    pub(crate) entries: Vec<TimerEntry>,
+    /// By deadline, then by reference. References increase, so timers with one
+    /// deadline fire in the order of their start.
+    pub(crate) entries: BTreeMap<(std::time::Instant, u64), TimerEntry>,
     pub(crate) notifier: Notifier,
     pub(crate) thread_started: bool,
 }
@@ -549,6 +550,12 @@ pub(crate) static TIMER_CV: std::sync::Condvar = std::sync::Condvar::new();
 pub(crate) static TIMER_DELIVERIES: SegQueue<(usize, Eternal)> = SegQueue::new();
 
 pub(crate) fn drain_timer_deliveries(ctx: &mut ProcCtx) {
+    if TIMER_DELIVERIES.is_empty() {
+        return;
+    }
+    // Two schedulers must not reorder the messages of one process.
+    static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _order = ORDER.lock().unwrap();
     while let Some((id, msg)) = TIMER_DELIVERIES.pop() {
         push_and_wake(ctx, id, msg.into());
     }
@@ -561,27 +568,25 @@ pub(crate) fn timer_thread() {
             let now = std::time::Instant::now();
             let t = guard.as_mut().unwrap();
             let notifier = t.notifier;
-            let mut i = 0;
-            while i < t.entries.len() {
-                if t.entries[i].deadline <= now {
-                    let e = t.entries.swap_remove(i);
-                    let pid = e.dest_pid.or_else(|| {
-                        e.dest_name.and_then(|name| {
-                            NAME_REGISTRY
-                                .lock()
-                                .unwrap()
-                                .as_ref()
-                                .and_then(|m| m.get(&name).copied())
-                        })
-                    });
-                    if let Some(pid) = pid {
-                        notifier.deliver(pid, e.msg);
-                    }
-                } else {
-                    i += 1;
+            while let Some(first) = t.entries.first_entry() {
+                if first.key().0 > now {
+                    break;
+                }
+                let e = first.remove();
+                let pid = e.dest_pid.or_else(|| {
+                    e.dest_name.and_then(|name| {
+                        NAME_REGISTRY
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|m| m.get(&name).copied())
+                    })
+                });
+                if let Some(pid) = pid {
+                    notifier.deliver(pid, e.msg);
                 }
             }
-            let next = t.entries.iter().map(|e| e.deadline).min();
+            let next = t.entries.first_key_value().map(|(&(dl, _), _)| dl);
             match next {
                 Some(dl) => {
                     let wait = dl.saturating_duration_since(std::time::Instant::now());
@@ -680,7 +685,7 @@ pub extern "C" fn mana_rt_send_after(
     };
     let mut guard = TIMERS.lock().unwrap();
     let t = guard.get_or_insert_with(|| Timers {
-        entries: Vec::new(),
+        entries: BTreeMap::new(),
         notifier: Notifier::new(ctx.global),
         thread_started: false,
     });
@@ -691,13 +696,13 @@ pub extern "C" fn mana_rt_send_after(
             .spawn(timer_thread)
             .expect("timer thread");
     }
-    t.entries.push(TimerEntry {
-        deadline: start + std::time::Duration::from_millis(millis),
-        ref_id: r >> 4,
+    let deadline = start + std::time::Duration::from_millis(millis);
+    let entry = TimerEntry {
         dest_pid,
         dest_name,
         msg: payload,
-    });
+    };
+    t.entries.insert((deadline, r >> 4), entry);
     drop(guard);
     TIMER_CV.notify_one();
     r
@@ -734,15 +739,13 @@ fn cancel_timer_entry(ref_id: u64) -> u64 {
     let Some(t) = guard.as_mut() else {
         return known().false_a;
     };
-    match t.entries.iter().position(|e| e.ref_id == ref_id) {
-        Some(i) => {
-            let e = t.entries.swap_remove(i);
-            let rem = e
-                .deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis() as u64;
-            ((rem << 3) as u64) | TAG_SMALL
-        }
-        None => known().false_a,
-    }
+    let Some(&key) = t.entries.keys().find(|key| key.1 == ref_id) else {
+        return known().false_a;
+    };
+    t.entries.remove(&key);
+    let left = key
+        .0
+        .saturating_duration_since(std::time::Instant::now())
+        .as_millis() as u64;
+    (left << 3) | TAG_SMALL
 }
