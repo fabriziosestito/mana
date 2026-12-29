@@ -34,6 +34,7 @@ defmodule Conf.BadArgs do
             is_pid(:erlang.spawn_opt(fn -> :ok end, opts))
           end,
           timer_big: fn -> :erlang.send_after(id(576_460_752_303_423_488), pid, :x) end,
+          demonitor: fn -> :erlang.demonitor(id(3)) end,
           node: fn -> node(id(3)) end,
           node_pid: fn -> node(pid) end,
           node_ref: fn -> node(make_ref()) end,
@@ -64,6 +65,9 @@ defmodule Conf.BadArgs do
     IO.inspect(receive do: ({t, ^ref, :process, ^pid, r} -> {t, r}))
     ref = :erlang.monitor(:process, pid, tag: tag, alias: :demonitor)
     IO.inspect(receive do: ({t, ^ref, :process, ^pid, r} -> {t, r}))
+    ref = :erlang.monitor(:process, pid, tag: tag)
+    true = :erlang.demonitor(ref, [:flush])
+    IO.inspect(receive do: ({_, ^ref, _, _, _} -> :late), after: (0 -> :flushed))
     {_, ref} = :erlang.spawn_opt(fn -> :ok end, monitor: [tag: tag])
     IO.inspect(receive do: ({t, ^ref, :process, _, r} -> {t, r}))
   end

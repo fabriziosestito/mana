@@ -261,7 +261,7 @@ defmodule Mix.Tasks.Mana.Compile do
         {pulled, tried, have} = pull_all(candidates, out, cut, tried, have, " (dynamic)")
 
         if pulled == [] or fuel == 0 do
-          print_warnings(output)
+          print_warnings(output, cut)
 
           cond do
             called == [] ->
@@ -335,10 +335,10 @@ defmodule Mix.Tasks.Mana.Compile do
 
   # A stub in OTP or Elixir is seldom reached, and there are many. A stub in the
   # project or in a dependency is worth a line.
-  defp print_warnings(output) do
+  defp print_warnings(output, cut) do
     ours? = fn line ->
       with [_, mod] <- Regex.run(~r/^manac: warning: ([^\s:]+).* stubbed/, line),
-           {:ok, beam} <- locate_beam(mod) do
+           {:ok, beam} <- locate_beam(mod, cut) do
         String.starts_with?(beam, Mix.Project.build_path())
       else
         _ -> not String.contains?(line, " stubbed (unsupported: ")
