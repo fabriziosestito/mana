@@ -299,7 +299,7 @@ pub(crate) fn action_key(
         .ok()
         .filter(|d| d == &m.name);
     let mut h = blake3::Hasher::new();
-    h.update(b"mana-action-v2\0");
+    h.update(b"mana-action-v3\0");
     h.update(&cache.tool_hash);
     h.update(TargetMachine::get_default_triple().as_str().to_bytes());
     h.update(b"O2/PIC\0");
@@ -327,9 +327,23 @@ pub(crate) fn action_key(
     let mut dep_lines: Vec<String> = Vec::new();
     for fname in include {
         if let Some(fun) = m.funs.iter().find(|f| &f.name == fname) {
+            // A tail loop through another module makes this function collect.
+            if gc_set.contains(&(m.name.clone(), fname.clone())) {
+                dep_lines.push(format!("self {}/{} gc", fname.name, fname.arity));
+            }
             for e in &fun.edges {
                 if let Edge::Remote(tm, tf) = e {
-                    if is_bif_module(tm) || is_native_module(tm) {
+                    if is_native_module(tm) {
+                        dep_lines.push(format!(
+                            "native {}:{}/{} {:?}",
+                            tm,
+                            tf.name,
+                            tf.arity,
+                            native_fn(tm, &tf.name, tf.arity)
+                        ));
+                        continue;
+                    }
+                    if is_bif_module(tm) {
                         continue;
                     }
                     let key = (tm.clone(), tf.clone());

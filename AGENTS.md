@@ -1,6 +1,6 @@
 # AGENTS.md
 
-manallvm compiles Core Erlang (from `erlc` and `elixirc`) ahead of time to one static native binary. LLVM generates the code. The runtime is Rust. There is no VM, no dynamic code loading, and no distribution.
+manallvm compiles Core Erlang (from `erlc` and `elixirc`) ahead of time to one native binary. LLVM generates the code. The runtime is Rust. There is no VM, no dynamic code loading, and no distribution.
 
 `docs/architecture.md` explains the design. The crate docs in `mana-rt/src/lib.rs` and `mana-codegen/src/lib.rs` define the term layout, the ProcCtx ABI, the GC contract, and the module maps. Read them before you change codegen or the runtime.
 

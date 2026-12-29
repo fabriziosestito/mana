@@ -77,7 +77,7 @@ Segments must be byte-aligned (`TODO(bitstring)`).
 
 A process is a stackful coroutine from the `corosensei` crate. Schedulers are OS threads. `MANA_SCHEDULERS=N` sets their number, and the default is 1. A process belongs to one home scheduler for its whole life, and schedulers do not steal work. Only the home thread touches the coroutine and the saved state. Another scheduler can push a message, change the run state, or wake the thread.
 
-A function with a root frame decrements a reduction counter on entry and yields when the counter runs out. A yield is a GC point, so a function without a root frame has no counter. A loop of such functions holds its scheduler until it ends.
+A function that may collect decrements a reduction counter on entry and yields when the counter runs out. A yield is a GC point. A loop of tail calls could run forever, so the analysis counts every function on such a cycle as one that may collect. If nothing else in it collects, the function needs no root frame and saves its arguments only when it yields. Recursion outside tail position does not yield if it allocates nothing (`TODO(preempt)`).
 
 A mailbox has two parts. Senders push into a lock-free ingress queue. The receiver drains that queue into a private list that only the home thread reads. A send to a process on the same scheduler passes the pointer. A send to another scheduler first promotes the message to the old space, so no scheduler holds a pointer into the nursery of another one.
 

@@ -370,8 +370,8 @@ pub(crate) fn check_analysis_equal(what: &str, fast: &GcSet, slow: &GcSet) {
     }
 }
 
-/// Calls `f` on every call that `compile_tail` compiles as a tail call to a
-/// known function, and on nothing else.
+/// Calls `f` on every tail call to a known function. A summary holds the
+/// result, so it must not depend on the native manifest.
 pub(crate) fn for_each_tail_call<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
     match e {
         Expr::Let { body, .. } | Expr::LetRec { body, .. } => for_each_tail_call(body, f),
@@ -385,7 +385,7 @@ pub(crate) fn for_each_tail_call<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) 
             target: ApplyTarget::LocalFun(_),
             ..
         } => f(e),
-        Expr::Call { module, .. } if !is_bif_module(module) && !is_native_module(module) => f(e),
+        Expr::Call { module, .. } if !is_bif_module(module) => f(e),
         _ => {}
     }
 }
