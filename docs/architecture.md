@@ -96,6 +96,8 @@ Each scheduler owns a nursery. All schedulers share one old space. A minor colle
 - There is no remembered set. An old object must never point at a young object, so the runtime promotes a term before it stores it into the old space or into another process. Terms are immutable, so no other store can create such a pointer.
 - A minor collection scans a parked process only if it ran or received a message since the last one.
 - Exception reasons live in memory that never moves. A minor collection scans each one once, because nothing writes to it after construction. A major collection scans all of them.
+- A row of ETS, a persistent term, a value in the environment of an application, and the message of a timer each live in a block of their own. A block holds a complete copy of the term and never moves. A collection does not trace the blocks that belong to a table, so a large table does not make a pause longer.
+- When a table drops a block, a process can still hold a pointer into it, so the runtime retires the block and does not free it. A major collection sorts the retired blocks by address before it stops the schedulers. For each live pointer that leads out of the old space, it looks for the retired block around the address. After the trace it frees the blocks that it did not find. The size of the retired blocks counts toward the limit that starts a major collection.
 
 ### Effect analysis
 
@@ -110,8 +112,8 @@ The analysis runs on the per-function summaries. `MANA_CHECK_ANALYSIS=1` compare
 Compiled code tests the kind and the bounds before each indexed access. The runtime handles raw tagged words, and the Rust compiler cannot check that a term is rooted. Three checks cover this gap:
 
 - The collector always checks the objects that it copies. The kind must be valid, the object must end inside its space, and the tag must be a term tag. On failure the process prints the phase, the address, and the word, and exits with code 70.
-- `MANA_GC_POISON=1` fills evacuated memory with an invalid word after each collection. A stale pointer then reads the poison, and the next collection that reaches it aborts. Debug builds of the runtime always do this.
-- `MANA_GC_VERIFY=1` walks the reachable heap after each collection and aborts if a root reaches an evacuated nursery. It finds a missed root at the collection that missed it. The cost grows with the live heap, so it is off by default.
+- `MANA_GC_POISON=1` fills evacuated memory and freed blocks with an invalid word after each collection. A stale pointer then reads the poison, and the next collection that reaches it aborts. Debug builds of the runtime always do this.
+- `MANA_GC_VERIFY=1` walks the reachable heap after each collection and aborts if a root reaches an evacuated nursery or a freed block. It finds a missed root at the collection that missed it. The cost grows with the live heap, so it is off by default.
 
 `MANA_NURSERY_WORDS=512` pins a small nursery, which makes collections frequent enough for these checks to find a bug.
 
@@ -146,7 +148,7 @@ Some library code needs a server that the boot of BEAM starts, such as `file_ser
 
 ## ETS
 
-A table is an ordered map from a key to its rows. A row is a tuple that never moves, so a lookup returns it without a copy. A match spec can allocate, and a thread must not collect while it holds the lock of a table. So a scan first takes the rows that match the pattern, releases the lock, and then runs the guards and the bodies. `select_delete` and `select_replace` then change a row only if no other process replaced it. `update_counter` and `update_element` compute the new row outside the lock and try again if the row changed.
+A table is an ordered map from a key to its rows. A row never moves, so a lookup returns a pointer to it without a copy. A row that a program replaces or deletes stays valid for the processes that hold it (see [Garbage collection](#garbage-collection)). The key in the map points into the first row of the key. A match spec can allocate, and a thread must not collect while it holds the lock of a table. So a scan first takes the rows that match the pattern, releases the lock, and then runs the guards and the bodies. During the scan a pin keeps the rows alive, so that the scan needs no root for each row. `select_delete` and `select_replace` then change a row only if no other process replaced it. `update_counter` and `update_element` compute the new row outside the lock and try again if the row changed. The new row is a complete copy, so an update of one counter in a wide row costs as much as an insert of the row.
 
 ## Input and output
 
@@ -203,7 +205,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - `init:get_argument/1` knows `home`, `progname`, and `root`. `progname` is the name of the binary, and `root` is `/mana`, a directory that does not exist.
 - `inet` supports addresses and `gethostname/0`, but no lookup of a host.
 - `crypto` supports hashes, HMAC, and PBKDF2. Another algorithm raises an error that names it.
-- The memory of `atomics` and `counters` is never freed (`TODO(resources)`).
+- The memory of `atomics`, `counters`, and compiled regular expressions is never freed (`TODO(resources)`). A program compiles each different pattern once.
 - The hooks of `System.at_exit/1` do not run if a signal kills the main process.
 - Regular expressions run on PCRE2 10.46, and OTP 28 has 10.47. The position in some `re:compile` errors is one lower.
 - A regex match does not yield. The match limit is that of BEAM and ends most runaway matches.
@@ -212,7 +214,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - `Logger` and `logger` calls do nothing (`TODO(logger)`).
 - `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`).
 - A stacktrace has at most one frame: the function that raised, with its arguments (`TODO(stacktraces)`). Elixir reads the map of a `KeyError` from it. Most errors have no frame.
-- ETS does not free the rows that a program replaces or deletes (`TODO(ets)`). `select_delete` and `select_replace` are atomic for each row, not for the table. `ets:info/2` does not support `stats`.
+- `select_delete` and `select_replace` of ETS are atomic for each row, not for the table. `ets:info/2` does not support `stats`.
 - `process_info` gives `undefined` for the current function. It does not support `backtrace` and `garbage_collection_info`. It raises an error that names the item, and so do `statistics` and `system_info` for the items that have no meaning here.
 - `term_to_binary` does not support a local fun and raises an error that names it.
 - An `--entry` build knows the applications of `elixir -e`, the project with its dependencies, and the common ones of OTP. The callback module of an application of OTP never runs. The end of a permanent application does not end the program (`TODO(app-types)`).

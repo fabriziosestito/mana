@@ -8,7 +8,9 @@ use std::sync::atomic::AtomicI64;
 /// have it.
 const ARRAY_REF: u64 = 1 << 63;
 
-/// TODO(resources): no collection frees an array.
+/// TODO(resources): no collection frees an array. The handle is an immediate term,
+/// which runtime code does not root, and a collection does not look for handles in
+/// the rows of ets and the persistent terms.
 struct Array {
     signed: bool,
     values: Box<[AtomicI64]>,
