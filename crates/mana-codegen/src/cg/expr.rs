@@ -61,7 +61,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 Ok(())
             }
             Expr::Call { module, name, args }
-                if !is_bif_module(module) && !is_native_module(module) =>
+                if !is_bif(module, name, args.len()) && !is_native_module(module) =>
             {
                 if self.missing_modules.borrow().contains(module) {
                     let v = self.emit_missing_call_abort(f, module, name, args.len())?;
@@ -240,7 +240,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     } else {
                         Ok(v)
                     }
-                } else if is_bif_module(module) {
+                } else if is_bif(module, name, args.len()) {
                     self.compile_bif(f, module, name, args, scope)
                 } else if self.missing_modules.borrow().contains(module) {
                     self.emit_missing_call_abort(f, module, name, args.len())

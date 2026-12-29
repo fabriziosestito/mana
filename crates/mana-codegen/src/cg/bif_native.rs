@@ -751,6 +751,119 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
+    /// The device is known at run time. The runtime writes to the standard ones.
+    /// Any other device takes the compiled function of the io module.
+    pub(crate) fn compile_io_device_bif(
+        &self,
+        f: FunctionValue<'ctx>,
+        name: &str,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        let slots = self.eval_all_rooted(f, &args.iter().collect::<Vec<_>>(), scope)?;
+        let vals = || -> CgResult<Vec<IntValue<'ctx>>> {
+            slots.iter().map(|s| self.rooted_get(s)).collect()
+        };
+        let ask = self.rt_fn("mana_rt_io_is_standard", || {
+            self.i64t
+                .fn_type(&[BasicMetadataTypeEnum::IntType(self.i64t)], false)
+        });
+        let call = self
+            .builder
+            .build_call(ask, &[vals()?[0].into()], "io.std")
+            .map_err(be)?;
+        let standard = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                call_result(call)?.into_int_value(),
+                self.i64t.const_zero(),
+                "io.is.std",
+            )
+            .map_err(be)?;
+        let native_bb = self.ctx.append_basic_block(f, "io.native");
+        let device_bb = self.ctx.append_basic_block(f, "io.device");
+        let done = self.ctx.append_basic_block(f, "io.done");
+        self.builder
+            .build_conditional_branch(standard, native_bb, device_bb)
+            .map_err(be)?;
+
+        self.builder.position_at_end(native_bb);
+        let data = match name {
+            "nl" => self.compile_binary_const_term(f, b"\n", scope)?,
+            "put_chars" => vals()?[1],
+            _ => {
+                let fun = io_lib_format();
+                self.call_module_fn(f, "io_lib", &fun.name, &vals()?[1..])?
+            }
+        };
+        let call = self
+            .builder
+            .build_call(
+                self.rt_ptt_i64("mana_rt_io_put_chars"),
+                &[self.ctx_val().into(), vals()?[0].into(), data.into()],
+                "ioput",
+            )
+            .map_err(be)?;
+        let v = call_result(call)?.into_int_value();
+        let native = self.check_exc(f, v)?;
+        let native_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(done).map_err(be)?;
+
+        self.builder.position_at_end(device_bb);
+        let device = self.call_module_fn(f, "io", name, &vals()?)?;
+        let device_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(done).map_err(be)?;
+
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(self.i64t, "io").map_err(be)?;
+        phi.add_incoming(&[(&native, native_end), (&device, device_end)]);
+        Ok(phi.as_basic_value().into_int_value())
+    }
+
+    /// Calls the compiled function, also when a native one has its name.
+    fn call_module_fn(
+        &self,
+        f: FunctionValue<'ctx>,
+        module: &str,
+        name: &str,
+        args: &[IntValue<'ctx>],
+    ) -> CgResult<IntValue<'ctx>> {
+        if self.missing_modules.borrow().contains(module) {
+            return self.emit_missing_call_abort(f, module, name, args.len());
+        }
+        let callee = self.remote_fn(module, name, args.len());
+        let mut argv: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+        argv.extend(args.iter().map(|v| BasicMetadataValueEnum::from(*v)));
+        let call = self.call_compiled(callee, &argv, "call", false)?;
+        let v = call_result(call)?.into_int_value();
+        self.check_exc(f, v)
+    }
+
+    pub(crate) fn compile_erts_internal_bif(
+        &self,
+        f: FunctionValue<'ctx>,
+        name: &str,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<Option<IntValue<'ctx>>> {
+        let helper = match (name, args.len()) {
+            ("map_next", 3) => "mana_rt_map_next",
+            ("cmp_term", 2) => "mana_rt_cmp_term",
+            _ => return Ok(None),
+        };
+        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+        let mut cargs: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+        cargs.extend(argv.iter().map(|v| BasicMetadataValueEnum::from(*v)));
+        let callee = self.rt_fn(helper, || self.c_fn_type(args.len()));
+        let call = self
+            .builder
+            .build_call(callee, &cargs, "erts")
+            .map_err(be)?;
+        let v = call_result(call)?.into_int_value();
+        Ok(Some(self.check_exc(f, v)?))
+    }
+
     pub(crate) fn compile_timer_bif(
         &self,
         f: FunctionValue<'ctx>,

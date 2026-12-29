@@ -9,7 +9,8 @@
 //! constants, and shared small types. `driver.rs` holds `compile_program`, the
 //! object cache, and the action key. `effects.rs` holds the may-GC and
 //! may-raise analysis and its condensers. `reach.rs` holds reachability and
-//! the native manifest. `summary.rs` holds the analysis
+//! the native manifest. `natives.rs` holds the functions of the partly native
+//! modules. `summary.rs` holds the analysis
 //! summaries (`<cache>/summary/`). The `cg/` directory holds the code
 //! emitters: `abi.rs`, `statics.rs`, `frame.rs`, `exc.rs`, `module.rs`,
 //! `expr.rs`, `closure.rs`, `arith.rs`, `case.rs`, `pattern.rs`,
@@ -85,6 +86,7 @@ pub use summary::{summarize, ModuleSummary, SUMMARY_FORMAT};
 mod cg;
 mod driver;
 mod effects;
+mod natives;
 mod reach;
 
 pub use driver::{compile_program, CompileStats, ObjCache};
@@ -93,6 +95,7 @@ pub use reach::{set_native_manifest, NativeFn, NativeManifest};
 
 pub(crate) use cg::*;
 pub(crate) use effects::*;
+pub(crate) use natives::*;
 pub(crate) use reach::*;
 
 /// One compilation input. The summary is always present (from the summary

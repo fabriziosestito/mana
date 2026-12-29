@@ -117,7 +117,7 @@ Compiled code tests the kind and the bounds before each indexed access. The runt
 
 ## Native modules
 
-The runtime implements some OTP modules in Rust, and manac never compiles them from beam files. `BIF_MODULES` in `crates/mana-codegen/src/reach.rs` is the only list. `manac --print-bif-modules` prints it for the mix task. A module is on the list for one of these reasons:
+The runtime implements some OTP modules in Rust, and manac never compiles them from beam files. `BIF_MODULES` in `crates/mana-abi/src/lib.rs` is the only list. `manac --print-bif-modules` prints it for the mix task. A module is on the list for one of these reasons:
 
 - It is a set of BIFs or NIFs on BEAM, like `erlang`, `ets`, and `crypto`.
 - It must follow the scheduler rules, like `file` and `gen_tcp`.
@@ -125,9 +125,11 @@ The runtime implements some OTP modules in Rust, and manac never compiles them f
 
 Some functions of compiled modules are native too, such as `binary:split` and `os:getenv`. `emit_native_override` lists them.
 
-Library code that is Erlang or Elixir on BEAM is compiled from its beam file. `io_lib` is an example. `io` is native, so codegen lowers `io:format(Format, Args)` to `io:put_chars(io_lib:format(Format, Args))`, and the formatting itself is the code of OTP.
+Library code that is Erlang or Elixir on BEAM is compiled from its beam file. `io_lib` is an example. Codegen lowers `io:format(Format, Args)` to `io:put_chars(io_lib:format(Format, Args))`, and the formatting itself is the code of OTP.
 
 A hex package can ship native functions through `Mana.Native` and the `mana-native` crate. The generated native manifest treats each of them as a function that may collect and may raise.
+
+`maps` and `io` are native only in part. `natives.rs` lists their native functions, and the others are compiled. The functions of `io` that take a device are both: the native one writes to standard output and standard error, and calls the compiled one, which speaks the I/O protocol, for any other device.
 
 ## Input and output
 

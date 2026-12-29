@@ -18,6 +18,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if module == "crypto" {
             return self.compile_crypto_bif(f, name, args, scope);
         }
+        if takes_device(module, name, args.len()) && !is_standard_device(&args[0]) {
+            return self.compile_io_device_bif(f, name, args, scope);
+        }
         if is_io_format(module, name, args.len()) {
             // The device decides nothing but the target of put_chars, so it can
             // be evaluated with the text.
@@ -69,6 +72,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if module == "application" {
             return self.compile_application_bif(f, name, args, scope);
+        }
+        if module == "erts_internal" {
+            if let Some(v) = self.compile_erts_internal_bif(f, name, args, scope)? {
+                return Ok(v);
+            }
+        }
+        if module == "net_kernel" && (name, args.len()) == ("dflag_unicode_io", 1) {
+            self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+            return self.atom_term("true");
         }
         if module == "net_kernel" && name == "monitor_nodes" {
             self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
@@ -157,6 +169,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if let Some(v) = self.bif_lists_tuples_maps(f, name, &argv)? {
             return Ok(v);
+        }
+        if name == "group_leader" && argv.is_empty() {
+            // TODO(io): there is no group leader. The rest of io:request/3
+            // must compile.
+            return self.emit_call_abort(f, "unsupported BIF erlang:group_leader/0");
         }
         Err(format!("unsupported BIF erlang:{}/{}", name, argv.len()))
     }

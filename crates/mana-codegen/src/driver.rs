@@ -325,6 +325,20 @@ pub(crate) fn action_key(
         }
     }
     let mut dep_lines: Vec<String> = Vec::new();
+    let dep_line = |e: &Edge| -> Option<String> {
+        let (tm, tf) = match e {
+            Edge::Remote(tm, tf) if !is_bif(tm, &tf.name, tf.arity) => (tm, tf),
+            Edge::Compiled(tm, tf) => (tm, tf),
+            _ => return None,
+        };
+        let key = (tm.clone(), tf.clone());
+        let gc = gc_set.contains(&key);
+        let rs = raise_set.contains(&key);
+        Some(format!(
+            "{}:{}/{} {} {}",
+            tm, tf.name, tf.arity, gc as u8, rs as u8
+        ))
+    };
     for fname in include {
         if let Some(fun) = m.funs.iter().find(|f| &f.name == fname) {
             // A tail loop through another module makes this function collect.
@@ -343,17 +357,8 @@ pub(crate) fn action_key(
                         ));
                         continue;
                     }
-                    if is_bif_module(tm) {
-                        continue;
-                    }
-                    let key = (tm.clone(), tf.clone());
-                    let gc = gc_set.contains(&key);
-                    let rs = raise_set.contains(&key);
-                    dep_lines.push(format!(
-                        "{}:{}/{} {} {}",
-                        tm, tf.name, tf.arity, gc as u8, rs as u8
-                    ));
                 }
+                dep_lines.extend(dep_line(e));
             }
         }
     }

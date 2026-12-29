@@ -19,6 +19,17 @@ pub extern "C" fn mana_rt_uncaught(ctx: *mut ProcCtx) -> ! {
     std::process::exit(1);
 }
 
+/// Whether `mana_rt_io_put_chars` can write to the device.
+/// TODO(io): a file that `file:open/2` returned.
+#[no_mangle]
+pub extern "C" fn mana_rt_io_is_standard(device: u64) -> u64 {
+    (device & TAG_MASK == TAG_ATOM
+        && matches!(
+            atom_bytes(device),
+            b"standard_io" | b"standard_error" | b"user"
+        )) as u64
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_io_put_chars(ctx: *mut ProcCtx, device: u64, data: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -27,8 +38,7 @@ pub extern "C" fn mana_rt_io_put_chars(ctx: *mut ProcCtx, device: u64, data: u64
         return raise_badarg(ctx);
     }
     use std::io::Write;
-    // TODO(io): a file device. Anything but standard_error is stdout.
-    let written = if device & TAG_MASK == TAG_ATOM && atom_bytes(device) == b"standard_error" {
+    let written = if atom_bytes(device) == b"standard_error" {
         std::io::stderr().write_all(&out)
     } else {
         let mut lock = std::io::stdout().lock();

@@ -460,7 +460,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return Ok(existing);
         }
         if module.is_some()
-            && !is_bif_module(target_mod)
+            && !is_bif(target_mod, &fname.name, fname.arity)
             && self.missing_modules.borrow().contains(target_mod)
         {
             let shim = self.declare_compiled(&sym, fname.arity + 1);
@@ -479,7 +479,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let shim = self.declare_compiled(&sym, fname.arity + 1);
         shim.set_linkage(Linkage::LinkOnceODR);
 
-        if module.is_some() && is_bif_module(target_mod) {
+        if module.is_some() && is_bif(target_mod, &fname.name, fname.arity) {
             let params: Vec<String> = (0..fname.arity).map(|i| format!("_bifshim{}", i)).collect();
             let body = Expr::Call {
                 module: target_mod.to_string(),

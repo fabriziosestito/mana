@@ -140,10 +140,13 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
 /// or a yield in the runtime. Floats and bignums do not collect: they fall back
 /// to old space.
 pub(crate) fn bif_may_gc(module: &str, name: &str, arity: usize) -> bool {
+    if !is_bif(module, name, arity) {
+        return false;
+    }
     match module {
         "erlang" => !erlang_never_gc(name, arity),
         "math" | "logger" => false,
-        "maps" => !matches!((name, arity), ("get", 2 | 3) | ("is_key", 2) | ("size", 1)),
+        "maps" => !matches!((name, arity), ("get" | "is_key", 2)),
         "ets" => !matches!(
             (name, arity),
             ("new", 2)
@@ -157,7 +160,8 @@ pub(crate) fn bif_may_gc(module: &str, name: &str, arity: usize) -> bool {
                 | ("next" | "prev", 2)
         ),
         "persistent_term" => !matches!((name, arity), ("get", 1 | 2) | ("put", 2)),
-        _ => is_bif_module(module),
+        "erts_internal" => (name, arity) != ("cmp_term", 2),
+        _ => true,
     }
 }
 
@@ -388,7 +392,11 @@ pub(crate) fn for_each_tail_call<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) 
             target: ApplyTarget::LocalFun(_),
             ..
         } => f(e),
-        Expr::Call { module, .. } if !is_bif_module(module) => f(e),
+        Expr::Call { module, name, args }
+            if !is_bif(module, name, args.len()) && !is_native_module(module) =>
+        {
+            f(e)
+        }
         _ => {}
     }
 }
@@ -410,8 +418,8 @@ pub(crate) fn without_tail_calls(body: &Expr) -> Expr {
                 target: ApplyTarget::LocalFun(_),
                 args,
             } => *e = Expr::Values(std::mem::take(args)),
-            Expr::Call { module, args, .. }
-                if !is_bif_module(module) && !is_native_module(module) =>
+            Expr::Call { module, name, args }
+                if !is_bif(module, name, args.len()) && !is_native_module(module) =>
             {
                 *e = Expr::Values(std::mem::take(args))
             }
@@ -583,7 +591,7 @@ pub(crate) fn expr_may_raise(
                         .iter()
                         .any(|a| expr_may_raise(a, cur_mod, raise_set, letrec_bound));
             }
-            if module != "erlang" && is_bif_module(module) {
+            if module != "erlang" && is_bif(module, name, args.len()) {
                 return true;
             }
             let callee = if module == "erlang" {
@@ -807,7 +815,7 @@ pub(crate) fn cond_may_raise(
                 .for_each(|a| cond_may_raise(a, cur_mod, letrec_bound, base, deps));
         }
         Expr::Call { module, name, args } => {
-            if module != "erlang" && is_bif_module(module) {
+            if module != "erlang" && is_bif(module, name, args.len()) {
                 *base = true;
                 return;
             }

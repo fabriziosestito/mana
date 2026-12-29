@@ -179,41 +179,6 @@ pub extern "C" fn mana_rt_map_remove(ctx: *mut ProcCtx, key: u64, m: u64) -> u64
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_map_to_list(ctx: *mut ProcCtx, m: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Some((_, n)) = map_parts(m) else {
-        return raise_map_err(ctx, true, m);
-    };
-    if n == 0 {
-        return NIL;
-    }
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 1, m];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    let block = alloc_nursery(ctx, n * 5);
-    ctx.roots_head = saved;
-    let m = fr[2];
-    let (p, n) = map_parts(m).unwrap();
-    unsafe {
-        for i in 0..n {
-            let tup = block.add(5 * i);
-            *tup = (2 << 8) | KIND_TUPLE;
-            *tup.add(1) = *p.add(1 + i);
-            *tup.add(2) = *p.add(1 + n + i);
-            let cell = tup.add(3);
-            *cell = tup as u64;
-            *cell.add(1) = if i == n - 1 {
-                NIL
-            } else {
-                block.add(5 * (i + 1) + 3) as u64 | TAG_CONS
-            };
-        }
-    }
-    unsafe { block.add(3) as u64 | TAG_CONS }
-}
-
-#[no_mangle]
 pub extern "C" fn mana_rt_map_from_list(ctx: *mut ProcCtx, list: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let mut n = 0usize;
@@ -357,77 +322,6 @@ pub extern "C" fn mana_rt_map_merge(ctx: *mut ProcCtx, m1: u64, m2: u64) -> u64 
         *newp = ((o as u64) << 8) | KIND_MAP;
     }
     newp as u64
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_map_iterator(ctx: *mut ProcCtx, m: u64, order: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if map_parts(m).is_none() {
-        return raise_map_err(ctx, true, m);
-    }
-    // Maps keep their keys in term order, so both of these are the plain walk.
-    let forward =
-        order & TAG_MASK == TAG_ATOM && matches!(atom_bytes(order), b"undefined" | b"ordered");
-    if !forward {
-        return raise_pair(ctx, atom_intern(b"unsupported_iterator_order"), order);
-    }
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 1, m];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    let t = alloc_nursery(ctx, 4);
-    ctx.roots_head = saved;
-    unsafe {
-        *t = (3 << 8) | KIND_TUPLE;
-        *t.add(1) = atom_intern(b"mana_miter");
-        *t.add(2) = TAG_SMALL;
-        *t.add(3) = fr[2];
-    }
-    t as u64
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_map_next(ctx: *mut ProcCtx, iter: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let ok = iter & TAG_MASK == TAG_BOXED
-        && iter != 0
-        && unsafe { *(iter as *const u64) } == (3 << 8) | KIND_TUPLE
-        && unsafe { atom_bytes(*(iter as *const u64).add(1)) } == b"mana_miter";
-    if !ok {
-        return raise_badarg(ctx);
-    }
-    let (i, m) = unsafe {
-        let p = iter as *const u64;
-        ((*p.add(2) as i64 >> 3) as usize, *p.add(3))
-    };
-    let Some((_, n)) = map_parts(m) else {
-        return raise_badarg(ctx);
-    };
-    if i >= n {
-        return find_atom("none").expect("none atom");
-    }
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 2, m, 0];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    let ni = alloc_nursery(ctx, 4);
-    unsafe {
-        *ni = (3 << 8) | KIND_TUPLE;
-        *ni.add(1) = atom_intern(b"mana_miter");
-        *ni.add(2) = (((i + 1) as u64) << 3) | TAG_SMALL;
-        *ni.add(3) = fr[2];
-    }
-    fr[3] = ni as u64;
-    let t = alloc_nursery(ctx, 4);
-    ctx.roots_head = saved;
-    unsafe {
-        let (p, n) = map_parts(fr[2]).unwrap();
-        *t = (3 << 8) | KIND_TUPLE;
-        *t.add(1) = *p.add(1 + i);
-        *t.add(2) = *p.add(1 + n + i);
-        *t.add(3) = fr[3];
-    }
-    t as u64
 }
 
 #[no_mangle]
@@ -581,36 +475,6 @@ pub extern "C" fn mana_rt_maps_with(ctx: *mut ProcCtx, keys: u64, m: u64, keep: 
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_maps_foreach(ctx: *mut ProcCtx, fun: u64, m: u64) -> u64 {
-    let ctxr = unsafe { &mut *ctx };
-    if map_parts(m).is_none() {
-        return raise_map_err(ctxr, true, m);
-    }
-    let saved = ctxr.roots_head;
-    let mut fr = [0u64, 2, fun, m];
-    fr[0] = saved;
-    ctxr.roots_head = fr.as_ptr() as u64;
-    let n = map_parts(fr[3]).unwrap().1;
-    for i in 0..n {
-        let c = alloc_nursery(ctxr, 4);
-        let (p, _) = map_parts(fr[3]).unwrap();
-        unsafe {
-            *c = *p.add(1 + i);
-            *c.add(1) = c.add(2) as u64 | TAG_CONS;
-            *c.add(2) = *p.add(1 + n + i);
-            *c.add(3) = NIL;
-        }
-        let r = mana_rt_apply_fun(ctx, fr[2], c as u64 | TAG_CONS);
-        if r == EXC_SENTINEL {
-            ctxr.roots_head = saved;
-            return EXC_SENTINEL;
-        }
-    }
-    ctxr.roots_head = saved;
-    atom_intern(b"ok")
-}
-
-#[no_mangle]
 pub extern "C" fn mana_rt_maps_merge_with(ctx: *mut ProcCtx, fun: u64, m1: u64, m2: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if map_parts(m1).is_none() {
@@ -665,36 +529,131 @@ pub extern "C" fn mana_rt_maps_merge_with(ctx: *mut ProcCtx, fun: u64, m1: u64, 
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_maps_fold(ctx: *mut ProcCtx, fun: u64, acc0: u64, m: u64) -> u64 {
+pub extern "C" fn mana_rt_map_from_keys(ctx: *mut ProcCtx, keys: u64, val: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut n = 0usize;
+    let mut t = keys;
+    while t & TAG_MASK == TAG_CONS {
+        n += 1;
+        t = unsafe { *((t & !TAG_MASK) as *const u64).add(1) };
+    }
+    if t != NIL {
+        return raise_badarg(ctx);
+    }
+    let mut roots = Roots::new(ctx);
+    let keys = roots.push(keys);
+    let val = roots.push(val);
+    let newp = alloc_nursery(roots.ctx, 1 + 2 * n);
+    unsafe {
+        *newp = ((n as u64) << 8) | KIND_MAP;
+        let mut t = roots.get(keys);
+        for i in 0..n {
+            let p = (t & !TAG_MASK) as *const u64;
+            *newp.add(1 + i) = *p;
+            *newp.add(1 + n + i) = roots.get(val);
+            t = *p.add(1);
+        }
+    }
+    mana_rt_map_norm(newp as u64)
+}
+
+/// The entries that one call of an iterator converts.
+const ITERATOR_CHUNK: usize = 32;
+
+/// `erts_internal:map_next/3`. `path` is the index of the next entry, or the
+/// list of the keys still to visit. With the atom `iterator` as `acc` the
+/// result is `{K, V, Next}` or `none`, where `Next` is another such tuple,
+/// `none`, or `[Path | Map]`. With a list, the entries are put before it.
+#[no_mangle]
+pub extern "C" fn mana_rt_map_next(ctx: *mut ProcCtx, path: u64, m: u64, acc: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let Some((_, n)) = map_parts(m) else {
-        return raise_map_err(ctx, true, m);
+        return raise_badarg(ctx);
     };
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 3, fun, acc0, m];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    for i in 0..n {
-        // One block for all three cells: a second allocation can collect while
-        // the first cell is not rooted.
-        let c = alloc_nursery(ctx, 6);
-        let (p, _) = map_parts(fr[4]).unwrap();
-        unsafe {
-            *c = *p.add(1 + i);
-            *c.add(1) = c.add(2) as u64 | TAG_CONS;
-            *c.add(2) = *p.add(1 + n + i);
-            *c.add(3) = c.add(4) as u64 | TAG_CONS;
-            *c.add(4) = fr[3];
-            *c.add(5) = NIL;
-        }
-        let args = c as u64 | TAG_CONS;
-        let r = mana_rt_apply_fun(ctx, fr[2], args);
-        if r == EXC_SENTINEL {
-            ctx.roots_head = saved;
-            return EXC_SENTINEL;
-        }
-        fr[3] = r;
+    let iterator = acc & TAG_MASK == TAG_ATOM && atom_bytes(acc) == b"iterator";
+    let entry = |m: u64, i: usize| unsafe {
+        let (p, n) = map_parts(m).unwrap();
+        (*p.add(1 + i), *p.add(1 + n + i))
+    };
+    let put = |t: *mut u64, (k, v): (u64, u64), next: u64| unsafe {
+        *t = (3 << 8) | KIND_TUPLE;
+        *t.add(1) = k;
+        *t.add(2) = v;
+        *t.add(3) = next;
+    };
+    if iterator && path == NIL {
+        return atom_intern(b"none");
     }
-    ctx.roots_head = saved;
-    fr[3]
+    let mut roots = Roots::new(ctx);
+    let (path, m, acc) = (roots.push(path), roots.push(m), roots.push(acc));
+    if iterator && roots.get(path) & TAG_MASK == TAG_CONS {
+        let key = |roots: &Roots| unsafe { *((roots.get(path) & !TAG_MASK) as *const u64) };
+        let (p, _) = map_parts(roots.get(m)).unwrap();
+        let Ok(i) = map_index(p, n, key(&roots)) else {
+            return raise_badarg(roots.ctx);
+        };
+        let t = alloc_nursery(roots.ctx, 6);
+        unsafe {
+            *t.add(4) = *((roots.get(path) & !TAG_MASK) as *const u64).add(1);
+            *t.add(5) = roots.get(m);
+            put(t, entry(roots.get(m), i), t.add(4) as u64 | TAG_CONS);
+        }
+        return t as u64;
+    }
+    let first = roots.get(path) as i64 >> 3;
+    if roots.get(path) & TAG_MASK != TAG_SMALL || !(0..=n as i64).contains(&first) {
+        return raise_badarg(roots.ctx);
+    }
+    let first = first as usize;
+    if first == n {
+        return if iterator {
+            atom_intern(b"none")
+        } else {
+            roots.get(acc)
+        };
+    }
+    if iterator {
+        let count = (n - first).min(ITERATOR_CHUNK);
+        let end = first + count;
+        let rest_words = if end < n { 2 } else { 0 };
+        let t = alloc_nursery(roots.ctx, 4 * count + rest_words);
+        let m = roots.get(m);
+        unsafe {
+            let rest = t.add(4 * count);
+            if end < n {
+                *rest = ((end as u64) << 3) | TAG_SMALL;
+                *rest.add(1) = m;
+            }
+            for i in 0..count {
+                let next = if i + 1 < count {
+                    t.add(4 * (i + 1)) as u64
+                } else if end < n {
+                    rest as u64 | TAG_CONS
+                } else {
+                    atom_intern(b"none")
+                };
+                put(t.add(4 * i), entry(m, first + i), next);
+            }
+        }
+        return t as u64;
+    }
+    let count = n - first;
+    let block = alloc_nursery(roots.ctx, 5 * count);
+    let (m, acc) = (roots.get(m), roots.get(acc));
+    unsafe {
+        for i in 0..count {
+            let t = block.add(5 * i);
+            let (k, v) = entry(m, first + i);
+            *t = (2 << 8) | KIND_TUPLE;
+            *t.add(1) = k;
+            *t.add(2) = v;
+            *t.add(3) = t as u64;
+            *t.add(4) = if i + 1 < count {
+                t.add(5 + 3) as u64 | TAG_CONS
+            } else {
+                acc
+            };
+        }
+        block.add(3) as u64 | TAG_CONS
+    }
 }

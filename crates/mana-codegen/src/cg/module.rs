@@ -26,7 +26,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             let f = self.declare_compiled(&mangle(&self.module_name, fname), fun.params.len());
             self.fns.borrow_mut().insert(fname.clone(), f);
-            if exported.contains(fname) && fname.name != "module_info" {
+            if exported.contains(fname)
+                && fname.name != "module_info"
+                && !is_bif(&self.module_name, &fname.name, fname.arity)
+            {
                 self.exports.borrow_mut().push((fname.clone(), f));
             }
         }
@@ -107,10 +110,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         name: &str,
         arity: usize,
     ) -> CgResult<IntValue<'ctx>> {
-        let msg = format!(
-            "{}: call into missing module {}:{}/{}",
-            self.module_name, module, name, arity
-        );
+        let call = format!("{module}:{name}/{arity}");
+        self.emit_call_abort(f, &format!("call into missing module {call}"))
+    }
+
+    /// Aborts when the call is reached, and lets the rest of the function
+    /// compile.
+    pub(crate) fn emit_call_abort(
+        &self,
+        f: FunctionValue<'ctx>,
+        what: &str,
+    ) -> CgResult<IntValue<'ctx>> {
+        let msg = format!("{}: {what}", self.module_name);
         let ptr = self.static_bytes(msg.as_bytes())?;
         let callee = self.rt_fn("mana_rt_unsupported", || {
             self.ctx.void_type().fn_type(

@@ -1,9 +1,5 @@
 use crate::*;
 
-pub(crate) fn is_bif_module(m: &str) -> bool {
-    BIF_MODULES.contains(&m)
-}
-
 #[derive(Clone, Debug)]
 pub struct NativeFn {
     /// The `#[no_mangle]` symbol in the native crate of the package.
@@ -44,6 +40,8 @@ pub(crate) enum Edge {
     Local(FunName),
     Remote(String, FunName),
     RemoteAnyArity(String, String),
+    /// The compiled function behind a native one of the same name.
+    Compiled(String, FunName),
 }
 
 pub(crate) fn reachable_funs(
@@ -113,160 +111,182 @@ pub(crate) fn reachable_funs(
     let mut tuple_heads: HashSet<String> = HashSet::new();
     let mut dyn_modules: HashSet<String> = HashSet::new();
     let mut module_atoms: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut seeded: HashSet<(String, FunName)> = HashSet::new();
+    // The compiled body of a native function is not what a dynamic call runs.
+    let mut seeded: HashSet<(String, FunName)> = units
+        .iter()
+        .flat_map(|u| {
+            u.summary
+                .exports
+                .iter()
+                .map(move |ex| (&u.summary.name, ex))
+        })
+        .filter(|(m, ex)| is_bif(m, &ex.name, ex.arity))
+        .map(|(m, ex)| (m.clone(), ex.clone()))
+        .collect();
     let mut new_mentioned: Vec<String> = Vec::new();
     let mut new_dyn: Vec<String> = Vec::new();
     let mut new_pairs: Vec<(String, usize)> = Vec::new();
     let mut new_any_names: Vec<String> = Vec::new();
-    while let Some((module, fname)) = work.pop() {
-        if !seen.insert((module.clone(), fname.clone())) {
-            continue;
-        }
-        if seed_set.contains(module.as_str()) && mentioned.insert(module.clone()) {
-            new_mentioned.push(module.clone());
-        }
-        let fun = defs[&(module.as_str(), &fname)];
-        for a in &fun.atoms {
-            if module_names.contains(a.as_str()) {
-                if mentioned.insert(a.clone()) {
-                    new_mentioned.push(a.clone());
-                }
-                module_atoms
-                    .entry(module.clone())
-                    .or_default()
-                    .insert(a.clone());
-            } else if a.starts_with("Elixir.") {
-                missing_dyn.insert(a.clone());
+    let mut edges: Vec<(Edge, String, FunName)> = Vec::new();
+    loop {
+        'fun: {
+            let Some((module, fname)) = work.pop() else {
+                break 'fun;
+            };
+            if !seen.insert((module.clone(), fname.clone())) {
+                break 'fun;
             }
-        }
-        for (pm, pf) in &fun.arg_pairs {
-            if let Some(target) = mod_by_name.get(pm.as_str()) {
-                for df in &target.funs {
-                    if df.name.name == *pf && seeded.insert((pm.clone(), df.name.clone())) {
-                        work.push((pm.clone(), df.name.clone()));
+            if seed_set.contains(module.as_str()) && mentioned.insert(module.clone()) {
+                new_mentioned.push(module.clone());
+            }
+            let fun = defs[&(module.as_str(), &fname)];
+            for a in &fun.atoms {
+                if module_names.contains(a.as_str()) {
+                    if mentioned.insert(a.clone()) {
+                        new_mentioned.push(a.clone());
+                    }
+                    module_atoms
+                        .entry(module.clone())
+                        .or_default()
+                        .insert(a.clone());
+                } else if a.starts_with("Elixir.") {
+                    missing_dyn.insert(a.clone());
+                }
+            }
+            for (pm, pf) in &fun.arg_pairs {
+                if let Some(target) = mod_by_name.get(pm.as_str()) {
+                    for df in &target.funs {
+                        if df.name.name == *pf && seeded.insert((pm.clone(), df.name.clone())) {
+                            work.push((pm.clone(), df.name.clone()));
+                        }
                     }
                 }
             }
-        }
-        for h in &fun.tuple_heads {
-            tuple_heads.insert(h.clone());
-        }
-        for p in &fun.dyn_pairs {
-            if dyn_pairs.insert(p.clone()) {
-                new_pairs.push(p.clone());
+            for h in &fun.tuple_heads {
+                tuple_heads.insert(h.clone());
             }
-        }
-        for n in &fun.dyn_any_names {
-            if dyn_any_names.insert(n.clone()) {
-                new_any_names.push(n.clone());
-            }
-        }
-        if fun.fun_dyn {
-            dyn_modules.insert(module.clone());
-        }
-        if dyn_modules.contains(&module) {
-            if let Some(atoms) = module_atoms.get(&module) {
-                for a in atoms {
-                    if mentioned_dyn.insert(a.clone()) {
-                        new_dyn.push(a.clone());
-                    }
+            for p in &fun.dyn_pairs {
+                if dyn_pairs.insert(p.clone()) {
+                    new_pairs.push(p.clone());
                 }
             }
-        }
-        while !(new_mentioned.is_empty()
-            && new_dyn.is_empty()
-            && new_pairs.is_empty()
-            && new_any_names.is_empty())
-        {
-            for a in std::mem::take(&mut new_mentioned) {
-                let full = (mentioned_dyn.contains(&a) && a.starts_with("Elixir."))
-                    || seed_set.contains(a.as_str());
-                let m = mod_by_name[a.as_str()];
-                for ex in &m.exports {
-                    if ex.name == "module_info" {
-                        continue;
-                    }
-                    if !(full
-                        || dyn_pairs.contains(&(ex.name.clone(), ex.arity))
-                        || dyn_any_names.contains(&ex.name))
-                    {
-                        continue;
-                    }
-                    if defs.contains_key(&(m.name.as_str(), ex))
-                        && seeded.insert((m.name.clone(), ex.clone()))
-                    {
-                        work.push((m.name.clone(), ex.clone()));
+            for n in &fun.dyn_any_names {
+                if dyn_any_names.insert(n.clone()) {
+                    new_any_names.push(n.clone());
+                }
+            }
+            if fun.fun_dyn {
+                dyn_modules.insert(module.clone());
+            }
+            if dyn_modules.contains(&module) {
+                if let Some(atoms) = module_atoms.get(&module) {
+                    for a in atoms {
+                        if mentioned_dyn.insert(a.clone()) {
+                            new_dyn.push(a.clone());
+                        }
                     }
                 }
             }
-            for a in std::mem::take(&mut new_dyn) {
-                if !(a.starts_with("Elixir.") && mentioned.contains(&a)) {
-                    continue;
-                }
-                let m = mod_by_name[a.as_str()];
-                for ex in &m.exports {
-                    if ex.name == "module_info" {
-                        continue;
-                    }
-                    if defs.contains_key(&(m.name.as_str(), ex))
-                        && seeded.insert((m.name.clone(), ex.clone()))
-                    {
-                        work.push((m.name.clone(), ex.clone()));
-                    }
-                }
-            }
-            for (pf, pa) in std::mem::take(&mut new_pairs) {
-                if pf == "module_info" {
-                    continue;
-                }
-                let exn = FunName {
-                    name: pf,
-                    arity: pa,
-                };
-                for a in &mentioned {
-                    let m = mod_by_name[a.as_str()];
-                    if m.exports.contains(&exn)
-                        && defs.contains_key(&(m.name.as_str(), &exn))
-                        && seeded.insert((m.name.clone(), exn.clone()))
-                    {
-                        work.push((m.name.clone(), exn.clone()));
-                    }
-                }
-            }
-            for pf in std::mem::take(&mut new_any_names) {
-                if pf == "module_info" {
-                    continue;
-                }
-                for a in &mentioned {
+            while !(new_mentioned.is_empty()
+                && new_dyn.is_empty()
+                && new_pairs.is_empty()
+                && new_any_names.is_empty())
+            {
+                for a in std::mem::take(&mut new_mentioned) {
+                    let full = (mentioned_dyn.contains(&a) && a.starts_with("Elixir."))
+                        || seed_set.contains(a.as_str());
                     let m = mod_by_name[a.as_str()];
                     for ex in &m.exports {
-                        if ex.name == pf
-                            && defs.contains_key(&(m.name.as_str(), ex))
+                        if ex.name == "module_info" {
+                            continue;
+                        }
+                        if !(full
+                            || dyn_pairs.contains(&(ex.name.clone(), ex.arity))
+                            || dyn_any_names.contains(&ex.name))
+                        {
+                            continue;
+                        }
+                        if defs.contains_key(&(m.name.as_str(), ex))
                             && seeded.insert((m.name.clone(), ex.clone()))
                         {
                             work.push((m.name.clone(), ex.clone()));
                         }
                     }
                 }
-            }
-        }
-        for edge in &fun.edges {
-            let (tmod, tfun) = match edge {
-                Edge::Local(f) => (module.clone(), f.clone()),
-                Edge::Remote(m, _) if is_bif_module(m) || is_native_module(m) => continue,
-                Edge::Remote(m, f) => (m.clone(), f.clone()),
-                Edge::RemoteAnyArity(m, _) if is_bif_module(m) || is_native_module(m) => continue,
-                Edge::RemoteAnyArity(m, fa) => {
-                    if have_module.contains(m.as_str()) {
-                        if let Some(target) = mod_by_name.get(m.as_str()) {
-                            for df in &target.funs {
-                                if df.name.name == *fa {
-                                    work.push((m.clone(), df.name.clone()));
-                                }
+                for a in std::mem::take(&mut new_dyn) {
+                    if !(a.starts_with("Elixir.") && mentioned.contains(&a)) {
+                        continue;
+                    }
+                    let m = mod_by_name[a.as_str()];
+                    for ex in &m.exports {
+                        if ex.name == "module_info" {
+                            continue;
+                        }
+                        if defs.contains_key(&(m.name.as_str(), ex))
+                            && seeded.insert((m.name.clone(), ex.clone()))
+                        {
+                            work.push((m.name.clone(), ex.clone()));
+                        }
+                    }
+                }
+                for (pf, pa) in std::mem::take(&mut new_pairs) {
+                    if pf == "module_info" {
+                        continue;
+                    }
+                    let exn = FunName {
+                        name: pf,
+                        arity: pa,
+                    };
+                    for a in &mentioned {
+                        let m = mod_by_name[a.as_str()];
+                        if m.exports.contains(&exn)
+                            && defs.contains_key(&(m.name.as_str(), &exn))
+                            && seeded.insert((m.name.clone(), exn.clone()))
+                        {
+                            work.push((m.name.clone(), exn.clone()));
+                        }
+                    }
+                }
+                for pf in std::mem::take(&mut new_any_names) {
+                    if pf == "module_info" {
+                        continue;
+                    }
+                    for a in &mentioned {
+                        let m = mod_by_name[a.as_str()];
+                        for ex in &m.exports {
+                            if ex.name == pf
+                                && defs.contains_key(&(m.name.as_str(), ex))
+                                && seeded.insert((m.name.clone(), ex.clone()))
+                            {
+                                work.push((m.name.clone(), ex.clone()));
                             }
                         }
-                    } else {
-                        missing_dyn.insert(m.clone());
+                    }
+                }
+            }
+            edges.extend(
+                fun.edges
+                    .iter()
+                    .map(|e| (e.clone(), module.clone(), fname.clone())),
+            );
+        }
+        for (edge, module, fname) in edges.drain(..) {
+            let (tmod, tfun) = match edge {
+                Edge::Local(f) => (module.clone(), f),
+                Edge::Remote(m, f) if is_bif(&m, &f.name, f.arity) || is_native_module(&m) => {
+                    continue
+                }
+                Edge::Remote(m, f) | Edge::Compiled(m, f) => (m, f),
+                Edge::RemoteAnyArity(m, _) if is_native_module(&m) => continue,
+                Edge::RemoteAnyArity(m, fa) => {
+                    if let Some(target) = mod_by_name.get(m.as_str()) {
+                        for df in &target.funs {
+                            if df.name.name == fa && !is_bif(&m, &fa, df.name.arity) {
+                                work.push((m.clone(), df.name.clone()));
+                            }
+                        }
+                    } else if !is_bif_module(&m) || is_partial_module(&m) {
+                        missing_dyn.insert(m);
                     }
                     continue;
                 }
@@ -288,6 +308,9 @@ pub(crate) fn reachable_funs(
                     .entry(tmod)
                     .or_insert_with(|| (module.clone(), fname.clone()));
             }
+        }
+        if work.is_empty() {
+            break;
         }
     }
     for h in &tuple_heads {
@@ -620,23 +643,14 @@ pub(crate) fn static_list_len(e: &Expr) -> Option<usize> {
     }
 }
 
-/// Codegen lowers these calls to `io:put_chars(io_lib:format(Format, Args))`.
-pub(crate) fn is_io_format(module: &str, name: &str, arity: usize) -> bool {
-    module == "io" && matches!(name, "format" | "fwrite") && matches!(arity, 1..=3)
-}
-
-pub(crate) fn io_lib_format() -> FunName {
-    FunName {
-        name: "format".into(),
-        arity: 2,
-    }
-}
-
 pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut HashSet<FunName>) {
     match e {
         Expr::Var(_) | Expr::Lit(_) => {}
         Expr::FunRef { module, fun } => match module {
-            Some(m) => out.push(Edge::Remote(m.clone(), fun.clone())),
+            Some(m) => {
+                out.push(Edge::Remote(m.clone(), fun.clone()));
+                out.extend(native_edges(m, fun));
+            }
             None => {
                 if !letrec_bound.contains(fun) {
                     out.push(Edge::Local(fun.clone()));
@@ -678,16 +692,17 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
                 .for_each(|a| collect_edges(a, out, letrec_bound));
         }
         Expr::Call { module, name, args } => {
-            out.push(Edge::Remote(
-                module.clone(),
-                FunName {
-                    name: name.clone(),
-                    arity: args.len(),
-                },
-            ));
-            if is_io_format(module, name, args.len()) {
-                out.push(Edge::Remote("io_lib".into(), io_lib_format()));
-            }
+            let fun = FunName {
+                name: name.clone(),
+                arity: args.len(),
+            };
+            let standard = args.first().is_some_and(is_standard_device);
+            out.extend(
+                native_edges(module, &fun)
+                    .into_iter()
+                    .filter(|e| !(standard && matches!(e, Edge::Compiled(..)))),
+            );
+            out.push(Edge::Remote(module.clone(), fun));
             let mfa_args = match (module.as_str(), name.as_str(), args.len()) {
                 ("erlang", "spawn", 3)
                 | ("erlang", "spawn_link", 3)

@@ -121,27 +121,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("get", 3) => {
-                // TODO(badmap): a non-map must raise.
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_tt_i64("mana_rt_map_pat_get"),
-                        &[argv[1].into(), argv[0].into()],
-                        "mg3",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                let miss = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, v, self.sentinel(), "mg3.m")
-                    .map_err(be)?;
-                Ok(self
-                    .builder
-                    .build_select(miss, argv[2], v, "mg3.v")
-                    .map_err(be)?
-                    .into_int_value())
-            }
             ("find", 2) => {
                 self.guard_map(f, argv[1])?;
                 let call = self
@@ -263,42 +242,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("to_list", 1) => {
+            ("from_keys", 2) => {
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_map_to_list"),
-                        &[ctxv, argv[0].into()],
-                        "mtl",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("size", 1) => self.map_size_of(f, argv[0]),
-            ("iterator", 1 | 2) => {
-                let order = match argv.get(1) {
-                    Some(&o) => o,
-                    None => self.atom_term("undefined")?,
-                };
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_ptt_i64("mana_rt_map_iterator"),
-                        &[self.ctx_val().into(), argv[0].into(), order.into()],
-                        "miter",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("next", 1) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_pt_i64("mana_rt_map_next"),
-                        &[self.ctx_val().into(), argv[0].into()],
-                        "mnext",
+                        self.rt_ptt_i64("mana_rt_map_from_keys"),
+                        &[ctxv, argv[0].into(), argv[1].into()],
+                        "mfk",
                     )
                     .map_err(be)?;
                 let v = call_result(call)?.into_int_value();
@@ -398,28 +348,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("foreach", 2) => {
-                let callee = self.rt_fn("mana_rt_maps_foreach", || {
-                    self.i64t.fn_type(
-                        &[
-                            BasicMetadataTypeEnum::PointerType(self.ptrt),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                        ],
-                        false,
-                    )
-                });
-                let call = self
-                    .builder
-                    .build_call(
-                        callee,
-                        &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                        "mfe",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
             ("update_with", 4) => {
                 let callee = self.rt_fn("mana_rt_maps_update_with4", || {
                     self.i64t.fn_type(
@@ -501,34 +429,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             argv[2].into(),
                         ],
                         "mmw",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("fold", 3) => {
-                let callee = self.rt_fn("mana_rt_maps_fold", || {
-                    self.i64t.fn_type(
-                        &[
-                            BasicMetadataTypeEnum::PointerType(self.ptrt),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                        ],
-                        false,
-                    )
-                });
-                let call = self
-                    .builder
-                    .build_call(
-                        callee,
-                        &[
-                            self.ctx_val().into(),
-                            argv[0].into(),
-                            argv[1].into(),
-                            argv[2].into(),
-                        ],
-                        "mfold",
                     )
                     .map_err(be)?;
                 let v = call_result(call)?.into_int_value();

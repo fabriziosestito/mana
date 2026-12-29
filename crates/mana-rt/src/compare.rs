@@ -6,6 +6,12 @@ pub extern "C" fn mana_rt_compare(a: u64, b: u64) -> i64 {
     compare_terms(a, b, false) as i64
 }
 
+/// `erts_internal:cmp_term/2`
+#[no_mangle]
+pub extern "C" fn mana_rt_cmp_term(_ctx: *mut ProcCtx, a: u64, b: u64) -> u64 {
+    ((compare_terms(a, b, true) as i64) << 3) as u64 | TAG_SMALL
+}
+
 /// The term order. With `exact`, it is the order of map keys: an integer sorts
 /// before every float, at any depth, so `Equal` means `=:=`.
 pub(crate) fn compare_terms(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
