@@ -120,32 +120,39 @@ Compiled code tests the kind and the bounds before each indexed access. The runt
 The runtime implements some OTP modules in Rust, and manac never compiles them from beam files. `BIF_MODULES` in `crates/mana-abi/src/lib.rs` is the only list. `manac --print-bif-modules` prints it for the mix task. A module is on the list for one of these reasons:
 
 - It is a set of BIFs or NIFs on BEAM, like `erlang`, `ets`, and `crypto`.
-- It must follow the scheduler rules, like `file` and `gen_tcp`.
+- It must follow the scheduler rules, like `gen_tcp`.
 - It manages something that the closed world does not have, like `code` and `net_kernel`.
 
-Some functions of compiled modules are native too, such as `binary:split` and `os:getenv`. `emit_native_override` lists them.
+Some functions of compiled modules are native too, such as `binary:split`, `os:getenv`, and the NIFs of `prim_file`. `emit_native_override` lists them. The task reads `prim_file` and `prim_buffer` from the beam files of ERTS, because BEAM preloads both.
 
 Library code that is Erlang or Elixir on BEAM is compiled from its beam file. `io_lib` is an example. Codegen lowers `io:format(Format, Args)` to `io:put_chars(io_lib:format(Format, Args))`, and the formatting itself is the code of OTP.
 
 A hex package can ship native functions through `Mana.Native` and the `mana-native` crate. The generated native manifest treats each of them as a function that may collect and may raise.
 
-`maps`, `io`, and `erts_internal` are native only in part. `natives.rs` lists their native functions, and the others are compiled. The functions of `io` that take a device are both: the native one writes to standard output and standard error, and calls the compiled one, which speaks the I/O protocol, for any other device.
+`maps`, `io`, `erts_internal`, and `file` are native only in part. `natives.rs` lists their native functions, and the others are compiled. The functions that take a device, such as `io:put_chars/2` and `file:write/2`, are both: the native one writes to standard output and standard error, and calls the compiled one, which speaks the I/O protocol, for any other device.
 
 A native function has no compiled body to put into the export table, so a
 dynamic call (`apply(io, format, Args)`, `M:keys(Map)`) needs a wrapper.
 Reachability collects the native functions that a dynamic call can name, and
 the object of the entry module holds their wrappers.
 
+## Servers and the end of a program
+
+Some library code needs a server that the boot of BEAM starts, such as `file_server_2`. `SERVERS` in `natives.rs` lists them. When a function that calls the server is reachable, the main process starts the server before the entry function.
+
+`erlang:halt` ends the program at once, and `init:stop` ends it when a process next yields. Both flush stdout. The program ends with the exit status that `elixir -e` gives, after the hooks of `System.at_exit/1`.
+
 ## Input and output
 
-Sockets are nonblocking. One reactor thread runs `mio`, which uses epoll on Linux and kqueue on macOS. When a socket is not ready, the process parks. The reactor puts a wake-up on a queue, and the schedulers drain that queue between processes. The reactor never touches the state of a process. Host names other than `localhost` are not resolved, because `getaddrinfo` blocks.
+Sockets are nonblocking. One reactor thread runs `mio`, which uses epoll on Linux and kqueue on macOS. When a socket is not ready, the process parks. The reactor puts a wake-up on a queue, and the schedulers drain that queue between processes. The reactor never touches the state of a process. `getaddrinfo` blocks, so each lookup of a host name has its own thread, and the process parks.
 
-These operations break the rule against blocking calls:
+`file:open/2` starts a `file_io_server` process, as on BEAM. The functions of `file` that read or write a whole file are native, because a message to the file server would copy the data.
 
-- File operations and stdout (`TODO(io-pool)`)
-- `System.cmd`, which blocks its scheduler until the child exits (`TODO(port)`)
+A port runs an external program. One thread reads its output and waits for its exit, and another thread writes its input. They queue events, and the schedulers turn the events into messages. `System.cmd`, `System.shell`, and `os:cmd` are compiled and use ports.
 
-`zlib` runs on the `miniz_oxide` crate. A stream is a `{mana_zlib, N}` handle, and a socket is a `{mana_socket, N}` handle.
+File operations and stdout break the rule against blocking calls (`TODO(io-pool)`).
+
+`zlib` runs on the `miniz_oxide` crate. A stream is a `{mana_zlib, N}` handle, a socket is a `{mana_socket, N}` handle, and a port is a `{mana_port, N}` handle. So `is_tuple/1` returns true for each of them.
 
 ## Application boot
 
@@ -180,7 +187,10 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 
 - `phash2` returns different values.
 - `is_port/1` returns false for a socket handle.
-- File timestamps in local time are reported as UTC.
+- `open_port/2` does not support `{fd, In, Out}`, `{packet, N}`, and `nouse_stdio`. It raises an error that names the option.
+- `file:open/2` does not support the mode `compressed`, and `zlib:inflateInit/2` does not support gzip data.
+- Standard input cannot be read.
+- The hooks of `System.at_exit/1` do not run if a signal kills the main process.
 - Regular expressions run on PCRE2 10.46, and OTP 28 has 10.47. The position in some `re:compile` errors is one lower.
 - A regex match does not yield. The match limit is that of BEAM and ends most runaway matches.
 - Compressed bytes differ, and deflate always uses a 32K window.
