@@ -107,5 +107,15 @@ defmodule Conf.Stdlib do
       |> Enum.sum()
 
     IO.puts("pipeline total: #{total}")
+
+    # The application env, where 1 and 1.0 are two keys.
+    :erlang.display(Application.get_env(:conf_app, :key))
+    :erlang.display(Application.put_env(:conf_app, :key, a: 1))
+    :erlang.display(Application.put_env(:conf_app, :key, b: "two"))
+    :erlang.display(:application.set_env(:conf_app, 1, :int))
+    :erlang.display(:application.set_env(:conf_app, 1.0, :float))
+    :erlang.display(Application.get_env(:conf_app, :key, :default))
+    :erlang.display(Application.get_env(:conf_other, :key, :default))
+    :erlang.display({:application.get_env(:conf_app, 1), :application.get_env(:conf_app, 1.0)})
   end
 end
