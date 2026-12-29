@@ -5,6 +5,7 @@ defmodule Conf.LibErrors do
   """
 
   def go do
+    encode_unsigned()
     connect()
   end
 
@@ -20,6 +21,18 @@ defmodule Conf.LibErrors do
       end
 
     IO.puts("#{name}: #{result}")
+  end
+
+  defp encode_unsigned do
+    for n <- [0, 1, 255, 256, 2 ** 60 - 1, 2 ** 60, 2 ** 64, 2 ** 100 + 5, -1, -(2 ** 70), 1.5] do
+      try_it("encode #{n}", fn -> :binary.encode_unsigned(n) end)
+      try_it("little #{n}", fn -> :binary.encode_unsigned(n, :little) end)
+    end
+
+    try_it("endian", fn -> :binary.encode_unsigned(1, :middle) end)
+    try_it("endian", fn -> :binary.decode_unsigned("a", :middle) end)
+    n = 3 ** 500
+    IO.inspect(:binary.decode_unsigned(:binary.encode_unsigned(n)) == n)
   end
 
   defp connect do

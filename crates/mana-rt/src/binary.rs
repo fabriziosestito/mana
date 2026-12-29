@@ -847,34 +847,37 @@ pub extern "C" fn mana_rt_binary_at(ctx: *mut ProcCtx, bin: u64, pos: u64, last:
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_binary_encode_unsigned(ctx: *mut ProcCtx, n: u64, little: u64) -> u64 {
+pub extern "C" fn mana_rt_binary_encode_unsigned(ctx: *mut ProcCtx, n: u64, endian: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    if n & TAG_MASK != TAG_SMALL || (n as i64) < 0 {
+    let (Some((false, mag)), Some(little)) = (int_mag(n), is_little_endian(endian)) else {
         return raise_badarg(ctx);
+    };
+    let mut bytes = bigint::mag_to_bytes_le(&mag);
+    if bytes.is_empty() {
+        bytes.push(0);
     }
-    let v = (n as i64 >> 3) as u64;
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut x = v;
-    loop {
-        bytes.push((x & 0xff) as u8);
-        x >>= 8;
-        if x == 0 {
-            break;
-        }
-    }
-    if little == 0 {
+    if !little {
         bytes.reverse();
     }
     bytes_to_new_bin(ctx, &bytes)
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_binary_decode_unsigned(ctx: *mut ProcCtx, bin: u64, little: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if bin_parts(bin).is_none() {
-        return raise_badarg(ctx);
+/// `big` or `little`. An `endian` of 0 is the default, `big`.
+fn is_little_endian(endian: u64) -> Option<bool> {
+    match endian {
+        0 => Some(false),
+        t if t == atom_intern(b"big") => Some(false),
+        t if t == atom_intern(b"little") => Some(true),
+        _ => None,
     }
-    let is_little = little & TAG_MASK == TAG_ATOM && atom_bytes(little) == b"little";
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_binary_decode_unsigned(ctx: *mut ProcCtx, bin: u64, endian: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let (Some(_), Some(is_little)) = (bin_parts(bin), is_little_endian(endian)) else {
+        return raise_badarg(ctx);
+    };
     let bytes = bin_bytes(ctx, bin).to_vec();
     let le: Vec<u8> = if is_little {
         bytes
