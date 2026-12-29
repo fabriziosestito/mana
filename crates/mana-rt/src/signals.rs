@@ -57,16 +57,26 @@ pub(crate) fn exit_signal(
         // The lock covers the link and the message. After `unlink` returns, no
         // 'EXIT' message can arrive. The supervisor of OTP also treats a missing
         // link as proof that the message is already in its mailbox.
-        let mut ls = p.lstate.lock();
+        let mut msg = None;
+        let mut ls = loop {
+            let ls = p.lstate.lock();
+            if !ls.trap_exit || via == ExitVia::Kill || msg.is_some() {
+                break ls;
+            }
+            // Not under the lock: a collection holds the old space when it
+            // takes the lock.
+            drop(ls);
+            let [tag, from] = [known().exit_up, make_pid(from_pid)].map(Promoted::immediate);
+            msg = Some(shared_tuple(ctx, &[tag, from, reason]));
+        };
         if via == ExitVia::Link {
             let Some(i) = ls.links.iter().position(|&x| x == from_pid) else {
                 return;
             };
             ls.links.remove(i);
         }
-        if ls.trap_exit && via != ExitVia::Kill {
-            let [tag, from] = [known().exit_up, make_pid(from_pid)].map(Promoted::immediate);
-            push(p, shared_tuple(ctx, &[tag, from, reason]));
+        if let Some(msg) = msg.filter(|_| ls.trap_exit) {
+            push(p, msg);
         } else {
             let to_self = via == ExitVia::Signal && from_pid == target;
             if reason.term() == known().normal && !to_self {
@@ -109,6 +119,10 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
             continue;
         };
         let w = unsafe { proc_mut(cell) };
+        let ref_term = (ref_id << 4) | REF_TAG4;
+        let [tag, r, kind, from] =
+            [known().down_up, ref_term, known().process, make_pid(pid)].map(Promoted::immediate);
+        let msg = shared_tuple(ctx, &[tag, r, kind, from, reason]);
         {
             // As in `exit_signal`: no 'DOWN' message after `demonitor` returns.
             let mut ls = w.lstate.lock();
@@ -116,10 +130,7 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
                 continue;
             };
             ls.monitoring.remove(i);
-            let ref_term = (ref_id << 4) | REF_TAG4;
-            let [tag, r, kind, from] = [known().down_up, ref_term, known().process, make_pid(pid)]
-                .map(Promoted::immediate);
-            push(w, shared_tuple(ctx, &[tag, r, kind, from, reason]));
+            push(w, msg);
         }
         wake(ctx, watcher, w);
     }
