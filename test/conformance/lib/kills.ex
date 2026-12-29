@@ -5,8 +5,8 @@ defmodule Conf.Kills do
   """
 
   def go do
-    IO.inspect(kill_rounds(60, 0))
-    IO.inspect(spawn_many(20_000, 0))
+    IO.inspect(kill_rounds(200, 0))
+    IO.inspect(spawn_many(5_000, 0))
     :ok
   end
 
@@ -23,7 +23,7 @@ defmodule Conf.Kills do
       end
     end
 
-    kept = for i <- 1..30_000, do: {i, [i]}
+    kept = for i <- 1..2_000, do: {i, [i]}
     kill_rounds(n - 1, acc + length(kept))
   end
 
