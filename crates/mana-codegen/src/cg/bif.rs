@@ -77,8 +77,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     self.call_runtime(f, "mana_rt_init_stop", &argv)
                 }
                 ("get_argument", 1) => {
-                    self.compile_value(f, &args[0], scope)?;
-                    self.atom_term("error")
+                    let argv = self.eval_siblings(f, &[&args[0]], scope)?;
+                    self.call_runtime(f, "mana_rt_init_argument", &argv)
                 }
                 _ => self.emit_missing_call_abort(f, module, name, args.len()),
             };

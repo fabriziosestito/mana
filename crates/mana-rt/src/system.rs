@@ -92,6 +92,47 @@ pub extern "C" fn mana_rt_plain_arguments(ctx: *mut ProcCtx) -> u64 {
     roots.get(list)
 }
 
+/// `init:get_argument/1`. A native binary has only the flags that say where
+/// it runs.
+#[no_mangle]
+pub extern "C" fn mana_rt_init_argument(ctx: *mut ProcCtx, flag: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let name = if flag & TAG_MASK == TAG_ATOM {
+        atom_bytes(flag)
+    } else {
+        b""
+    };
+    let value = match name {
+        b"home" => os_env().get(&b"HOME"[..]).cloned(),
+        b"progname" => std::env::args_os().next().map(|program| {
+            let path = std::path::PathBuf::from(program);
+            path.file_name().unwrap_or_default().to_owned().into_vec()
+        }),
+        b"root" => Some(ROOT_DIR.to_vec()),
+        _ => None,
+    };
+    let Some(value) = value else {
+        return atom_error();
+    };
+    let mut roots = Roots::new(ctx);
+    let text = os_text_to_list(roots.ctx, &value);
+    let values = roots.push(NIL);
+    roots.prepend(values, text);
+    let text = roots.get(values);
+    roots.set(values, NIL);
+    roots.prepend(values, text);
+    let values = roots.get(values);
+    pair_term(roots.ctx, b"ok", values)
+}
+
+/// `code:root_dir/0`. There is no installation of Erlang.
+pub(crate) const ROOT_DIR: &[u8] = b"/mana";
+
+#[no_mangle]
+pub extern "C" fn mana_rt_root_dir(ctx: *mut ProcCtx) -> u64 {
+    bytes_to_charlist(unsafe { &mut *ctx }, ROOT_DIR)
+}
+
 /// Codepoints, or bytes if the text is not UTF-8.
 pub(crate) fn os_text_to_list(ctx: &mut ProcCtx, text: &[u8]) -> u64 {
     match std::str::from_utf8(text) {

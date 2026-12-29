@@ -390,20 +390,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<IntValue<'ctx>> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
         match (name, argv.len()) {
-            ("root_dir", 0) | ("lib_dir", 0) => {
-                let s = b"/mana";
-                let bin = self.compile_binary_const_term(f, s, scope)?;
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_pt_i64("mana_rt_binary_to_list"),
-                        &[self.ctx_val().into(), bin.into()],
-                        "cl",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
+            ("root_dir", 0) | ("lib_dir", 0) => self.call_runtime(f, "mana_rt_root_dir", &[]),
             ("lib_dir", 1) | ("priv_dir", 1) => {
                 let is_priv = self.i64t.const_int((name == "priv_dir") as u64, false);
                 let call = self
