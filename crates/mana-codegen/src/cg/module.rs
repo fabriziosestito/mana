@@ -601,6 +601,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let symbol = match server.behaviour {
                 Behaviour::GenServer => "mana_rt_add_server",
                 Behaviour::GenEvent => "mana_rt_add_event_manager",
+                Behaviour::Own => "mana_rt_add_own_server",
             };
             let callee = self.rt_fn(symbol, || self.c_fn_type(3));
             let args = [ctx.into(), name.into(), module.into(), arg.into()];

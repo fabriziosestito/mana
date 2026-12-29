@@ -95,8 +95,6 @@ pub(crate) struct Origin {
     pub(crate) message_queue_data: AtomicU64,
     /// The pid of the group leader, or 0 for the one of the runtime.
     pub(crate) group_leader: AtomicU64,
-    /// The name of the application, or 0.
-    pub(crate) app: AtomicU64,
 }
 
 impl Origin {
@@ -110,7 +108,6 @@ impl Origin {
             priority: AtomicU64::new(known().normal),
             message_queue_data: AtomicU64::new(atom_intern(b"on_heap")),
             group_leader: AtomicU64::new(0),
-            app: AtomicU64::new(0),
         }
     }
 }

@@ -21,9 +21,15 @@ defmodule Conf.Application do
     def start(type, arg) do
       :erlang.display({:start, type, arg, :application.get_application(self())})
 
-      children = [%{id: :agent, start: {Agent, :start_link, [fn -> arg end, [name: :conf_app_agent]]}}]
+      child = %{id: :agent, start: {Agent, :start_link, [fn -> arg end, [name: :conf_app_agent]]}}
+      children = if arg == :no_agent, do: [], else: [child]
       {:ok, pid} = Supervisor.start_link(children, strategy: :one_for_one)
       if arg == :with_state, do: {:ok, pid, :a_state}, else: {:ok, pid}
+    end
+
+    def start_phase(phase, type, args) do
+      :erlang.display({:phase, phase, type, args, :application.get_application()})
+      if args == :fail, do: {:error, :phase_failed}, else: :ok
     end
 
     def prep_stop(state) do
@@ -217,6 +223,8 @@ defmodule Conf.Application do
 
     show(:race, fn -> Application.stop(:conf_race) end)
 
+    masters(define)
+
     # An application ends with its top supervisor. The supervisor stops its
     # children first, so the callbacks do not see the agent.
     define.(:conf_end, applications: [], mod: {Callback, :ends})
@@ -224,6 +232,48 @@ defmodule Conf.Application do
     [top | _] = Process.info(Process.whereis(:conf_app_agent))[:dictionary][:"$ancestors"]
     Supervisor.stop(top, :shutdown)
     show(:ended, fn -> ended(:conf_end, 200) end)
+  end
+
+  # Every application has a master, which is the group leader of its processes.
+  defp masters(define) do
+    leader = Process.group_leader()
+    define.(:conf_group, applications: [], mod: {Callback, :group})
+    :ok = Application.start(:conf_group, :temporary)
+    agent = Process.whereis(:conf_app_agent)
+    master = :application_controller.get_master(:conf_group)
+    show(:master, fn -> Agent.get(agent, fn _ -> Process.group_leader() end) == master end)
+    show(:master, fn -> master != leader end)
+    show(:master, fn -> :application_controller.get_master(:conf_nope) end)
+
+    {top, module} = :application_master.get_child(master)
+    show(:supervisor, fn -> {module, :application.get_supervisor(:conf_group) == {:ok, top}} end)
+    show(:supervisor, fn -> :application.get_supervisor(:conf_nope) end)
+    show(:output, fn -> Agent.get(agent, fn _ -> IO.puts("from the application") end) end)
+    show(:info, fn -> List.keyfind(:application.info()[:running], :conf_group, 0) |> elem(1) == master end)
+
+    # The end of a master ends all processes of the application.
+    spawner = fn _ -> spawn(fn -> Process.sleep(:infinity) end) end
+    ref = Process.monitor(Agent.get(agent, spawner))
+    show(:stop, fn -> Application.stop(:conf_group) end)
+    show(:orphan, fn -> receive do: ({:DOWN, ^ref, _, _, reason} -> reason) end)
+
+    phases = [start_phases: [one: 1, two: :x], applications: []]
+    define.(:conf_phases, [mod: {Callback, :no_agent}] ++ phases)
+    show(:phases, fn -> Application.start(:conf_phases) end)
+    show(:phases, fn -> Application.stop(:conf_phases) end)
+
+    fails = [start_phases: [one: 1, two: :fail, three: 3], applications: []]
+    define.(:conf_phase_fails, [mod: {Callback, :no_agent}] ++ fails)
+    show(:phases, fn -> Application.start(:conf_phase_fails) end)
+
+    # The starter runs the phases of an application and of what it includes.
+    define.(:conf_part, mod: {Callback, :part}, start_phases: [two: 2])
+    starter = {:application_starter, [Callback, :no_agent]}
+    define.(:conf_whole, [mod: starter, included_applications: [:conf_part]] ++ phases)
+    show(:whole, fn -> Application.start(:conf_whole) end)
+    show(:whole, fn -> Application.start(:conf_part) end)
+    show(:whole, fn -> Application.stop(:conf_part) end)
+    show(:whole, fn -> Application.stop(:conf_whole) end)
   end
 
   defp ended(_, 0), do: false

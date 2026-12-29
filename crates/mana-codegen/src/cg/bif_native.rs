@@ -329,99 +329,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    pub(crate) fn compile_application_bif(
-        &self,
-        f: FunctionValue<'ctx>,
-        name: &str,
-        args: &[Expr],
-        scope: &mut Scope<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let get_env = || {
-            self.rt_fn("mana_rt_app_get_env", || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            })
-        };
-        match (name, argv.len()) {
-            ("get_env", 2) => {
-                let undef = self.atom_term("undefined")?;
-                let call = self
-                    .builder
-                    .build_call(
-                        get_env(),
-                        &[
-                            self.ctx_val().into(),
-                            argv[0].into(),
-                            argv[1].into(),
-                            undef.into(),
-                            self.i64t.const_int(1, false).into(),
-                        ],
-                        "appenv",
-                    )
-                    .map_err(be)?;
-                Ok(call_result(call)?.into_int_value())
-            }
-            ("get_env", 3) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        get_env(),
-                        &[
-                            self.ctx_val().into(),
-                            argv[0].into(),
-                            argv[1].into(),
-                            argv[2].into(),
-                            self.i64t.const_zero().into(),
-                        ],
-                        "appenv",
-                    )
-                    .map_err(be)?;
-                Ok(call_result(call)?.into_int_value())
-            }
-            ("set_env", 3) | ("set_env", 4) => {
-                let callee = self.rt_fn("mana_rt_app_set_env", || {
-                    self.i64t.fn_type(
-                        &[
-                            BasicMetadataTypeEnum::PointerType(self.ptrt),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                        ],
-                        false,
-                    )
-                });
-                let call = self
-                    .builder
-                    .build_call(
-                        callee,
-                        &[
-                            self.ctx_val().into(),
-                            argv[0].into(),
-                            argv[1].into(),
-                            argv[2].into(),
-                        ],
-                        "appenv",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            (name, arity) => match application_bif(name, arity) {
-                Some(symbol) => self.call_runtime(f, symbol, &argv),
-                None => Err(format!("unsupported BIF application:{name}/{arity}")),
-            },
-        }
-    }
-
     pub(crate) fn compile_code_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -454,6 +361,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
+            ("where_is_file", 1) => self.call_runtime(f, "mana_rt_code_where_is_file", &argv),
             ("ensure_modules_loaded", 1) => {
                 let call = self
                     .builder

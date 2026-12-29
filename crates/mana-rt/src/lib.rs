@@ -93,9 +93,9 @@
 //! * `port.rs` holds the ports, which run external programs.
 //! * `system.rs` holds time and timers. `stats.rs` holds `statistics/1` and
 //!   `system_info/1`. `ets.rs` holds ets and persistent_term, and
-//!   `match_spec.rs` the match specs of ets. `app.rs` holds the applications
-//!   and their environment. `atomics.rs` holds atomics and counters. `apply.rs` holds the export table, apply, and the
-//!   code BIFs. `entry.rs` holds the start and the end of the program.
+//!   `match_spec.rs` the match specs of ets. `app.rs` holds the data of
+//!   the applications. `atomics.rs` holds atomics and counters. `apply.rs`
+//!   holds the export table, apply, and the code BIFs. `entry.rs` holds the start and the end of the program.
 //!   `os_signal.rs` holds the signals of the operating system.
 //!   `stacktrace.rs` holds the function that raised an error. `native.rs` holds
 //!   the ABI for

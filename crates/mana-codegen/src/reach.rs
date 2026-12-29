@@ -42,7 +42,13 @@ pub(crate) enum Edge {
     RemoteAnyArity(String, String),
     /// The compiled function behind a native one of the same name.
     Compiled(String, FunName),
+    /// A function of the generated module, if the build has it.
+    Applications(String),
 }
+
+/// The module that `mix mana.compile` generates. `rows/0` and `files/0` return
+/// data for the runtime.
+const APPLICATIONS: &str = "Elixir.Mana.Applications";
 
 pub(crate) struct Reach {
     pub funs: HashSet<(String, FunName)>,
@@ -160,6 +166,11 @@ pub(crate) fn reachable_funs(
             }
             if seed_set.contains(module.as_str()) && mentioned.insert(module.clone()) {
                 new_mentioned.push(module.clone());
+            }
+            if replacement(&module, &fname.name, fname.arity).is_some() {
+                let callees = dynamic_edges(&module, &fname).into_iter();
+                edges.extend(callees.map(|e| (e, module.clone(), fname.clone())));
+                break 'fun;
             }
             let fun = defs[&(module.as_str(), &fname)];
             any_fun_dyn |= fun.fun_dyn;
@@ -314,6 +325,13 @@ pub(crate) fn reachable_funs(
                     continue
                 }
                 Edge::Remote(m, f) | Edge::Compiled(m, f) => (m, f),
+                Edge::Applications(name) => {
+                    let fun = FunName { name, arity: 0 };
+                    if defs.contains_key(&(APPLICATIONS, &fun)) {
+                        work.push((APPLICATIONS.to_string(), fun));
+                    }
+                    continue;
+                }
                 Edge::RemoteAnyArity(m, fa) => {
                     if is_bif_module(&m) || is_native_module(&m) {
                         dyn_called.insert((m.clone(), fa.clone()));

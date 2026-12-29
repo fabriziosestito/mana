@@ -108,9 +108,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if module == "ets" {
             return self.compile_ets_bif(f, name, args, scope);
         }
-        if module == "application" {
-            return self.compile_application_bif(f, name, args, scope);
-        }
         if module == "net_kernel" {
             self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
             return self.atom_term(match name {

@@ -125,9 +125,10 @@ The runtime implements some OTP modules in Rust, and manac never compiles them f
 
 - It is a set of BIFs or NIFs on BEAM, like `erlang` and `crypto`.
 - It must follow the scheduler rules, like `gen_tcp`.
-- It manages something that the closed world does not have, like `code`, `application`, and `net_kernel`.
+- It manages something that the closed world does not have, like `code`, `net_kernel`, and `dist_ac`.
+- The runtime does what it does at the boot of BEAM, like `init` and `kernel`.
 
-Some functions of compiled modules are native too, such as `binary:split`, `os:getenv`, and the NIFs of `prim_file`. `emit_native_override` lists them. The task reads `prim_file` and `prim_buffer` from the beam files of ERTS, because BEAM preloads both.
+Some functions of compiled modules are native too, such as `binary:split`, `os:getenv`, and the NIFs of `prim_file`. `emit_native_override` lists them. `replacement` lists the functions whose compiled body cannot work in a closed world. Reachability and the effect analysis ignore that body. The task reads `prim_file` and `prim_buffer` from the beam files of ERTS, because BEAM preloads both.
 
 Library code that is Erlang or Elixir on BEAM is compiled from its beam file. `io_lib` is an example. Codegen lowers `io:format(Format, Args)` to `io:put_chars(io_lib:format(Format, Args))`, and the formatting itself is the code of OTP.
 
@@ -145,6 +146,8 @@ the object of the entry module holds their wrappers.
 Some library code needs a server that the boot of BEAM starts, such as `file_server_2` and `timer_server`. `SERVERS` in `natives.rs` lists them. When a function that calls the server is reachable, the main process starts the server before the entry function.
 
 `erl_signal_server` is one of them. The handler of a signal writes the number of the signal to a pipe, a thread reads the pipe, and the runtime sends `{notify, Signal}` to the server. The handlers of the server are compiled code, such as `erl_signal_handler` and `System.SignalHandler`. In a program without the server, the runtime does what `erl_signal_handler` would do: SIGTERM and SIGQUIT end the program with status 0, and SIGUSR1 ends it with status 1.
+
+`application_controller` is another server on the list. `Mana.Init` starts it, because `init` of BEAM is a part of the code loader. If the controller ends, such as at the end of a permanent application, `Mana.Init` prints the reason and ends the program with status 1.
 
 `erlang:halt` ends the program at once, and `init:stop` ends it when a process next yields. Both flush stdout. The program ends with the exit status that `elixir -e` gives, after the hooks of `System.at_exit/1`.
 
@@ -166,9 +169,15 @@ File operations and stdout break the rule against blocking calls (`TODO(io-pool)
 
 ## Application boot
 
-An `--entry` build starts in a generated `Mana.EntryBoot` module. It sets the default environment of the applications that a plain `elixir -e` loads, and calls the entry function. It does not apply the configuration of the project.
+`application`, `application_controller`, and `application_master` are compiled from the beam files of OTP. So the masters, the group leaders, the start phases, the restart types, and the stop order are those of BEAM. The task generates the module `Mana.Applications` with the data that the controller reads from files on BEAM:
 
-Both kinds of build embed the data of the `.app` files, as one binary in the external term format. The names of the modules would otherwise keep every module of each application in the program. The runtime reads the data when the program first asks for an application. A process of the runtime calls the callback module of an application that the program starts, and holds the link to its top supervisor.
+- `rows/0` holds the rows of the table `ac_tab` for the applications that a plain `elixir -e` runs. The runtime creates the table before the entry function.
+- `state/0` holds the state of the controller with these applications. They have no master.
+- `files/0` holds the data of the `.app` files. The runtime decodes it at the first use, and `application_controller:prim_consult/1` reads it.
+
+`rows/0` and `files/0` return binaries in the external term format. The names of the modules would otherwise keep every module of each application in the program.
+
+An `--entry` build does not apply the configuration of the project.
 
 `mix mana.compile --app` generates a `Mana.AppBoot` module that replaces the boot script of a release:
 
@@ -219,6 +228,6 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - `select_delete` and `select_replace` of ETS are atomic for each row, not for the table. `ets:info/2` does not support `stats`.
 - `process_info` gives `undefined` for the current function. The `current_stacktrace` of a process is its initial call. It does not support `backtrace` and `garbage_collection_info`. It raises an error that names the item, and so do `statistics` and `system_info` for the items that have no meaning here.
 - `term_to_binary` does not support a local fun and raises an error that names it.
-- An `--entry` build knows the applications of `elixir -e`, the project with its dependencies, and the common ones of OTP. The callback module of an application of OTP never runs. The end of a permanent application does not end the program (`TODO(app-types)`).
+- An `--entry` build knows the applications of `elixir -e`, the project with its dependencies, and the common ones of OTP. The callback module of an application of OTP or Elixir never runs, and `Application.spec(App, :mod)` is `[]` for those that `elixir -e` does not start.
 - Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
 - There is no distribution.

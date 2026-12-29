@@ -12,7 +12,7 @@ defmodule Mix.Tasks.Mana.Compile do
   and `mod:fun/0` (Erlang style, the module name is used as written).
 
   `--app` boots the project like a release. A generated `Mana.AppBoot` module
-  bakes the compile-time config and starts the application dependency tree in
+  bakes the compile-time config and starts the applications in dependency
   order. Then it parks (see `Mana.Boot`).
 
   The standard library and the Hex dependencies arrive through the chase
@@ -83,15 +83,7 @@ defmodule Mix.Tasks.Mana.Compile do
         {mod, fun, arity, beams}
       end
 
-    # The generated module of an --app build sets the environment itself.
-    {mod, fun, entry_cores} =
-      if opts[:app] do
-        {mod, fun, []}
-      else
-        {boot, core} = Mana.Boot.generate_entry!(out, mod, fun)
-        {boot, :main, [core]}
-      end
-
+    applications = Mana.Boot.generate_applications!(out)
     protocols = consolidated_dir!(out)
 
     cores =
@@ -99,7 +91,7 @@ defmodule Mix.Tasks.Mana.Compile do
         dump(consolidated(beam, protocols), out)
       end
 
-    cores = cores ++ entry_cores
+    cores = cores ++ [applications]
 
     path_dep_mods =
       for {dep_app, dep_path} <- Mix.Project.deps_paths(),

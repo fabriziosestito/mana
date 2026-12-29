@@ -52,6 +52,8 @@ pub(crate) struct Server {
 pub(crate) enum Behaviour {
     GenServer,
     GenEvent,
+    /// `Module:start()` starts the server.
+    Own,
 }
 
 impl Behaviour {
@@ -60,6 +62,7 @@ impl Behaviour {
         match self {
             Behaviour::GenServer => &[("gen_server", "start", 4)],
             Behaviour::GenEvent => &[("gen_event", "start", 1), ("gen_event", "add_handler", 3)],
+            Behaviour::Own => &[],
         }
     }
 
@@ -67,15 +70,30 @@ impl Behaviour {
         match self {
             Behaviour::GenServer => &[("init", 1), ("handle_call", 3), ("handle_cast", 2)],
             Behaviour::GenEvent => &[("init", 1), ("handle_event", 2), ("handle_call", 2)],
+            Behaviour::Own => &[("start", 0)],
         }
     }
 
     pub(crate) fn optional_callbacks(self) -> &'static [(&'static str, usize)] {
-        &[("handle_info", 2), ("terminate", 2)]
+        match self {
+            Behaviour::GenServer | Behaviour::GenEvent => &[("handle_info", 2), ("terminate", 2)],
+            Behaviour::Own => &[],
+        }
     }
 }
 
 pub(crate) const SERVERS: &[Server] = &[
+    Server {
+        behaviour: Behaviour::Own,
+        name: "application_controller",
+        module: "Elixir.Mana.Init",
+        arg: None,
+        clients: &[
+            ("application_controller", "call", 1),
+            ("application_controller", "call", 2),
+            ("application_controller", "start_application_request", 2),
+        ],
+    },
     Server {
         behaviour: Behaviour::GenServer,
         name: "elixir_config",
@@ -119,9 +137,23 @@ pub(crate) const SERVERS: &[Server] = &[
     },
 ];
 
+/// The runtime function of a function of a compiled module that reads what the
+/// closed world does not have. Its compiled body is not in the program. It may
+/// collect.
+pub(crate) fn replacement(module: &str, name: &str, arity: usize) -> Option<&'static str> {
+    Some(match (module, name, arity) {
+        // It parses a `.app` file.
+        ("application_controller", "prim_consult", 1) => "mana_rt_app_consult",
+        _ => return None,
+    })
+}
+
 /// The runtime function of a NIF of a compiled module. It takes the arguments
 /// as they are.
 pub(crate) fn nif(module: &str, name: &str, arity: usize) -> Option<&'static str> {
+    if let Some(symbol) = replacement(module, name, arity) {
+        return Some(symbol);
+    }
     Some(match (module, name, arity) {
         ("prim_file" | "prim_buffer", ..) => return file_nif(module, name),
         ("atomics", "get", 2) => "mana_rt_atomics_get",
@@ -301,38 +333,6 @@ pub(crate) fn runtime_bif(name: &str, arity: usize) -> Option<&'static str> {
     })
 }
 
-/// The functions of `application` that take their arguments as they are to a
-/// function of the runtime.
-pub(crate) fn application_bif(name: &str, arity: usize) -> Option<&'static str> {
-    Some(match (name, arity) {
-        ("set_env", 1) => "mana_rt_app_set_envs1",
-        ("set_env", 2) => "mana_rt_app_set_envs",
-        ("unset_env", 2) => "mana_rt_app_unset_env",
-        ("unset_env", 3) => "mana_rt_app_unset_env3",
-        ("get_all_env", 0) => "mana_rt_app_get_all_env0",
-        ("get_all_env", 1) => "mana_rt_app_get_all_env",
-        ("get_key", 1) => "mana_rt_app_get_key1",
-        ("get_key", 2) => "mana_rt_app_get_key",
-        ("get_all_key", 1) => "mana_rt_app_get_all_key",
-        ("get_application", 0) => "mana_rt_app_get_application0",
-        ("get_application", 1) => "mana_rt_app_get_application",
-        ("load", 1) => "mana_rt_app_load",
-        ("unload", 1) => "mana_rt_app_unload",
-        ("loaded_applications", 0) => "mana_rt_app_loaded_applications",
-        ("which_applications", 0) => "mana_rt_app_which_applications",
-        ("which_applications", 1) => "mana_rt_app_which_applications1",
-        ("start", 1) => "mana_rt_app_start",
-        ("start", 2) => "mana_rt_app_start2",
-        ("ensure_started", 1) => "mana_rt_app_ensure_started",
-        ("ensure_started", 2) => "mana_rt_app_ensure_started2",
-        ("ensure_all_started", 1) => "mana_rt_app_ensure_all_started",
-        ("ensure_all_started", 2) => "mana_rt_app_ensure_all_started2",
-        ("ensure_all_started", 3) => "mana_rt_app_ensure_all_started3",
-        ("stop", 1) => "mana_rt_app_stop",
-        _ => return None,
-    })
-}
-
 pub(crate) fn is_bif(module: &str, name: &str, arity: usize) -> bool {
     if COMPILED_FUNS.iter().any(|(m, _)| *m == module) {
         return !arities(COMPILED_FUNS, module, name).contains(&arity);
@@ -423,6 +423,14 @@ pub(crate) fn native_edges(module: &str, fun: &FunName) -> Vec<Edge> {
     if takes_device(module, &fun.name, fun.arity) {
         out.push(Edge::Compiled(module.into(), fun.clone()));
     }
+    if module == "code"
+        && matches!(
+            (fun.name.as_str(), fun.arity),
+            ("lib_dir" | "priv_dir" | "where_is_file", 1)
+        )
+    {
+        out.push(Edge::Applications("files".into()));
+    }
     out
 }
 
@@ -442,6 +450,10 @@ pub(crate) fn dynamic_edges(module: &str, fun: &FunName) -> Vec<Edge> {
             ("raw_file_io_delayed", "opened", 3),
             ("raw_file_io_delayed", "terminate", 3),
         ],
+        ("application_controller", "prim_consult", 1) => {
+            return vec![Edge::Applications("files".into())]
+        }
+        ("application_controller", ..) => return vec![Edge::Applications("rows".into())],
         // The device calls the function that the request names.
         ("io", "fread", 2 | 3) => &[("io_lib", "fread", 3)],
         _ => &[],
@@ -787,31 +799,12 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
         ],
     ),
     (
-        "application",
-        &[
-            ("get_env", &[2, 3]),
-            ("set_env", &[1, 2, 3, 4]),
-            ("unset_env", &[2, 3]),
-            ("get_all_env", &[0, 1]),
-            ("get_key", &[1, 2]),
-            ("get_all_key", &[1]),
-            ("get_application", &[0, 1]),
-            ("load", &[1]),
-            ("unload", &[1]),
-            ("loaded_applications", &[0]),
-            ("which_applications", &[0, 1]),
-            ("start", &[1, 2]),
-            ("ensure_started", &[1, 2]),
-            ("ensure_all_started", &[1, 2, 3]),
-            ("stop", &[1]),
-        ],
-    ),
-    (
         "code",
         &[
             ("root_dir", &[0]),
             ("lib_dir", &[0, 1]),
             ("priv_dir", &[1]),
+            ("where_is_file", &[1]),
             ("ensure_modules_loaded", &[1]),
             ("ensure_loaded", &[1]),
             ("is_loaded", &[1]),

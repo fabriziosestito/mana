@@ -6,7 +6,8 @@ use super::*;
 use std::sync::atomic::AtomicI64;
 
 /// The name, the module, and the argument of the servers that the program
-/// calls. With `Event`, the module is the first handler of a `gen_event`.
+/// calls. With `Event`, the module is the first handler of a `gen_event`. With
+/// `Own`, `Module:start()` starts the server.
 struct Server {
     behaviour: Behaviour,
     name: u64,
@@ -18,6 +19,7 @@ struct Server {
 enum Behaviour {
     Server,
     Event,
+    Own,
 }
 
 static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
@@ -50,6 +52,17 @@ pub extern "C" fn mana_rt_add_event_manager(
     NIL
 }
 
+#[no_mangle]
+pub extern "C" fn mana_rt_add_own_server(_: *mut ProcCtx, name: u64, module: u64, arg: u64) -> u64 {
+    SERVERS.lock().push(Server {
+        behaviour: Behaviour::Own,
+        name,
+        module,
+        arg,
+    });
+    NIL
+}
+
 /// The call `{local, Name}`, then `args`. Returns whether it answers `ok`.
 fn start(ctx: &mut ProcCtx, module: &[u8], function: &[u8], name: u64, args: &[u64]) -> bool {
     let mut roots = Roots::new(ctx);
@@ -67,6 +80,7 @@ fn start(ctx: &mut ProcCtx, module: &[u8], function: &[u8], name: u64, args: &[u
 /// Starts the servers from the main process, before the entry.
 pub(crate) fn start_servers(ctx: &mut ProcCtx) {
     let servers = std::mem::take(&mut *SERVERS.lock());
+    seed_ac_tab(ctx);
     // `kernel` sets this at its start, for `os:cmd`.
     let shell = os_text_to_list(ctx, b"/bin/sh");
     mana_rt_pt_put(ctx, atom_intern(b"kernel_os_cmd_shell"), shell);
@@ -74,10 +88,12 @@ pub(crate) fn start_servers(ctx: &mut ProcCtx) {
         let Server {
             name, module, arg, ..
         } = server;
-        let started = if server.behaviour == Behaviour::Event {
-            start(ctx, b"gen_event", b"start", name, &[]) && add_handler(ctx, name, module, arg)
-        } else {
-            start(ctx, b"gen_server", b"start", name, &[module, arg, NIL])
+        let started = match server.behaviour {
+            Behaviour::Server => start(ctx, b"gen_server", b"start", name, &[module, arg, NIL]),
+            Behaviour::Event => {
+                start(ctx, b"gen_event", b"start", name, &[]) && add_handler(ctx, name, module, arg)
+            }
+            Behaviour::Own => mana_rt_apply3(ctx, module, atom_intern(b"start"), NIL) == known().ok,
         };
         if !started {
             eprintln!("mana: cannot start the server {}", term_text(name));

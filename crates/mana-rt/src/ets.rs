@@ -1678,6 +1678,16 @@ pub(crate) fn tuple_elems(t: u64) -> Option<&'static [u64]> {
         .then(|| unsafe { std::slice::from_raw_parts(p.add(1), (header >> 8) as usize) })
 }
 
+/// Creates a named table that no process owns.
+pub(crate) fn add_public_table(name: u64) {
+    let options = TableOptions {
+        named: true,
+        others: Access::Write,
+        ..Default::default()
+    };
+    TABLES.write().add(name, None, options);
+}
+
 /// Creates the table `elixir_config` with the entries that `elixir:start/2` and
 /// the command line insert on BEAM. The closed world never boots the :elixir
 /// application, and `URI.default_port/1` and `System.argv/0` read this table.
@@ -1696,12 +1706,7 @@ pub extern "C" fn mana_rt_seed_elixir_config(ctx: *mut ProcCtx) {
         (b"wss", 443),
     ];
     let tab = atom_intern(b"elixir_config");
-    let options = TableOptions {
-        named: true,
-        others: Access::Write,
-        ..Default::default()
-    };
-    TABLES.write().add(tab, None, options);
+    add_public_table(tab);
     for &(scheme, port) in defaults {
         let scheme = bytes_to_new_bin(ctx, scheme);
         let key = [(2 << 8) | KIND_TUPLE, uri, scheme];

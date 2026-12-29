@@ -305,7 +305,10 @@ pub(crate) fn compute_may_gc(
                 .map(move |f| ((u.summary.name.as_str(), &f.name), f))
         })
         .collect();
-    let loops = tail_loops(units, reachable);
+    let mut loops = tail_loops(units, reachable);
+    // The body tells nothing about the runtime function.
+    let replaced = |(m, f): &&(String, FunName)| replacement(m, &f.name, f.arity).is_some();
+    loops.extend(reachable.iter().filter(replaced).cloned());
     let conds: HashMap<(String, FunName), (bool, Vec<(String, FunName)>)> = reachable
         .iter()
         .filter_map(|(m, f)| {

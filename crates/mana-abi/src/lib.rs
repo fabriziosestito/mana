@@ -180,7 +180,6 @@ pub const BIF_MODULES: &[&str] = &[
     "code",
     "logger",
     "ets",
-    "application",
     "file",
     "math",
     "re",
@@ -196,6 +195,8 @@ pub const BIF_MODULES: &[&str] = &[
     "global",
     "global_group",
     "net_kernel",
+    "dist_ac",
+    "kernel",
     "init",
 ];
 
