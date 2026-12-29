@@ -21,6 +21,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.builder.position_at_end(dead);
                 Ok(self.i64t.get_undef())
             }
+            ("halt", 0..=2) => {
+                let status = argv.first().copied();
+                let status = status.unwrap_or(self.i64t.const_int(TAG_SMALL, false));
+                let opts = argv.get(1).copied().unwrap_or(self.nil());
+                self.call_runtime(f, "mana_rt_halt", &[status, opts])
+            }
             ("self", 0) => {
                 let call = self
                     .builder

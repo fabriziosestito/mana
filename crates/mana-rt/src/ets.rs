@@ -305,7 +305,7 @@ fn parse_table_options(opts: u64) -> Option<TableOptions> {
 }
 
 /// The elements of a proper list.
-fn list_elems(list: u64) -> Option<Vec<u64>> {
+pub(crate) fn list_elems(list: u64) -> Option<Vec<u64>> {
     let mut out = Vec::new();
     let mut cur = list;
     while cur != NIL {

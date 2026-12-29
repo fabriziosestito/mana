@@ -8,17 +8,6 @@ pub extern "C" fn mana_rt_display(term: u64) {
     let _ = std::io::stdout().write_all(&out);
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_uncaught(ctx: *mut ProcCtx) -> ! {
-    let ctx = unsafe { &*ctx };
-    eprintln!(
-        "** exception {}: {}",
-        term_text(ctx.exc_class),
-        term_text(ctx.exc_reason)
-    );
-    std::process::exit(1);
-}
-
 /// Whether `mana_rt_io_put_chars` can write to the device.
 /// TODO(io): a file that `file:open/2` returned.
 #[no_mangle]

@@ -34,31 +34,49 @@ defmodule ConformanceTest do
     test "#{mod_str} native output matches BEAM" do
       mod_str = @mod_str
 
-      # Subject: compile with mana and run the native binary. The out dir
-      # survives across runs, together with its core-cache of dumped stdlib
-      # beams (mtime-keyed). A cold stdlib chase costs minutes. A warm one
-      # is a single manac invocation. Only the binary must be fresh.
-      out_dir = Path.join(System.tmp_dir!(), "mana_conf_#{mod_str}")
-      File.rm(Path.join(out_dir, "app"))
-      # rerun, not run: run/1 caches per task name and will no-op for the
-      # second program in the suite.
-      Mix.Task.rerun("mana.compile", ["--entry", "#{mod_str}.go/0", "--out", out_dir])
-      app = Path.join(out_dir, "app")
-      assert File.exists?(app), "manac did not produce #{app}"
+      app = compile(mod_str)
       # stdout only. Both sides can emit crash reports on stderr.
       {native, status} = System.cmd(app, [])
       assert status == 0, "native #{mod_str} crashed (exit #{status}):\n#{native}"
-
-      # Oracle: the same module in a fresh BEAM OS process, with all dep ebins on the path.
-      pa_args =
-        Path.wildcard(Path.join(Mix.Project.build_path(), "lib/*/ebin"))
-        |> Enum.flat_map(&["-pa", &1])
-
-      {beam_out, 0} = System.cmd("elixir", pa_args ++ ["-e", "#{mod_str}.go()"])
+      {beam_out, 0} = run_on_beam(mod_str)
 
       assert normalize(native) == normalize(beam_out),
              "output diverges from BEAM for #{mod_str}"
     end
+  end
+
+  @tag program: "Conf.Exit"
+  test "every end of a program has the output and the exit status of BEAM" do
+    app = compile("Conf.Exit")
+
+    for name <- Conf.Exit.cases() do
+      opts = [env: [{"MANA_CONF_EXIT", name}]]
+      assert {name, System.cmd(app, [], opts)} == {name, run_on_beam("Conf.Exit", opts)}
+    end
+  end
+
+  # Subject: compile with mana. The out dir survives across runs, together with
+  # its core-cache of dumped stdlib beams (mtime-keyed). A cold stdlib chase
+  # costs minutes. A warm one is a single manac invocation. Only the binary must
+  # be fresh.
+  defp compile(mod_str) do
+    out_dir = Path.join(System.tmp_dir!(), "mana_conf_#{mod_str}")
+    File.rm(Path.join(out_dir, "app"))
+    # rerun, not run: run/1 caches per task name and will no-op for the
+    # second program in the suite.
+    Mix.Task.rerun("mana.compile", ["--entry", "#{mod_str}.go/0", "--out", out_dir])
+    app = Path.join(out_dir, "app")
+    assert File.exists?(app), "manac did not produce #{app}"
+    app
+  end
+
+  # Oracle: the same module in a fresh BEAM OS process, with all dep ebins on the path.
+  defp run_on_beam(mod_str, opts \\ []) do
+    pa_args =
+      Path.wildcard(Path.join(Mix.Project.build_path(), "lib/*/ebin"))
+      |> Enum.flat_map(&["-pa", &1])
+
+    System.cmd("elixir", pa_args ++ ["-e", "#{mod_str}.go()"], opts)
   end
 
   defp normalize(s) do

@@ -416,7 +416,8 @@ pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcC
             let ctx = global.scheds[0].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
             let ctx_ref = unsafe { &mut *ctx };
             cur_proc(ctx_ref).yielder = yielder as *const _;
-            entry(ctx)
+            let v = entry(ctx);
+            finish_entry(ctx_ref, v)
         });
         let pid = register_process(global, Process::new(0, coro, None));
         debug_assert_eq!(pid, 0);
@@ -497,6 +498,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         enter_stack(p.stack_guard, pid);
         let resumed = coro.resume(());
         leave_stack();
+        exit_if_stopped();
         match resumed {
             CoroutineResult::Yield(()) => {
                 if p.hibernating {

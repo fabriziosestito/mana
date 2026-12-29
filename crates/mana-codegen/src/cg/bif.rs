@@ -1,6 +1,22 @@
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
+    /// Calls a runtime function that takes the context and terms and returns a
+    /// term or the exception sentinel.
+    pub(crate) fn call_runtime(
+        &self,
+        f: FunctionValue<'ctx>,
+        symbol: &str,
+        argv: &[IntValue<'ctx>],
+    ) -> CgResult<IntValue<'ctx>> {
+        let callee = self.rt_fn(symbol, || self.c_fn_type(argv.len()));
+        let mut cargs: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+        cargs.extend(argv.iter().map(|&a| BasicMetadataValueEnum::from(a)));
+        let call = self.builder.build_call(callee, &cargs, "rt").map_err(be)?;
+        let v = call_result(call)?.into_int_value();
+        self.check_exc(f, v)
+    }
+
     pub(crate) fn compile_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -46,16 +62,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             // A native binary has no emulator flags.
             return match (name, args.len()) {
                 ("get_arguments", 0) => Ok(self.nil()),
-                ("get_plain_arguments", 0) => {
-                    let args = self
-                        .builder
-                        .build_call(
-                            self.rt_p_i64("mana_rt_plain_arguments"),
-                            &[self.ctx_val().into()],
-                            "plain.args",
-                        )
-                        .map_err(be)?;
-                    Ok(call_result(args)?.into_int_value())
+                ("get_plain_arguments", 0) => self.call_runtime(f, "mana_rt_plain_arguments", &[]),
+                ("stop", 0) => {
+                    let status = self.i64t.const_int(TAG_SMALL, false);
+                    self.call_runtime(f, "mana_rt_init_stop", &[status])
+                }
+                ("stop", 1) => {
+                    let argv = self.eval_siblings(f, &[&args[0]], scope)?;
+                    self.call_runtime(f, "mana_rt_init_stop", &argv)
                 }
                 ("get_argument", 1) => {
                     self.compile_value(f, &args[0], scope)?;

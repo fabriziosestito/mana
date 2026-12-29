@@ -234,6 +234,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("error", &[1, 2, 3]),
             ("throw", &[1]),
             ("nif_error", &[1, 2]),
+            ("halt", &[0, 1, 2]),
         ],
     ),
     (
@@ -403,6 +404,15 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("port", &[1]),
             ("getstat", &[1, 2]),
             ("getopts", &[2]),
+        ],
+    ),
+    (
+        "init",
+        &[
+            ("get_arguments", &[0]),
+            ("get_argument", &[1]),
+            ("get_plain_arguments", &[0]),
+            ("stop", &[0, 1]),
         ],
     ),
     (

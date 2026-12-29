@@ -155,6 +155,7 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("apply", 2)
             | ("apply", 3)
             | ("raise", 3)
+            | ("halt", 1 | 2)
             | ("nif_error", 1)
             | ("nif_error", 2)
     )

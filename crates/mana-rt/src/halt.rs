@@ -1,0 +1,146 @@
+//! The end of the program: exit statuses, `erlang:halt`, `init:stop`, and the
+//! `System.at_exit/1` hooks. The statuses are those of `Kernel.CLI.run/1`.
+
+use super::*;
+use std::sync::atomic::AtomicI64;
+
+/// The status of `init:stop`, or a negative number. The program ends when a
+/// process next gives up its scheduler.
+static STOP: AtomicI64 = AtomicI64::new(-1);
+
+pub(crate) fn exit_if_stopped() {
+    let status = STOP.load(Ordering::Relaxed);
+    if status >= 0 {
+        exit(status);
+    }
+}
+
+fn exit(status: i64) -> ! {
+    let _ = std::io::stdout().flush();
+    std::process::exit(status as i32)
+}
+
+/// The status that `erlang:halt/1` and `init:stop/1` take. A string is the
+/// slogan of a crash.
+fn halt_status(t: u64) -> Option<i64> {
+    if t & TAG_MASK == TAG_SMALL {
+        return Some(t as i64 >> 3).filter(|s| *s >= 0);
+    }
+    let mut slogan = Vec::new();
+    if t != NIL && t & TAG_MASK != TAG_CONS || chardata_flatten(t, &mut slogan).is_err() {
+        return None;
+    }
+    eprintln!("{}", String::from_utf8_lossy(&slogan));
+    Some(1)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_halt(ctx: *mut ProcCtx, status: u64, opts: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let known_opts = list_elems(opts).is_some_and(|opts| {
+        opts.iter()
+            .all(|&o| matches!(option_pair(o), Some((b"flush" | b"flush_timeout", _))))
+    });
+    if !known_opts {
+        return raise_badarg(ctx);
+    }
+    if status == atom_intern(b"abort") {
+        let _ = std::io::stdout().flush();
+        std::process::abort();
+    }
+    match halt_status(status) {
+        Some(status) => exit(status),
+        None => raise_badarg(ctx),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_init_stop(ctx: *mut ProcCtx, status: u64) -> u64 {
+    let Some(status) = halt_status(status) else {
+        return raise_badarg(unsafe { &mut *ctx });
+    };
+    STOP.store(status, Ordering::Relaxed);
+    known().ok
+}
+
+/// Prints the pending exception.
+pub(crate) fn print_uncaught(ctx: &ProcCtx) {
+    eprintln!(
+        "** exception {}: {}",
+        term_text(ctx.exc_class),
+        term_text(ctx.exc_reason)
+    );
+}
+
+/// The main process, or a process that it is linked to, was killed.
+#[no_mangle]
+pub extern "C" fn mana_rt_uncaught(ctx: *mut ProcCtx) -> ! {
+    print_uncaught(unsafe { &*ctx });
+    exit(1);
+}
+
+/// The status after the entry or a hook returned `v`, or `None` if it returned
+/// normally.
+fn exit_status(ctx: &ProcCtx, v: u64) -> Option<i64> {
+    if v != EXC_SENTINEL {
+        return None;
+    }
+    if ctx.exc_class != atom_intern(b"exit") || !exit_reason_is_quiet(ctx.exc_reason) {
+        print_uncaught(ctx);
+        return Some(1);
+    }
+    match tuple_elems(ctx.exc_reason) {
+        Some([_, status]) if status & TAG_MASK == TAG_SMALL => Some(*status as i64 >> 3),
+        _ => Some(0),
+    }
+}
+
+/// The value of a setting in the table `elixir_config`.
+fn elixir_setting(ctx: &mut ProcCtx, key: &[u8]) -> Option<u64> {
+    let rows = mana_rt_ets_lookup(ctx, atom_intern(b"elixir_config"), atom_intern(key));
+    match tuple_elems(*list_elems(rows)?.first()?) {
+        Some([_, value]) => Some(*value),
+        _ => None,
+    }
+}
+
+/// Runs the hooks of `System.at_exit/1` after the entry returned `v`, and ends
+/// the program unless its status is 0.
+pub(crate) fn finish_entry(ctx: &mut ProcCtx, v: u64) -> u64 {
+    let ended = exit_status(ctx, v);
+    if ended.is_none() && elixir_setting(ctx, b"no_halt") == Some(known().true_a) {
+        loop {
+            drain_ingress(cur_proc(ctx));
+            park(ctx, None, || true);
+        }
+    }
+    let mut status = ended.unwrap_or(0);
+    let mut roots = Roots::new(ctx);
+    let hooks = roots.push(NIL);
+    loop {
+        let set = elixir_setting(roots.ctx, b"at_exit").unwrap_or(NIL);
+        if set == NIL {
+            break;
+        }
+        roots.set(hooks, set);
+        let row = [(2 << 8) | KIND_TUPLE, atom_intern(b"at_exit"), NIL];
+        let tab = atom_intern(b"elixir_config");
+        mana_rt_ets_insert(roots.ctx, tab, row.as_ptr() as u64, 0);
+        while roots.get(hooks) & TAG_MASK == TAG_CONS {
+            let args = alloc_nursery(roots.ctx, 2);
+            let cell = (roots.get(hooks) & !TAG_MASK) as *const u64;
+            let hook = unsafe {
+                *args = ((status << 3) as u64) | TAG_SMALL;
+                *args.add(1) = NIL;
+                *cell
+            };
+            roots.set(hooks, unsafe { *cell.add(1) });
+            let v = mana_rt_apply_fun(roots.ctx, hook, args as u64 | TAG_CONS);
+            status = exit_status(roots.ctx, v).unwrap_or(status);
+        }
+    }
+    if status != 0 {
+        exit(status);
+    }
+    NIL
+}

@@ -406,7 +406,7 @@ fn list_items(list: u64) -> Option<Vec<u64>> {
 }
 
 /// The name and the value of a `{Name, Value}` option.
-fn option_pair(t: u64) -> Option<(&'static [u8], u64)> {
+pub(crate) fn option_pair(t: u64) -> Option<(&'static [u8], u64)> {
     if t & TAG_MASK != TAG_BOXED || t == 0 {
         return None;
     }
