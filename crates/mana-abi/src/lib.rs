@@ -139,14 +139,6 @@ pub const KEYFIND_SEARCH: u64 = 2;
 pub const BIN_MATCH_FIRST: u64 = 0;
 pub const BIN_MATCH_ALL: u64 = 1;
 
-/// `mana_rt_crypto(ctx, op, ...)`.
-pub const C_RAND: u64 = 0;
-pub const C_HASH: u64 = 1;
-pub const C_MAC: u64 = 2;
-pub const C_EXOR: u64 = 3;
-pub const C_PBKDF2: u64 = 4;
-pub const C_HASH_EQUALS: u64 = 5;
-
 /// The longest `receive ... after` in milliseconds.
 pub const MAX_TIMEOUT_MS: u64 = 0xffff_ffff;
 

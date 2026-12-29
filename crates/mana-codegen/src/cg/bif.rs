@@ -43,9 +43,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if module == "gen_tcp" || module == "inet" {
             return self.compile_tcp_bif(f, module, name, args, scope);
         }
-        if module == "crypto" {
-            return self.compile_crypto_bif(f, name, args, scope);
-        }
         if takes_device(module, name, args.len()) && !is_standard_device(&args[0]) {
             return self.compile_io_device_bif(f, module, name, args, scope);
         }

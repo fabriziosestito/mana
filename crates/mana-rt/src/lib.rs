@@ -78,8 +78,8 @@
 //!   name registry.
 //! * `arith.rs` holds numbers, and `bigint.rs` holds the limb math.
 //!   `compare.rs` holds term order, equality, and the list and tuple BIFs.
-//!   `maps.rs`, `binary.rs`, `convert.rs`, `io.rs`, `etf.rs`, `re.rs`, and
-//!   `codec.rs` (crypto, zlib) hold the other data BIFs.
+//!   `maps.rs`, `binary.rs`, `convert.rs`, `io.rs`, `etf.rs`, `re.rs`,
+//!   `crypto.rs`, and `codec.rs` (zlib) hold the other data BIFs.
 //! * `reactor.rs` holds the mio thread. `tcp.rs`, `file.rs`, `prim_file.rs`,
 //!   and `decode_packet.rs` hold sockets, files, and packet decoding.
 //! * `port.rs` holds the ports, which run external programs.
@@ -112,6 +112,7 @@ mod binary;
 mod codec;
 mod compare;
 mod convert;
+mod crypto;
 mod decode_packet;
 mod entry;
 mod etf;
@@ -139,6 +140,7 @@ mod unicode;
 
 pub(crate) use apply::*;
 pub(crate) use arith::*;
+pub(crate) use atomics::info_map;
 pub(crate) use binary::*;
 pub(crate) use compare::*;
 pub(crate) use convert::*;

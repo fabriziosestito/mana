@@ -577,59 +577,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    pub(crate) fn compile_crypto_bif(
-        &self,
-        f: FunctionValue<'ctx>,
-        name: &str,
-        args: &[Expr],
-        scope: &mut Scope<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
-        let op: u64 = match (name, args.len()) {
-            ("strong_rand_bytes", 1) => C_RAND,
-            ("hash", 2) => C_HASH,
-            ("mac", 4) => C_MAC,
-            ("exor", 2) => C_EXOR,
-            ("pbkdf2_hmac", 5) => C_PBKDF2,
-            ("hash_equals", 2) => C_HASH_EQUALS,
-            _ => return Err(format!("unsupported BIF crypto:{}/{}", name, args.len())),
-        };
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let callee = self.rt_fn("mana_rt_crypto", || {
-            self.i64t.fn_type(
-                &[
-                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                ],
-                false,
-            )
-        });
-        let zero = self.i64t.const_zero();
-        let arg = |i: usize| -> IntValue<'ctx> { argv.get(i).copied().unwrap_or(zero) };
-        let call = self
-            .builder
-            .build_call(
-                callee,
-                &[
-                    self.ctx_val().into(),
-                    self.i64t.const_int(op, false).into(),
-                    arg(0).into(),
-                    arg(1).into(),
-                    arg(2).into(),
-                    arg(3).into(),
-                    arg(4).into(),
-                ],
-                "cryp",
-            )
-            .map_err(be)?;
-        let v = call_result(call)?.into_int_value();
-        self.check_exc(f, v)
-    }
-
     pub(crate) fn compile_tcp_bif(
         &self,
         f: FunctionValue<'ctx>,
