@@ -121,9 +121,7 @@ defmodule Mix.Tasks.Mana.Compile do
           MapSet.member?(hv, m) or not File.exists?(core) ->
             {cs, hv}
 
-          match?({:ok, beam} when beam != "", File.read(core <> ".src")) ->
-            {:ok, beam} = File.read(core <> ".src")
-
+          beam = dumped_from(core) ->
             if File.exists?(beam) do
               dump_if_stale(beam, core)
               {cs ++ [core], MapSet.put(hv, m)}
@@ -404,17 +402,26 @@ defmodule Mix.Tasks.Mana.Compile do
   end
 
   defp dump_if_stale(beam, core) do
-    src = core <> ".src"
-
     fresh? =
-      case {File.stat(core, time: :posix), File.stat(beam, time: :posix), File.read(src)} do
-        {{:ok, %{mtime: c}}, {:ok, %{mtime: b}}, {:ok, from}} -> c >= b and from == beam
+      case {File.stat(core, time: :posix), File.stat(beam, time: :posix)} do
+        {{:ok, %{mtime: c}}, {:ok, %{mtime: b}}} -> c >= b and dumped_from(core) == beam
         _ -> false
       end
 
     unless fresh? do
       Mana.CoreDump.dump!(beam, core)
-      File.write!(src, beam)
+      File.write!(core <> ".src", "#{Mana.CoreDump.format_version()}\n#{beam}")
+    end
+  end
+
+  defp dumped_from(core) do
+    version = Integer.to_string(Mana.CoreDump.format_version())
+
+    with {:ok, content} <- File.read(core <> ".src"),
+         [^version, beam] <- String.split(content, "\n", parts: 2) do
+      beam
+    else
+      _ -> nil
     end
   end
 

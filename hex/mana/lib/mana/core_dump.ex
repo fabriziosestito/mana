@@ -9,6 +9,12 @@ defmodule Mana.CoreDump do
   emits. `manac` parses this format.
   """
 
+  @doc """
+  The version of the text that `dump!/2` writes. Caches of core files are stale
+  when it changes.
+  """
+  def format_version, do: 2
+
   def dump!(beam_path, out_path) do
     case :beam_lib.chunks(String.to_charlist(beam_path), [:debug_info]) do
       {:ok, {_module, [{:debug_info, {:debug_info_v1, backend, data}}]}} ->
