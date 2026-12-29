@@ -214,12 +214,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         };
         let mut used: Vec<PointerValue<'ctx>> = Vec::with_capacity(atoms.len());
         used.extend(behaviour_refs);
-        let export_list: Vec<(FunName, FunctionValue<'ctx>)> = self.exports.borrow().clone();
-        for (fname, code) in export_list.iter() {
+        let mut export_list: Vec<(String, FunName, FunctionValue<'ctx>, FunctionValue<'ctx>)> =
+            self.native_exports.borrow().clone();
+        for (fname, code) in self.exports.borrow().iter() {
             let c_code = self.ccc_wrapper(*code, fname.arity);
             let fun_code = self.fun_shim(None, fname).expect("fun shim for an export");
+            export_list.push((self.module_name.clone(), fname.clone(), c_code, fun_code));
+        }
+        for (module, fname, c_code, fun_code) in &export_list {
             let m = atoms
-                .get(self.module_name.as_str())
+                .get(module.as_str())
                 .expect("module atom exists")
                 .as_pointer_value();
             let fa = atoms
@@ -241,7 +245,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 None,
                 &format!(
                     "mana_export.{}.{}.{}",
-                    sanitize(&self.module_name),
+                    sanitize(module),
                     sanitize(&fname.name),
                     fname.arity
                 ),

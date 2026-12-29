@@ -65,6 +65,20 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
+    /// Makes native functions callable through the export table.
+    pub(crate) fn export_natives(&self, natives: &BTreeSet<(String, FunName)>) -> CgResult<()> {
+        for (module, fname) in natives {
+            self.atom_global(module);
+            self.atom_global(&fname.name);
+            let shim = self.fun_shim(Some(module), fname)?;
+            let c_code = self.ccc_shim_wrapper(shim, fname.arity)?;
+            self.native_exports
+                .borrow_mut()
+                .push((module.clone(), fname.clone(), c_code, shim));
+        }
+        Ok(())
+    }
+
     pub(crate) fn emit_unsupported_stub(&self, f: FunctionValue<'ctx>, msg: &str) -> CgResult<()> {
         // If you erase a block that another block still branches to, the
         // module becomes corrupt. LLVM erase does not fix up uses.

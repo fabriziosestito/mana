@@ -217,28 +217,6 @@ pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -
         return raise_badarg(ctx);
     };
     let Some(&code) = export_table().get(&(m, f, n as u64)) else {
-        if atom_bytes(m) == b"erlang" {
-            match (atom_bytes(f), n) {
-                (b"error", 1) | (b"exit", 1) | (b"throw", 1) => {
-                    let class = match atom_bytes(f) {
-                        b"error" => atom_error(),
-                        b"exit" => find_atom("exit").expect("exit atom"),
-                        _ => find_atom("throw").expect("throw atom"),
-                    };
-                    ctx.exc_class = class;
-                    ctx.exc_reason = argv[0];
-                    return EXC_SENTINEL;
-                }
-                (b"apply", 3) => return mana_rt_apply3(ctx, argv[0], argv[1], argv[2]),
-                (b"apply", 2) => return mana_rt_apply_fun(ctx, argv[0], argv[1]),
-                (b"send", 2) | (b"!", 2) => {
-                    mana_rt_send(ctx, argv[0], argv[1]);
-                    return argv[1];
-                }
-                (b"self", 0) => return make_pid(ctx.current),
-                _ => {}
-            }
-        }
         if atom_bytes(f) == b"module_info" && module_is_compiled(m) {
             if n == 0 {
                 return NIL;
@@ -247,12 +225,18 @@ pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -
                 return module_info_item(ctx, m, argv[0]);
             }
         }
-        if std::env::var_os("MANA_DEBUG_UNDEF").is_some() {
+        let native = is_bif_module(atom_bytes(m));
+        if native || std::env::var_os("MANA_DEBUG_UNDEF").is_some() {
             eprintln!(
-                "mana: undef {}:{}/{}",
+                "mana: undef {}:{}/{}{}",
                 String::from_utf8_lossy(atom_bytes(m)),
                 String::from_utf8_lossy(atom_bytes(f)),
-                n
+                n,
+                if native {
+                    " (the compiler does not support it, or no code names it)"
+                } else {
+                    ""
+                }
             );
         }
         return raise_undef(ctx);

@@ -131,6 +131,11 @@ A hex package can ship native functions through `Mana.Native` and the `mana-nati
 
 `maps` and `io` are native only in part. `natives.rs` lists their native functions, and the others are compiled. The functions of `io` that take a device are both: the native one writes to standard output and standard error, and calls the compiled one, which speaks the I/O protocol, for any other device.
 
+A native function has no compiled body to put into the export table, so a
+dynamic call (`apply(io, format, Args)`, `M:keys(Map)`) needs a wrapper.
+Reachability collects the native functions that a dynamic call can name, and
+the object of the entry module holds their wrappers.
+
 ## Input and output
 
 Sockets are nonblocking. One reactor thread runs `mio`, which uses epoll on Linux and kqueue on macOS. When a socket is not ready, the process parks. The reactor puts a wake-up on a queue, and the schedulers drain that queue between processes. The reactor never touches the state of a process. Host names other than `localhost` are not resolved, because `getaddrinfo` blocks.

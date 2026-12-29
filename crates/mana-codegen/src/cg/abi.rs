@@ -72,6 +72,31 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         w
     }
 
+    /// A C function that calls a fun shim. A shim ignores its closure.
+    pub(crate) fn ccc_shim_wrapper(
+        &self,
+        shim: FunctionValue<'ctx>,
+        arity: usize,
+    ) -> CgResult<FunctionValue<'ctx>> {
+        let sym = format!("{}.c", shim.get_name().to_string_lossy());
+        let w = self.module.add_function(&sym, self.c_fn_type(arity), None);
+        w.set_linkage(Linkage::Internal);
+        let saved = self.builder.get_insert_block();
+        let bb = self.ctx.append_basic_block(w, "entry");
+        self.builder.position_at_end(bb);
+        let mut argv: Vec<BasicMetadataValueEnum> = (0..=arity)
+            .map(|i| w.get_nth_param(i as u32).unwrap().into())
+            .collect();
+        argv.push(self.nil().into());
+        let call = self.call_compiled(shim, &argv, "fwd", false)?;
+        let v = call_result(call)?;
+        self.builder.build_return(Some(&v)).map_err(be)?;
+        if let Some(bb) = saved {
+            self.builder.position_at_end(bb);
+        }
+        Ok(w)
+    }
+
     pub(crate) fn c_fn_type(&self, arity: usize) -> FunctionType<'ctx> {
         let mut params: Vec<BasicMetadataTypeEnum> =
             vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];

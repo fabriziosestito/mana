@@ -44,6 +44,14 @@ pub(crate) enum Edge {
     Compiled(String, FunName),
 }
 
+pub(crate) struct Reach {
+    pub funs: HashSet<(String, FunName)>,
+    pub missing_modules: HashSet<String>,
+    /// Native functions that a dynamic call can name. They need an entry in the
+    /// export table.
+    pub dyn_natives: BTreeSet<(String, FunName)>,
+}
+
 pub(crate) fn reachable_funs(
     units: &[ModuleUnit],
     entry_mod: &str,
@@ -51,7 +59,7 @@ pub(crate) fn reachable_funs(
     poisoned: &HashMap<String, String>,
     seed_exports: &[String],
     missing_report: Option<&Path>,
-) -> CgResult<(HashSet<(String, FunName)>, HashSet<String>)> {
+) -> CgResult<Reach> {
     let defs: HashMap<(&str, &FunName), &summary::FunSummary> = units
         .iter()
         .flat_map(|u| {
@@ -123,6 +131,10 @@ pub(crate) fn reachable_funs(
         .filter(|(m, ex)| is_bif(m, &ex.name, ex.arity))
         .map(|(m, ex)| (m.clone(), ex.clone()))
         .collect();
+    let mut atoms_seen: HashSet<&str> = HashSet::new();
+    let mut any_fun_dyn = false;
+    let mut dyn_called: HashSet<(String, String)> = HashSet::new();
+    let mut dyn_natives: BTreeSet<(String, FunName)> = BTreeSet::new();
     let mut new_mentioned: Vec<String> = Vec::new();
     let mut new_dyn: Vec<String> = Vec::new();
     let mut new_pairs: Vec<(String, usize)> = Vec::new();
@@ -140,7 +152,9 @@ pub(crate) fn reachable_funs(
                 new_mentioned.push(module.clone());
             }
             let fun = defs[&(module.as_str(), &fname)];
+            any_fun_dyn |= fun.fun_dyn;
             for a in &fun.atoms {
+                atoms_seen.insert(a);
                 if module_names.contains(a.as_str()) {
                     if mentioned.insert(a.clone()) {
                         new_mentioned.push(a.clone());
@@ -154,6 +168,9 @@ pub(crate) fn reachable_funs(
                 }
             }
             for (pm, pf) in &fun.arg_pairs {
+                if is_bif_module(pm) {
+                    dyn_called.insert((pm.clone(), pf.clone()));
+                }
                 if let Some(target) = mod_by_name.get(pm.as_str()) {
                     for df in &target.funs {
                         if df.name.name == *pf && seeded.insert((pm.clone(), df.name.clone())) {
@@ -279,6 +296,9 @@ pub(crate) fn reachable_funs(
                 Edge::Remote(m, f) | Edge::Compiled(m, f) => (m, f),
                 Edge::RemoteAnyArity(m, _) if is_native_module(&m) => continue,
                 Edge::RemoteAnyArity(m, fa) => {
+                    if is_bif_module(&m) {
+                        dyn_called.insert((m.clone(), fa.clone()));
+                    }
                     if let Some(target) = mod_by_name.get(m.as_str()) {
                         for df in &target.funs {
                             if df.name.name == fa && !is_bif(&m, &fa, df.name.arity) {
@@ -309,7 +329,50 @@ pub(crate) fn reachable_funs(
                     .or_insert_with(|| (module.clone(), fname.clone()));
             }
         }
-        if work.is_empty() {
+        if !work.is_empty() {
+            continue;
+        }
+        let dynamic = |m: &str, name: &str, arity: usize| {
+            let named = dyn_pairs.contains(&(name.to_string(), arity))
+                || dyn_any_names.contains(name)
+                || (any_fun_dyn && atoms_seen.contains(name));
+            (named && atoms_seen.contains(m))
+                || dyn_called.contains(&(m.to_string(), name.to_string()))
+        };
+        for (m, funs) in NATIVE_FUNS {
+            for (name, arities) in *funs {
+                for &arity in arities.iter().filter(|&&a| dynamic(m, name, a)) {
+                    let f = FunName {
+                        name: name.to_string(),
+                        arity,
+                    };
+                    if dyn_natives.insert((m.to_string(), f.clone())) {
+                        edges.extend(
+                            native_edges(m, &f)
+                                .into_iter()
+                                .map(|e| (e, m.to_string(), f.clone())),
+                        );
+                    }
+                }
+            }
+        }
+        for m in PARTIAL_MODULES {
+            let Some(target) = mod_by_name.get(m) else {
+                if atoms_seen.contains(m) && (any_fun_dyn || !dyn_pairs.is_empty()) {
+                    missing_dyn.insert(m.to_string());
+                }
+                continue;
+            };
+            for ex in &target.exports {
+                if ex.name != "module_info"
+                    && dynamic(m, &ex.name, ex.arity)
+                    && seeded.insert((m.to_string(), ex.clone()))
+                {
+                    work.push((m.to_string(), ex.clone()));
+                }
+            }
+        }
+        if work.is_empty() && edges.is_empty() {
             break;
         }
     }
@@ -358,7 +421,11 @@ pub(crate) fn reachable_funs(
                 .any(|(m, _)| m == "Elixir.String.Chars.Integer"),
         );
     }
-    Ok((seen, missing_set))
+    Ok(Reach {
+        funs: seen,
+        missing_modules: missing_set,
+        dyn_natives,
+    })
 }
 
 pub(crate) fn collect_atom_arg_pairs(e: &Expr, out: &mut Vec<(String, String)>) {
@@ -714,14 +781,15 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
             if let Some((m, fa, alist)) = mfa_args {
                 if let (Expr::Lit(Literal::Atom(m)), Expr::Lit(Literal::Atom(fa))) = (m, fa) {
                     match static_list_len(alist) {
-                        Some(n) => out.push(Edge::Remote(
+                        // A native function must be in the export table for this.
+                        Some(n) if !is_bif_module(m) => out.push(Edge::Remote(
                             m.clone(),
                             FunName {
                                 name: fa.clone(),
                                 arity: n,
                             },
                         )),
-                        None => out.push(Edge::RemoteAnyArity(m.clone(), fa.clone())),
+                        _ => out.push(Edge::RemoteAnyArity(m.clone(), fa.clone())),
                     }
                 }
             }

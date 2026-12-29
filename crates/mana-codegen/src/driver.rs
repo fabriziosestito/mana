@@ -135,7 +135,11 @@ pub fn compile_program(
         }
     }
     let t = std::time::Instant::now();
-    let (reachable, missing_mods) = reachable_funs(
+    let Reach {
+        funs: reachable,
+        missing_modules: missing_mods,
+        dyn_natives,
+    } = reachable_funs(
         units,
         entry_mod,
         entry,
@@ -152,6 +156,9 @@ pub fn compile_program(
         v.sort();
         for l in &v {
             eprintln!("manac: reach {}", l);
+        }
+        for (m, f) in &dyn_natives {
+            eprintln!("manac: reach native {}:{}/{}", m, f.name, f.arity);
         }
     }
     let t = std::time::Instant::now();
@@ -199,6 +206,7 @@ pub fn compile_program(
                             &u.source_hash,
                             include,
                             entry_here,
+                            &dyn_natives,
                             &gc_set,
                             &raise_set,
                             &missing_mods,
@@ -237,6 +245,9 @@ pub fn compile_program(
                     *cg.missing_modules.borrow_mut() = missing_mods.clone();
                     cg.is_entry_module.set(entry_here.is_some());
                     cg.compile(m, include, entry_here)?;
+                    if entry_here.is_some() {
+                        cg.export_natives(&dyn_natives)?;
+                    }
                     if dump_ir {
                         eprintln!("{}", cg.module.print_to_string().to_string());
                     }
@@ -291,6 +302,7 @@ pub(crate) fn action_key(
     source_hash: &[u8; 32],
     include: &HashSet<FunName>,
     entry_here: Option<&FunName>,
+    dyn_natives: &BTreeSet<(String, FunName)>,
     gc_set: &GcSet,
     raise_set: &GcSet,
     missing: &HashSet<String>,
@@ -339,6 +351,13 @@ pub(crate) fn action_key(
             tm, tf.name, tf.arity, gc as u8, rs as u8
         ))
     };
+    if entry_here.is_some() {
+        h.update(b"natives\0");
+        for (tm, tf) in dyn_natives {
+            h.update(format!("{}:{}/{}\0", tm, tf.name, tf.arity).as_bytes());
+            dep_lines.extend(native_edges(tm, tf).iter().filter_map(&dep_line));
+        }
+    }
     for fname in include {
         if let Some(fun) = m.funs.iter().find(|f| &f.name == fname) {
             // A tail loop through another module makes this function collect.
