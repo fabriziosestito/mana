@@ -275,7 +275,8 @@ pub(crate) struct Roots<'a> {
 
 impl<'a> Roots<'a> {
     pub(crate) fn new(ctx: &'a mut ProcCtx) -> Self {
-        let words = vec![ctx.roots_head, 0];
+        let mut words = Vec::with_capacity(8);
+        words.extend([ctx.roots_head, 0]);
         let mut r = Roots { ctx, words };
         r.install();
         r
