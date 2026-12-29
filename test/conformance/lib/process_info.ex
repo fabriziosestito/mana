@@ -10,6 +10,7 @@ defmodule Conf.ProcessInfo do
     messages()
     many_askers()
     relations()
+    stacktraces()
     flags()
     dead()
     lists()
@@ -146,6 +147,25 @@ defmodule Conf.ProcessInfo do
     IO.inspect(Process.info(me, :monitors))
     IO.inspect(Process.info(pid, :monitored_by))
     Process.unlink(pid)
+    send(pid, :stop)
+  end
+
+  # The frames differ from BEAM.
+  defp stacktraces do
+    {:current_stacktrace, [_info_call | stack]} = Process.info(self(), :current_stacktrace)
+    IO.inspect(is_list(stack))
+    pid = spawn(__MODULE__, :park, [self(), 1])
+    receive(do: ({:parked, ^pid} -> :ok))
+
+    for pid <- [self(), pid] do
+      [{:current_stacktrace, [_ | _] = trace}] = Process.info(pid, [:current_stacktrace])
+
+      for {m, f, a, info} <- trace,
+          do: true = is_atom(m) and is_atom(f) and is_integer(a) and is_list(info)
+
+      IO.inspect(is_binary(Exception.format_stacktrace(trace)))
+    end
+
     send(pid, :stop)
   end
 

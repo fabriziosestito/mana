@@ -195,6 +195,17 @@ fn garbage_collection(ctx: &mut ProcCtx) -> Promoted {
     shared_list(ctx, &pairs)
 }
 
+fn initial_call(p: &Process) -> [Promoted; 3] {
+    let Origin {
+        module,
+        function,
+        arity,
+        ..
+    } = p.origin;
+    let name = [module, function].map(Promoted::immediate);
+    [name[0], name[1], small(arity)]
+}
+
 /// The value of an item. `queue` is there if an item needs it.
 fn item_value(
     ctx: &mut ProcCtx,
@@ -212,18 +223,21 @@ fn item_value(
         // A binary has no debug information. BEAM has the same answer for a
         // process that runs native code.
         b"current_function" | b"current_location" => Promoted::immediate(known().undefined),
-        // TODO(stacktraces): the runtime does not build stacktraces.
-        b"current_stacktrace" => nil(),
-        b"initial_call" => {
-            let Origin {
-                module,
-                function,
-                arity,
-                ..
-            } = p.origin;
-            let name = [module, function].map(Promoted::immediate);
-            shared_tuple(ctx, &[name[0], name[1], small(arity)])
+        // Callers match on a list that is not empty.
+        // TODO(stacktraces): the other frames.
+        b"current_stacktrace" => {
+            let [module, function, arity] = initial_call(p);
+            let mut frames = vec![[module, function, arity, nil()]];
+            if pid == ctx.current {
+                let info = [atom(b"erlang"), atom(b"process_info"), small(2), nil()];
+                frames.insert(0, info);
+            }
+            let frames: Vec<Promoted> = (frames.iter())
+                .map(|frame| shared_tuple(ctx, frame))
+                .collect();
+            shared_list(ctx, &frames)
         }
+        b"initial_call" => shared_tuple(ctx, &initial_call(p)),
         b"parent" => p
             .origin
             .parent
