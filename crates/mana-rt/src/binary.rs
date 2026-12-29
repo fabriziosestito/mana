@@ -601,6 +601,7 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
         return raise_badarg(ctx);
     };
     let (mut global, mut trim, mut trim_all) = (false, false, false);
+    let mut scope = 0..bin_bytes(bin).len();
     let mut cur = opts;
     while cur != NIL {
         if cur & TAG_MASK != TAG_CONS {
@@ -608,19 +609,26 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
         }
         let p = (cur & !TAG_MASK) as *const u64;
         let opt = unsafe { *p };
+        cur = unsafe { *p.add(1) };
+        if opt & TAG_MASK != TAG_ATOM {
+            match scope_option(opt, bin_bytes(bin).len()) {
+                Some(s) => scope = s,
+                None => return raise_badarg(ctx),
+            }
+            continue;
+        }
         match atom_bytes(opt) {
             b"global" => global = true,
             b"trim" => trim = true,
             b"trim_all" => trim_all = true,
             _ => return raise_badarg(ctx),
         }
-        cur = unsafe { *p.add(1) };
     }
     let hay: &[u8] = bin_bytes(bin);
     let mut parts: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     loop {
-        match bin_search(hay, &pats, start) {
+        match bin_search(&hay[..scope.end], &pats, start.max(scope.start)) {
             Some((at, len)) => {
                 parts.push((start, at - start));
                 start = at + len;
@@ -657,8 +665,34 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
     fr[3]
 }
 
+/// The byte range of `{scope, {Start, Length}}`. A negative length counts back
+/// from the start.
+fn scope_option(opt: u64, size: usize) -> Option<std::ops::Range<usize>> {
+    let &[tag, part] = tuple_elems(opt)? else {
+        return None;
+    };
+    if tag & TAG_MASK != TAG_ATOM || atom_bytes(tag) != b"scope" {
+        return None;
+    }
+    let &[start, len] = tuple_elems(part)? else {
+        return None;
+    };
+    if start & TAG_MASK != TAG_SMALL || len & TAG_MASK != TAG_SMALL {
+        return None;
+    }
+    let (start, len) = (start as i64 >> 3, len as i64 >> 3);
+    let (a, b) = (start.min(start + len), start.max(start + len));
+    (a >= 0 && b <= size as i64).then_some(a as usize..b as usize)
+}
+
 #[no_mangle]
-pub extern "C" fn mana_rt_binary_match(ctx: *mut ProcCtx, bin: u64, pat: u64, mode: u64) -> u64 {
+pub extern "C" fn mana_rt_binary_match(
+    ctx: *mut ProcCtx,
+    bin: u64,
+    pat: u64,
+    opts: u64,
+    mode: u64,
+) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if bin_parts(bin).is_none() {
         return raise_badarg(ctx);
@@ -666,7 +700,21 @@ pub extern "C" fn mana_rt_binary_match(ctx: *mut ProcCtx, bin: u64, pat: u64, mo
     let Ok(pats) = pattern_bins(pat) else {
         return raise_badarg(ctx);
     };
-    let hay: Vec<u8> = bin_bytes(bin).to_vec();
+    let mut hay: Vec<u8> = bin_bytes(bin).to_vec();
+    let mut start = 0;
+    let mut cur = opts;
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return raise_badarg(ctx);
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        let Some(scope) = scope_option(unsafe { *p }, bin_bytes(bin).len()) else {
+            return raise_badarg(ctx);
+        };
+        cur = unsafe { *p.add(1) };
+        hay = bin_bytes(bin)[..scope.end].to_vec();
+        start = scope.start;
+    }
     let pats: Vec<Vec<u8>> = pats.iter().map(|p| p.to_vec()).collect();
     let pref: Vec<&[u8]> = pats.iter().map(|p| p.as_slice()).collect();
     fn mk_pair(ctx: &mut ProcCtx, at: usize, len: usize) -> u64 {
@@ -679,13 +727,12 @@ pub extern "C" fn mana_rt_binary_match(ctx: *mut ProcCtx, bin: u64, pat: u64, mo
         t as u64
     }
     if mode == BIN_MATCH_FIRST {
-        return match bin_search(&hay, &pref, 0) {
+        return match bin_search(&hay, &pref, start) {
             Some((at, len)) => mk_pair(ctx, at, len),
             None => find_atom("nomatch").expect("nomatch atom compiled in"),
         };
     }
     let mut hits = Vec::new();
-    let mut start = 0usize;
     while let Some((at, len)) = bin_search(&hay, &pref, start) {
         hits.push((at, len));
         start = at + len;

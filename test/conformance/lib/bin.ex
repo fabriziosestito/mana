@@ -8,6 +8,7 @@ defmodule Conf.Bin do
   """
 
   def go do
+    scopes()
     # Literals and display heuristics.
     :erlang.display("hello")
     :erlang.display(<<>>)
@@ -125,6 +126,23 @@ defmodule Conf.Bin do
 
   defp insert(x, [h | t]) do
     if x <= h, do: [x, h | t], else: [h | insert(x, t)]
+  end
+
+  defp scopes do
+    for {pat, opts} <- [
+          {"a", [scope: {1, 5}]},
+          {"a", [scope: {6, -4}]},
+          {"abc", [scope: {0, 2}]},
+          {["b", "bc"], [scope: {2, 4}]},
+          {"a", []},
+          {"a", [scope: {4, 9}]},
+          {"a", [scope: {0, 6}, scope: {3, 3}]},
+          {"a", [:global]}
+        ] do
+      :erlang.display(catcher(fn -> :binary.match("abcabc", pat, opts) end))
+      :erlang.display(catcher(fn -> :binary.matches("abcabc", pat, opts) end))
+      :erlang.display(catcher(fn -> :binary.split("abcabc", pat, [:global | opts]) end))
+    end
   end
 
   defp catcher(f) do

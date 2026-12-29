@@ -123,7 +123,7 @@ pub const KEYFIND_TUPLE: u64 = 0;
 pub const KEYFIND_MEMBER: u64 = 1;
 pub const KEYFIND_SEARCH: u64 = 2;
 
-/// `mana_rt_binary_match(ctx, bin, pattern, mode)`.
+/// `mana_rt_binary_match(ctx, bin, pattern, options, mode)`.
 pub const BIN_MATCH_FIRST: u64 = 0;
 pub const BIN_MATCH_ALL: u64 = 1;
 
