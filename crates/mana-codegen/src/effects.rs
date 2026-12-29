@@ -131,7 +131,7 @@ pub(crate) fn erlang_may_raise(name: &str, args: &[Expr]) -> bool {
             | ("is_map_key", 2)
             | ("byte_size", 1)
             | ("bit_size", 1)
-            | ("binary_part", 3)
+            | ("binary_part", 2 | 3)
             | ("split_binary", 2)
             | ("list_to_tuple", 1)
             | ("tuple_to_list", 1)

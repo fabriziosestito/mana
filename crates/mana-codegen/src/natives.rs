@@ -39,6 +39,8 @@ pub(crate) const SERVERS: &[Server] = &[
 pub(crate) fn nif(module: &str, name: &str, arity: usize) -> Option<&'static str> {
     Some(match (module, name, arity) {
         ("prim_file" | "prim_buffer", ..) => return file_nif(module, name),
+        ("binary", "compile_pattern", 1) => "mana_rt_compile_pattern",
+        ("binary", "part", 2) => "mana_rt_binary_part2",
         ("binary", "part", 3) => "mana_rt_binary_part",
         ("os", "env", 0) => "mana_rt_os_env",
         ("os", "getenv", 1) => "mana_rt_os_getenv",
@@ -116,6 +118,7 @@ pub(crate) fn runtime_bif(name: &str, arity: usize) -> Option<&'static str> {
         ("port_info", 2) => "mana_rt_port_info2",
         ("ports", 0) => "mana_rt_ports",
         ("is_port", 1) => "mana_rt_is_port",
+        ("binary_part", 2) => "mana_rt_binary_part2",
         ("localtime", 0) => "mana_rt_localtime",
         ("universaltime", 0) => "mana_rt_universaltime",
         ("posixtime_to_universaltime", 1) => "mana_rt_posixtime_to_universaltime",
@@ -297,7 +300,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("decode_packet", &[3]),
             ("byte_size", &[1]),
             ("bit_size", &[1]),
-            ("binary_part", &[3]),
+            ("binary_part", &[2, 3]),
             ("binary_to_integer", &[1, 2]),
             ("list_to_integer", &[1, 2]),
             ("integer_to_binary", &[1, 2]),

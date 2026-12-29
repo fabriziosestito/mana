@@ -615,6 +615,27 @@ pub(crate) fn pattern_bins(ctx: &ProcCtx, pat: u64) -> Result<Vec<&[u8]>, ()> {
     Ok(out)
 }
 
+/// The pattern in the result of `binary:compile_pattern/1`, or `pat`.
+fn search_pattern(pat: u64) -> u64 {
+    match tuple_elems(pat) {
+        Some(&[tag, pat]) if tag == atom_intern(b"bm") || tag == atom_intern(b"ac") => pat,
+        _ => pat,
+    }
+}
+
+/// `binary:compile_pattern/1`. The search does not need a compiled form, but
+/// code can tell a pattern from a binary by the tuple.
+#[no_mangle]
+pub extern "C" fn mana_rt_compile_pattern(ctx: *mut ProcCtx, pat: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let tag = match pattern_bins(ctx, pat).as_deref() {
+        Err(()) | Ok([[]]) => return raise_badarg(ctx),
+        Ok([_]) => b"bm",
+        Ok(_) => b"ac",
+    };
+    pair_term(ctx, tag, pat)
+}
+
 pub(crate) fn bin_search(hay: &[u8], pats: &[&[u8]], from: usize) -> Option<(usize, usize)> {
     if let [p] = pats {
         if p.is_empty() {
@@ -678,7 +699,7 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
             _ => return raise_badarg(ctx),
         }
     }
-    let Ok(pats) = pattern_bins(ctx, pat) else {
+    let Ok(pats) = pattern_bins(ctx, search_pattern(pat)) else {
         return raise_badarg(ctx);
     };
     let hay = bin_bytes(ctx, bin);
@@ -768,7 +789,7 @@ pub extern "C" fn mana_rt_binary_match(
         cur = unsafe { *p.add(1) };
         scope = s;
     }
-    let Ok(pats) = pattern_bins(ctx, pat) else {
+    let Ok(pats) = pattern_bins(ctx, search_pattern(pat)) else {
         return raise_badarg(ctx);
     };
     let hay = &bin_bytes(ctx, bin)[..scope.end];
@@ -916,4 +937,13 @@ pub extern "C" fn mana_rt_binary_lcp(ctx: *mut ProcCtx, list: u64, suffix: u64) 
         common = common.min(n);
     }
     ((common as u64) << 3) | TAG_SMALL
+}
+
+/// `binary:part/2` and `erlang:binary_part/2`. `part` is `{Start, Length}`.
+#[no_mangle]
+pub extern "C" fn mana_rt_binary_part2(ctx: *mut ProcCtx, bin: u64, part: u64) -> u64 {
+    match tuple_elems(part) {
+        Some(&[pos, len]) => mana_rt_binary_part(ctx, bin, pos, len),
+        _ => raise_badarg(unsafe { &mut *ctx }),
+    }
 }

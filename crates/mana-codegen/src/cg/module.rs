@@ -223,7 +223,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ("binary", "longest_common_suffix", 1) => ("mana_rt_binary_lcp", 0, &[1]),
                 ("binary", "list_to_bin", 1) => ("mana_rt_list_to_binary", 0, &[]),
                 ("binary", "referenced_byte_size", 1) => ("mana_rt_byte_size", 0, &[]),
-                ("binary", "compile_pattern", 1) => ("", 0, &[]),
                 ("os", "system_time", 0) => (
                     "mana_rt_system_time",
                     0,
