@@ -37,6 +37,18 @@ defmodule Conf.Timer do
       {:cancel_timer, ^ref, result} -> :erlang.display({:cancelled, result})
     end
 
+    # timer:tc/2 takes an argument list or a time unit.
+    for a <- [[], :native, :microsecond, :millisecond, :second, 1000] do
+      {time, result} = :timer.tc(fn -> {:ran, a} end, a)
+      :erlang.display({is_integer(time) and time >= 0, result})
+    end
+
+    {time, :slept} = :timer.tc(fn -> sleep(20) end, :millisecond)
+    :erlang.display(time >= 20 and time < 5000)
+    {time, :slept} = :timer.tc(&sleep/1, [20])
+    :erlang.display(time >= 20_000)
+    :erlang.display(bad_unit(:nope))
+
     :erlang.display(bad([{:abs, :maybe}]))
     :erlang.display(bad([:nope]))
     :erlang.display(length(many(3000, [])))
@@ -53,6 +65,19 @@ defmodule Conf.Timer do
     after
       5000 -> :lost
     end
+  end
+
+  defp sleep(ms) do
+    receive do
+    after
+      ms -> :slept
+    end
+  end
+
+  defp bad_unit(unit) do
+    :timer.tc(fn -> :erlang.display(:called) end, unit)
+  catch
+    :error, reason -> reason
   end
 
   defp bad(opts) do

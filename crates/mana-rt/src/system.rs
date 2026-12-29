@@ -567,15 +567,25 @@ pub extern "C" fn mana_rt_system_cmd(ctx: *mut ProcCtx, cmd: u64, args: u64, _op
     t as u64
 }
 
+/// `args` is an argument list, or the time unit of a call without arguments.
 #[no_mangle]
 pub extern "C" fn mana_rt_timer_tc(ctx: *mut ProcCtx, fun: u64, args: u64) -> u64 {
+    let (args, unit) = if args == NIL || args & TAG_MASK == TAG_CONS {
+        (args, atom_intern(b"microsecond"))
+    } else {
+        (NIL, args)
+    };
     let t0 = monotonic_epoch().elapsed();
     let v = mana_rt_apply_fun(ctx, fun, args);
     if v == EXC_SENTINEL {
         return v;
     }
-    let us = (monotonic_epoch().elapsed() - t0).as_micros() as i64;
+    let nanos = (monotonic_epoch().elapsed() - t0).as_nanos() as i128;
     let ctxr = unsafe { &mut *ctx };
+    let time = in_time_unit(ctxr, nanos, unit);
+    if time == EXC_SENTINEL {
+        return time;
+    }
     let saved = ctxr.roots_head;
     let mut fr = [0u64, 1, v];
     fr[0] = saved;
@@ -584,7 +594,7 @@ pub extern "C" fn mana_rt_timer_tc(ctx: *mut ProcCtx, fun: u64, args: u64) -> u6
     ctxr.roots_head = saved;
     unsafe {
         *t = (2 << 8) | KIND_TUPLE;
-        *t.add(1) = ((us << 3) as u64) | TAG_SMALL;
+        *t.add(1) = time;
         *t.add(2) = fr[2];
     }
     let _ = ctxr;
