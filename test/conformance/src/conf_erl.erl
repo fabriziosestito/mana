@@ -1,6 +1,6 @@
 %% The Erlang part of Conf.Erl.
 -module(conf_erl).
--export([booleans/0, map_generators/0, comprehensions/0]).
+-export([booleans/0, map_generators/0, comprehensions/0, value_lists/0]).
 
 %% 'not', 'and', 'or', and 'xor' take only booleans. In a guard, another operand
 %% makes the clause fail.
@@ -63,6 +63,23 @@ comprehensions() ->
     show([catcher(fun() -> {X, Y} end) || X <- L, Y <- [hd([X])], is_integer(Y)]),
     show(length([{X, [Y], integer_to_list(X * Y)} || X <- lists:seq(1, 80), Y <- lists:seq(1, 80), X < Y])),
     show(catcher(fun() -> [{X, Y} || X <- L, Y <- X] end)).
+
+%% The compiler turns the tuples of such a case into value lists. The second
+%% value can collect, and the first one stays valid.
+value_lists() ->
+    Same = fun(N) ->
+        [build(T, N) || T <- [list, tuple, text]] =:=
+            [[[N | N] | {N, [N]}], [{N, <<N:32>>}, N, {N}], [integer_to_list(N), N, {N, N}]]
+    end,
+    show(lists:all(Same, lists:seq(1, 5000))).
+
+build(Type, N) ->
+    {A, B} = case Type of
+        list -> {[N | N], {N, [N]}};
+        tuple -> {{N, <<N:32>>}, [N, {N}]};
+        text -> {integer_to_list(N), [N, {N, N}]}
+    end,
+    [A | B].
 
 catcher(F) ->
     try F() catch Class:Reason -> {Class, Reason} end.

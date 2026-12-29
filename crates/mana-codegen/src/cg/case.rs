@@ -414,7 +414,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         match body {
             Expr::Values(es) if es.len() == nvals => {
-                es.iter().map(|e| self.compile_value(f, e, scope)).collect()
+                self.eval_siblings(f, &es.iter().collect::<Vec<_>>(), scope)
             }
             Expr::Let { vars, arg, body } => {
                 self.bind_let(f, vars, arg, scope)?;
