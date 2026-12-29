@@ -231,7 +231,16 @@ pub(crate) fn write_term(t: u64, out: &mut Vec<u8>) {
                     let f = f64::from_bits(*p.add(1));
                     out.extend_from_slice(scientific(f, 6).as_bytes());
                 }
-                KIND_FUN => out.extend_from_slice(b"#Fun<mana>"),
+                KIND_FUN => match external_fun(t) {
+                    Some((module, name)) => {
+                        out.extend_from_slice(b"fun ");
+                        write_term(module, out);
+                        out.push(b':');
+                        write_term(name, out);
+                        out.extend_from_slice(format!("/{}", (header >> 8) & 0xff).as_bytes());
+                    }
+                    None => out.extend_from_slice(b"#Fun<mana>"),
+                },
                 KIND_MAP => {
                     let n = (header >> 8) as usize;
                     out.extend_from_slice(b"#{");

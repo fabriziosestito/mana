@@ -160,7 +160,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     ));
                 }
                 let shim = self.fun_shim(module.as_deref(), fun)?;
-                self.make_closure(shim, fun.arity, &[], scope)
+                match module {
+                    Some(m) => self.external_fun(shim, m, fun),
+                    None => self.make_closure(shim, fun.arity, &[], scope),
+                }
             }
             Expr::Let { vars, arg, body } => {
                 self.bind_let(f, vars, arg, scope)?;

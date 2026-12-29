@@ -54,7 +54,7 @@ pub(crate) fn payload_words(header: u64) -> usize {
     match header & 0xff {
         KIND_TUPLE => (header >> 8) as usize,
         KIND_FLOAT => 1,
-        KIND_FUN => 1 + (header >> 16) as usize,
+        KIND_FUN => 1 + fun_captures(header),
         KIND_MAP => 2 * (header >> 8) as usize,
         KIND_BIN => ((header >> 8) as usize + 7) / 8,
         KIND_SUBBIN => 2,

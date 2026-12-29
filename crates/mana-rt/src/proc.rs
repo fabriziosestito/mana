@@ -430,7 +430,7 @@ fn process_info_list(ctx: &mut ProcCtx, pid: u64, items: u64) -> u64 {
         let pair = if type_rank(info) == 5 {
             info
         } else {
-            shared_tuple(roots.ctx, &[item, info])
+            shared_tuple(roots.ctx, &[item, info].map(Promoted::immediate)).term()
         };
         roots.prepend(list, pair);
     }

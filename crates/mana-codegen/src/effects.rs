@@ -62,6 +62,7 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("system_info", 1)
             | ("statistics", 1)
             | ("is_process_alive", 1)
+            | ("fun_info", 1)
             | ("fun_info", 2)
             | ("fun_info_mfa", 1)
             | ("send_after", 3)

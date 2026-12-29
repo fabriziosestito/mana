@@ -228,7 +228,7 @@ pub(crate) unsafe fn scan_fields(p: *mut u64, is_cons: bool, f: &mut impl FnMut(
                 }
             }
             KIND_FUN => {
-                for i in 0..(header >> 16) as usize {
+                for i in 0..fun_captures(header) {
                     f(p.add(2 + i));
                 }
             }

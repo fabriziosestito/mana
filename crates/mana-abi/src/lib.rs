@@ -40,8 +40,14 @@ pub const TAG_FORWARD: u64 = 0b111;
 pub const KIND_TUPLE: u64 = 0;
 pub const KIND_FLOAT: u64 = 1;
 /// `[header | code_ptr | captures...]`. Header bits 8-15 hold the arity,
-/// bits 16 and up the capture count.
+/// bits 16 to 62 the capture count, bit 63 `FUN_EXTERNAL`.
 pub const KIND_FUN: u64 = 2;
+/// Marks `fun M:F/A`. Its two captures are the atoms M and F.
+pub const FUN_EXTERNAL: u64 = 1 << 63;
+
+pub const fn fun_captures(header: u64) -> usize {
+    ((header & !FUN_EXTERNAL) >> 16) as usize
+}
 /// `[header(limbs<<9 | sign<<8 | 3) | limbs...]`, normalized.
 pub const KIND_BIGNUM: u64 = 3;
 /// Flatmap: `[header(n<<8 | 4) | k1..kn | v1..vn]`, keys in term order.

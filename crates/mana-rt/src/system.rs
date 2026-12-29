@@ -279,11 +279,20 @@ pub extern "C" fn mana_rt_fun_info(ctx: *mut ProcCtx, fun: u64, item: u64) -> u6
     if header & 0xff != KIND_FUN {
         return raise_badarg(ctx);
     }
+    let external = header & FUN_EXTERNAL != 0;
+    let capture = |i: usize| unsafe { *(fun as *const u64).add(2 + i) };
     let value = match atom_bytes(item) {
         b"arity" => ((((header >> 8) & 0xff) << 3) as u64) | TAG_SMALL,
         b"env" => NIL,
+        b"type" if external => atom_intern(b"external"),
         b"type" => atom_intern(b"local"),
-        _ => known().undefined,
+        b"module" if external => capture(0),
+        b"name" if external => capture(1),
+        // Elixir's inspect needs integers here.
+        b"new_index" | b"uniq" if !external => TAG_SMALL,
+        b"module" | b"name" | b"index" | b"new_index" | b"uniq" | b"new_uniq" | b"pid"
+        | b"refc" => known().undefined,
+        _ => return raise_badarg(ctx),
     };
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, item, value];
@@ -300,6 +309,34 @@ pub extern "C" fn mana_rt_fun_info(ctx: *mut ProcCtx, fun: u64, item: u64) -> u6
 }
 
 #[no_mangle]
+pub extern "C" fn mana_rt_fun_info_list(ctx: *mut ProcCtx, fun: u64) -> u64 {
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let fun = roots.push(fun);
+    let list = roots.push(NIL);
+    if type_rank(roots.get(fun)) != 3 {
+        return raise_badarg(roots.ctx);
+    }
+    let items: &[&[u8]] = if external_fun(roots.get(fun)).is_some() {
+        &[b"module", b"name", b"arity", b"env", b"type"]
+    } else {
+        &[
+            b"module",
+            b"new_index",
+            b"uniq",
+            b"name",
+            b"arity",
+            b"env",
+            b"type",
+        ]
+    };
+    for item in items.iter().rev() {
+        let pair = mana_rt_fun_info(roots.ctx, roots.get(fun), atom_intern(item));
+        roots.prepend(list, pair);
+    }
+    roots.get(list)
+}
+
+#[no_mangle]
 pub extern "C" fn mana_rt_fun_info_mfa(ctx: *mut ProcCtx, fun: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if fun & TAG_MASK != TAG_BOXED || fun == 0 {
@@ -310,11 +347,12 @@ pub extern "C" fn mana_rt_fun_info_mfa(ctx: *mut ProcCtx, fun: u64) -> u64 {
         return raise_badarg(ctx);
     }
     let arity = (header >> 8) & 0xff;
+    let (module, name) = external_fun(fun).unwrap_or((known().undefined, known().undefined));
     let t = alloc_nursery(ctx, 4);
     unsafe {
         *t = (3 << 8) | KIND_TUPLE;
-        *t.add(1) = known().undefined;
-        *t.add(2) = known().undefined;
+        *t.add(1) = module;
+        *t.add(2) = name;
         *t.add(3) = (arity << 3) | TAG_SMALL;
     }
     t as u64

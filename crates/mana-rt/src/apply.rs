@@ -533,10 +533,18 @@ pub extern "C" fn mana_rt_make_fun(ctx: *mut ProcCtx, m: u64, f: u64, arity: u64
             }
             make_fun_undef_code()
         });
-    let p = alloc_nursery(ctx, 2);
+    let p = alloc_nursery(ctx, 4);
     unsafe {
-        *p = (a << 8) | KIND_FUN;
+        *p = FUN_EXTERNAL | (2 << 16) | (a << 8) | KIND_FUN;
         *p.add(1) = code.0 as u64;
+        *p.add(2) = m;
+        *p.add(3) = f;
     }
     p as u64
+}
+
+/// The module and the name of a `fun M:F/A`.
+pub(crate) fn external_fun(fun: u64) -> Option<(u64, u64)> {
+    let p = fun as *const u64;
+    unsafe { (*p & FUN_EXTERNAL != 0).then(|| (*p.add(2), *p.add(3))) }
 }

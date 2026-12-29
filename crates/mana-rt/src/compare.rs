@@ -31,9 +31,13 @@ pub(crate) fn compare_terms(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
         // closure does not: the GC moves it.
         3 => unsafe {
             let (pa, pb) = (a as *const u64, b as *const u64);
-            (*pa.add(1), *pa)
-                .cmp(&(*pb.add(1), *pb))
-                .then_with(|| words(pa.add(2), pb.add(2), (*pa >> 16) as usize, exact))
+            match (*pa & FUN_EXTERNAL != 0, *pb & FUN_EXTERNAL != 0) {
+                (true, true) => words(pa.add(2), pb.add(2), 2, exact).then((*pa).cmp(&*pb)),
+                (false, false) => (*pa.add(1), *pa)
+                    .cmp(&(*pb.add(1), *pb))
+                    .then_with(|| words(pa.add(2), pb.add(2), fun_captures(*pa), exact)),
+                (x, y) => x.cmp(&y),
+            }
         },
         5 => unsafe {
             let (pa, pb) = (a as *const u64, b as *const u64);
@@ -164,14 +168,12 @@ pub extern "C" fn mana_rt_eq_exact(a: u64, b: u64) -> i64 {
                     1
                 }
                 KIND_FUN => {
-                    for i in 0..1 + (ha >> 16) as usize {
-                        let (x, y) = (*pa.add(1 + i), *pb.add(1 + i));
-                        // Word 0 is the code address, not a term.
-                        if x != y && (i == 0 || mana_rt_eq_exact(x, y) == 0) {
-                            return 0;
-                        }
+                    if ha & FUN_EXTERNAL == 0 && *pa.add(1) != *pb.add(1) {
+                        return 0;
                     }
-                    1
+                    (0..fun_captures(ha))
+                        .all(|i| mana_rt_eq_exact(*pa.add(2 + i), *pb.add(2 + i)) == 1)
+                        as i64
                 }
                 KIND_BIGNUM => {
                     for i in 0..(ha >> 9) as usize {

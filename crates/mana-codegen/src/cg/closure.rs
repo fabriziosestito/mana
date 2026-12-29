@@ -347,6 +347,45 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(be)
     }
 
+    pub(crate) fn external_fun(
+        &self,
+        shim: FunctionValue<'ctx>,
+        module: &str,
+        fun: &FunName,
+    ) -> CgResult<IntValue<'ctx>> {
+        let sym = format!("mana_xfun.{}", mangle(module, fun));
+        let g = match self.module.get_global(&sym) {
+            Some(g) => g,
+            None => {
+                let header = FUN_EXTERNAL | (2 << 16) | ((fun.arity as u64) << 8) | KIND_FUN;
+                let atom = |name: &str| {
+                    self.atom_global(name)
+                        .as_pointer_value()
+                        .const_to_int(self.i64t)
+                        .const_add(self.i64t.const_int(TAG_ATOM, false))
+                };
+                let init = self.ctx.const_struct(
+                    &[
+                        self.i64t.const_int(header, false).into(),
+                        shim.as_global_value().as_pointer_value().into(),
+                        atom(module).into(),
+                        atom(&fun.name).into(),
+                    ],
+                    false,
+                );
+                let g = self.module.add_global(init.get_type(), None, &sym);
+                g.set_initializer(&init);
+                g.set_constant(true);
+                g.set_alignment(8);
+                g.set_linkage(Linkage::LinkOnceODR);
+                g
+            }
+        };
+        self.builder
+            .build_ptr_to_int(g.as_pointer_value(), self.i64t, "fun.external")
+            .map_err(be)
+    }
+
     pub(crate) fn declare_lift(&self, hint: &str, arity: usize) -> usize {
         let n = self.lift_counter.get();
         self.lift_counter.set(n + 1);

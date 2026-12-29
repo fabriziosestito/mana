@@ -672,6 +672,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .map_err(be)?;
                 Ok(call_result(call)?.into_int_value())
             }
+            ("fun_info", 1) => {
+                let call = self
+                    .builder
+                    .build_call(
+                        self.rt_pt_i64("mana_rt_fun_info_list"),
+                        &[self.ctx_val().into(), argv[0].into()],
+                        "funinfo",
+                    )
+                    .map_err(be)?;
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
+            }
             ("fun_info", 2) => {
                 let call = self
                     .builder
