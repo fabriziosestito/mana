@@ -3,7 +3,8 @@ defmodule Conf.Ets do
   ets match specs: repeated variables, every form of result term, and the
   errors for a bad spec. The rows are enough to collect in the middle of a
   select. Then the life of a table: options, names, deletion, the rows of each
-  kind of table, atomic inserts, and what other processes may do with a table.
+  kind of table, atomic inserts, what other processes may do with a table, and
+  what becomes of it when its owner dies.
   """
 
   def go do
@@ -51,6 +52,7 @@ defmodule Conf.Ets do
     unknown_tables()
     Enum.each([:set, :ordered_set, :bag, :duplicate_bag], &rows/1)
     protection()
+    owners()
     :ok
   end
 
@@ -69,7 +71,9 @@ defmodule Conf.Ets do
       [:compressed, :public],
       [keypos: 2],
       [read_concurrency: true, write_concurrency: :auto, decentralized_counters: false],
-      [heir: :none]
+      [heir: :none],
+      [heir: self()],
+      [{:heir, self(), %{a: 1}}]
     ]
 
     bad = [
@@ -88,6 +92,9 @@ defmodule Conf.Ets do
       [decentralized_counters: :auto],
       [named_table: true],
       [{:keypos, 1, 2}],
+      [heir: :nobody],
+      [{:heir, :none, 1}],
+      [{:heir, :nobody, 1}],
       [unknown: 1]
     ]
 
@@ -287,5 +294,116 @@ defmodule Conf.Ets do
     :erlang.display({:won, Enum.sum(won)})
     :erlang.display({:left, :ets.select_count(t, [{{{:"$1", :"$2"}, :_, :_}, [], [true]}])})
     :erlang.display({:bag, length(:ets.lookup(bag, :all)), Enum.sort(:ets.lookup(bag, 7))})
+  end
+
+  # Runs `f` in a new process, and returns after that process is dead.
+  defp dies(f) do
+    {pid, ref} = spawn_monitor(f)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, reason} -> {pid, reason}
+    end
+  end
+
+  # What this process gets, without the pid of the old owner.
+  defp transfer(from) do
+    receive do
+      {:"ETS-TRANSFER", tab, pid, data} -> {tab, pid == from, data}
+    after
+      0 -> :no_transfer
+    end
+  end
+
+  defp owners do
+    me = self()
+    big = {:data, String.duplicate("x", 100), Enum.to_list(1..5)}
+    {dead, _} = dies(fn -> :ok end)
+
+    killed = fn ->
+      Process.exit(self(), :kill)
+      Process.sleep(:infinity)
+    end
+
+    # A table without a living heir dies with its owner, however that ends.
+    for ending <- [
+          fn -> :ok end,
+          fn -> exit(:shutdown) end,
+          killed
+        ],
+        opts <- [[], [heir: :none], [{:heir, dead, 1}]] do
+      {_, reason} =
+        dies(fn ->
+          t = :ets.new(:conf_ets_owned, [:named_table, :public | opts])
+          :ets.insert(t, {1, 2})
+          send(me, {:id, :ets.new(:conf_ets_owned, [:public])})
+          ending.()
+        end)
+
+      id = receive(do: ({:id, id} -> id))
+      :erlang.display({reason, :ets.info(:conf_ets_owned), :ets.info(id)})
+      show(:owned, fn -> :ets.lookup(:conf_ets_owned, 1) end)
+      show(:owned, fn -> :ets.insert(id, {1, 2}) end)
+    end
+
+    # The heir gets the table, with a message if the option has data.
+    for heir <- [{:heir, me, big}, {:heir, me}] do
+      {from, _} =
+        dies(fn ->
+          :ets.new(:conf_ets_heir, [:named_table, :private, heir])
+          :ets.insert(:conf_ets_heir, for(i <- 1..100, do: {i, "row #{i}"}))
+        end)
+
+      :erlang.display(transfer(from))
+      show(:heir, fn -> :ets.lookup(:conf_ets_heir, 77) end)
+      show(:heir, fn -> :ets.insert(:conf_ets_heir, {1, 2}) end)
+      show(:heir, fn -> :ets.delete(:conf_ets_heir) end)
+    end
+
+    # The heir stays the heir after a gift, so the table comes back.
+    t = :ets.new(:conf_ets_gift, [{:heir, me, :back}])
+    :ets.insert(t, {1, 2})
+
+    {child, ref} =
+      spawn_monitor(fn ->
+        receive do
+          {:"ETS-TRANSFER", tab, from, data} ->
+            send(me, {:got, tab == t, from == me, data == big, :ets.insert(t, {3, 4})})
+        end
+
+        receive(do: (:stop -> :ok))
+      end)
+
+    show(:give_away, fn -> :ets.give_away(t, child, big) end)
+    receive(do: ({:got, _, _, _, _} = got -> :erlang.display(got)))
+    show(:given, fn -> :ets.lookup(t, 3) end)
+    show(:given, fn -> :ets.insert(t, {5, 6}) end)
+    show(:given, fn -> :ets.give_away(t, child, 1) end)
+    send(child, :stop)
+    receive(do: ({:DOWN, ^ref, _, _, reason} -> :erlang.display(reason)))
+    {tab, from_child, data} = transfer(child)
+    :erlang.display({:back, tab == t, from_child, data})
+    show(:back, fn -> :ets.insert(t, {5, 6}) end)
+    show(:give_away, fn -> :ets.give_away(t, me, 1) end)
+    show(:give_away, fn -> :ets.give_away(t, dead, 1) end)
+    show(:give_away, fn -> :ets.give_away(t, :nobody, 1) end)
+    show(:give_away, fn -> :ets.give_away(:conf_ets_unknown, dead, 1) end)
+    show(:give_away, fn -> elsewhere(fn -> :ets.give_away(t, me, 1) end) end)
+
+    # Tables vanish while this process reads them.
+    for _ <- 1..200 do
+      spawn(fn ->
+        brief = :ets.new(:conf_ets_brief, [])
+        :ets.insert(brief, {1, :row})
+        send(me, {:brief, brief})
+      end)
+    end
+
+    found =
+      for _ <- 1..200 do
+        brief = receive(do: ({:brief, brief} -> brief))
+        try_badarg(fn -> :ets.lookup(brief, 1) end)
+      end
+
+    :erlang.display(Enum.all?(found, &(&1 in [:badarg, [{1, :row}]])))
   end
 end

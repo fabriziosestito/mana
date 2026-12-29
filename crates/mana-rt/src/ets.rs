@@ -158,6 +158,12 @@ enum Access {
     Write,
 }
 
+struct Heir {
+    pid: usize,
+    /// Without data, the heir gets the table and no message.
+    data: Option<u64>,
+}
+
 /// A row is a tuple that never moves, so it is also a valid result.
 struct Table {
     /// The name of a named table, or the id.
@@ -166,6 +172,7 @@ struct Table {
     keypos: usize,
     /// None for a table of the runtime.
     owner: Option<usize>,
+    heir: Option<Heir>,
     /// What a process that is not the owner may do.
     others: Access,
     /// The rows of each key, in insertion order.
@@ -278,6 +285,7 @@ impl Tables {
                 kind: options.kind,
                 keypos: options.keypos,
                 owner,
+                heir: options.heir,
                 others: options.others,
                 rows: RwLock::new(BTreeMap::new()),
             },
@@ -302,6 +310,7 @@ struct TableOptions {
     named: bool,
     keypos: usize,
     others: Access,
+    heir: Option<Heir>,
 }
 
 impl Default for TableOptions {
@@ -311,6 +320,7 @@ impl Default for TableOptions {
             named: false,
             keypos: 1,
             others: Access::Read,
+            heir: None,
         }
     }
 }
@@ -334,8 +344,10 @@ fn parse_table_options(opts: u64) -> Option<TableOptions> {
             }
             continue;
         }
-        let &[name, value] = tuple_elems(opt)? else {
-            return None;
+        let (name, value, data) = match *tuple_elems(opt)? {
+            [name, value] => (name, value, None),
+            [name, value, data] if atom(name)? == b"heir" => (name, value, Some(data)),
+            _ => return None,
         };
         match (atom(name)?, atom(value)) {
             (b"keypos", None) if value & TAG_MASK == TAG_SMALL && value as i64 >> 3 > 0 => {
@@ -345,8 +357,13 @@ fn parse_table_options(opts: u64) -> Option<TableOptions> {
                 b"read_concurrency" | b"write_concurrency" | b"decentralized_counters",
                 Some(b"true" | b"false"),
             )
-            | (b"write_concurrency", Some(b"auto"))
-            | (b"heir", Some(b"none")) => {}
+            | (b"write_concurrency", Some(b"auto")) => {}
+            (b"heir", Some(b"none")) if data.is_none() => out.heir = None,
+            (b"heir", None) => {
+                let pid = pid_id(value)?;
+                let data = data.map(eternal_deep_copy);
+                out.heir = Some(Heir { pid, data });
+            }
             _ => return None,
         }
     }
@@ -407,6 +424,67 @@ pub extern "C" fn mana_rt_ets_drop(ctx: *mut ProcCtx, tab: u64) -> u64 {
     match table {
         Some(_) => known().true_a,
         None => raise_badarg(ctx),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_give_away(ctx: *mut ProcCtx, tab: u64, pid: u64, data: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let (me, global) = (ctx.current, ctx.global);
+    // A process that is alive under the lock has yet to run ets_owner_died.
+    let given = {
+        let mut tables = TABLES.write();
+        let id = tables.id(tab);
+        let table = tables.by_id.get_mut(&id).filter(|t| t.owner == Some(me));
+        let to = pid_id(pid).filter(|&to| to != me && proc_ref(global, to).is_some());
+        table.zip(to).map(|(table, to)| {
+            table.owner = Some(to);
+            (table.handle, to)
+        })
+    };
+    let Some((handle, to)) = given else {
+        return raise_badarg(ctx);
+    };
+    let data = promote_term(ctx, data);
+    send_transfer(ctx, to, handle, me, data);
+    known().true_a
+}
+
+/// `data` must not be in the nursery.
+fn send_transfer(ctx: &mut ProcCtx, to: usize, handle: u64, from: usize, data: u64) {
+    let tag = atom_intern(b"ETS-TRANSFER");
+    let msg = shared_tuple(ctx, &[tag, handle, make_pid(from), data]);
+    push_and_wake(ctx, to, msg);
+}
+
+/// Gives the tables of a dead process to their heirs, or deletes them. `pid`
+/// must be out of the process table, so that no table can still be given to it.
+pub(crate) fn ets_owner_died(ctx: &mut ProcCtx, pid: usize) {
+    let is_owner = |t: &Table| t.owner == Some(pid);
+    if !TABLES.read().by_id.values().any(is_owner) {
+        return;
+    }
+    let global = ctx.global;
+    let mut transfers = Vec::new();
+    {
+        let mut tables = TABLES.write();
+        let Tables { by_id, ids } = &mut *tables;
+        by_id.retain(|_, table| {
+            if !is_owner(table) {
+                return true;
+            }
+            let heir = table.heir.as_ref();
+            let Some(heir) = heir.filter(|h| proc_ref(global, h.pid).is_some()) else {
+                ids.remove(&table.handle);
+                return false;
+            };
+            table.owner = Some(heir.pid);
+            transfers.extend(heir.data.map(|data| (heir.pid, table.handle, data)));
+            true
+        });
+    }
+    for (heir, handle, data) in transfers {
+        send_transfer(ctx, heir, handle, pid, data);
     }
 }
 

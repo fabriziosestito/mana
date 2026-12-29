@@ -240,6 +240,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         // Some helpers take a last word that is not a term.
         let (helper, flag) = match (name, argv.len()) {
             ("new", 2) => ("mana_rt_ets_new", None),
+            ("give_away", 3) => ("mana_rt_ets_give_away", None),
             ("info", 1) => ("mana_rt_ets_info", None),
             ("insert", 2) => ("mana_rt_ets_insert", Some(0)),
             ("insert_new", 2) => ("mana_rt_ets_insert", Some(1)),

@@ -90,6 +90,7 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: u64) {
         std::mem::take(&mut *p.lstate.lock())
     };
     g.procs.write()[pid] = None;
+    ets_owner_died(ctx, pid);
     for (ref_id, watcher) in ls.monitors_on_me {
         let ref_term = (ref_id << 4) | REF_TAG4;
         let msg = shared_tuple(
