@@ -604,7 +604,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         continue;
                     }
                     let len: IntValue<'ctx> = match size {
-                        SegSize::All => self.i64t.const_int(u64::MAX, false),
+                        SegSize::All => self.i64t.const_int(WHOLE_BINARY, false),
                         _ => self.seg_bytes(f, size, scope, Some(fail))?,
                     };
                     let call = self

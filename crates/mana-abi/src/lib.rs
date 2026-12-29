@@ -203,6 +203,9 @@ pub const BIF_MODULES: &[&str] = &[
     "init",
 ];
 
+/// The length argument of a binary slice that takes the rest of the binary.
+pub const WHOLE_BINARY: u64 = u64::MAX;
+
 /// Words in one export-table entry: `{module, function, arity, c_code,
 /// fun_code}`.
 pub const EXPORT_WORDS: usize = 5;

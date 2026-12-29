@@ -544,9 +544,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 }
                 SegKind::Bin { size } => {
                     let (adv, len_arg) = match size {
-                        SegSize::All => {
-                            (dyn_sizes[i].unwrap(), self.i64t.const_int(u64::MAX, false))
-                        }
+                        SegSize::All => (
+                            dyn_sizes[i].unwrap(),
+                            self.i64t.const_int(WHOLE_BINARY, false),
+                        ),
                         SegSize::Bits(_) => {
                             return Err("TODO(bitstring): sub-byte binary segment".into())
                         }
