@@ -95,8 +95,10 @@ defmodule ConformanceTest do
 
     for pid <- 0..2, schedulers <- [1, 2] do
       env = [{"OVERFLOW_PID", "#{pid}"}, {"MANA_SCHEDULERS", "#{schedulers}"}]
-      result = System.cmd(app, [], env: env, stderr_to_stdout: true)
-      assert result == {"before\nmana: stack overflow in process <0.#{pid}.0>\n", 70}
+      {output, status} = System.cmd(app, [], env: env, stderr_to_stdout: true)
+      assert ["before #PID" <> id, message] = String.split(output, "\n", trim: true)
+      assert message == "mana: stack overflow in process " <> id
+      assert status == 70
     end
   end
 

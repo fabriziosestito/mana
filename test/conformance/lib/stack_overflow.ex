@@ -9,7 +9,7 @@ defmodule StackOverflow do
   def main do
     n = String.to_integer(System.get_env("OVERFLOW_PID"))
     pids = for _ <- 1..2, do: spawn(fn -> receive(do: (:go -> recurse())) end)
-    IO.puts("before")
+    IO.puts("before " <> inspect(Enum.at([self() | pids], n)))
     if n == 0, do: recurse()
     if pid = Enum.at(pids, n - 1), do: send(pid, :go)
     Process.sleep(:infinity)

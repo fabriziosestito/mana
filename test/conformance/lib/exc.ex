@@ -112,6 +112,8 @@ defmodule Conf.Exc do
       :erlang.display(catcher(call))
     end
 
+    # BEAM logs the crash to standard output.
+    :logger.set_primary_config(:level, :none)
     {pid, ref} = :erlang.spawn_opt(f1, [:monitor])
 
     receive do
