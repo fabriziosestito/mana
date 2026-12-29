@@ -959,3 +959,14 @@ pub extern "C" fn mana_rt_localtime_to_universaltime(
     let secs = unsafe { libc::mktime(&mut tm) };
     civil_datetime(ctx, secs as i64)
 }
+
+/// `inet:gethostname/0`: `{ok, Name}` without the domain.
+#[no_mangle]
+pub extern "C" fn mana_rt_gethostname(ctx: *mut ProcCtx) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut name = [0u8; 256];
+    unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+    let host = name.split(|&b| b == 0 || b == b'.').next().unwrap_or(b"");
+    let host = bytes_to_charlist(ctx, host);
+    pair_term(ctx, b"ok", host)
+}

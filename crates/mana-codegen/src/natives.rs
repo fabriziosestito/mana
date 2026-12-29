@@ -9,7 +9,28 @@ pub(crate) const PARTIAL_MODULES: &[&str] = &[
     "file",
     "re",
     "unicode",
+    "inet",
 ];
+
+/// All that is compiled of a partial module that calls a driver of BEAM. The
+/// other functions are unsupported.
+const COMPILED_FUNS: &[(&str, &[(&str, &[usize])])] = &[(
+    "inet",
+    &[
+        ("format_error", &[1]),
+        ("ipv4_mapped_ipv6_address", &[1]),
+        ("is_ip_address", &[1]),
+        ("is_ipv4_address", &[1]),
+        ("is_ipv6_address", &[1]),
+        ("ntoa", &[1]),
+        ("parse_address", &[1, 2]),
+        ("parse_ipv4_address", &[1]),
+        ("parse_ipv4strict_address", &[1]),
+        ("parse_ipv6_address", &[1]),
+        ("parse_ipv6strict_address", &[1]),
+        ("parse_strict_address", &[1, 2]),
+    ],
+)];
 
 /// A registered gen_server that an application of BEAM starts. There is no such
 /// application here, so the program starts it before the entry if it can reach
@@ -94,6 +115,7 @@ pub(crate) fn module_bif(module: &str, name: &str, arity: usize) -> Option<&'sta
         ("crypto", "mac_final", 1) | ("crypto", "mac_finalN", 2) => "mana_rt_crypto_mac_final",
         ("crypto", "pbkdf2_hmac", 5) => "mana_rt_crypto_pbkdf2",
         ("crypto", "exor", 2) => "mana_rt_crypto_exor",
+        ("inet", "gethostname", 0) => "mana_rt_gethostname",
         ("persistent_term", "put", 2) => "mana_rt_pt_put",
         ("persistent_term", "put_new", 2) => "mana_rt_pt_put_new",
         ("persistent_term", "get", 0) => "mana_rt_pt_get_all",
@@ -186,6 +208,9 @@ pub(crate) fn runtime_bif(name: &str, arity: usize) -> Option<&'static str> {
 }
 
 pub(crate) fn is_bif(module: &str, name: &str, arity: usize) -> bool {
+    if COMPILED_FUNS.iter().any(|(m, _)| *m == module) {
+        return !arities(COMPILED_FUNS, module, name).contains(&arity);
+    }
     if is_partial_module(module) {
         return native_arities(module, name).contains(&arity);
     }
@@ -200,12 +225,18 @@ pub(crate) fn is_bif_module(module: &str) -> bool {
     BIF_MODULES.contains(&module)
 }
 
-pub(crate) fn native_arities(module: &str, name: &str) -> &'static [usize] {
-    NATIVE_FUNS
+type FunTable = [(&'static str, &'static [(&'static str, &'static [usize])])];
+
+fn arities(table: &FunTable, module: &str, name: &str) -> &'static [usize] {
+    table
         .iter()
         .find(|(m, _)| *m == module)
         .and_then(|(_, funs)| funs.iter().find(|(n, _)| *n == name))
         .map_or(&[], |(_, arities)| arities)
+}
+
+pub(crate) fn native_arities(module: &str, name: &str) -> &'static [usize] {
+    arities(NATIVE_FUNS, module, name)
 }
 
 /// The native functions of the runtime and of the native packages.
@@ -647,6 +678,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("port", &[1]),
             ("getstat", &[1, 2]),
             ("getopts", &[2]),
+            ("gethostname", &[0]),
         ],
     ),
     (

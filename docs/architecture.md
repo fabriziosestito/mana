@@ -192,6 +192,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - `open_port/2` does not support `{fd, In, Out}`, `{packet, N}`, and `nouse_stdio`. It raises an error that names the option.
 - `file:open/2` does not support the mode `compressed`, and `zlib:inflateInit/2` does not support gzip data.
 - Standard input cannot be read.
+- `inet` supports addresses and `gethostname/0`, but no lookup of a host.
 - `crypto` supports hashes, HMAC, and PBKDF2. Another algorithm raises an error that names it.
 - The memory of `atomics` and `counters` is never freed (`TODO(resources)`).
 - The hooks of `System.at_exit/1` do not run if a signal kills the main process.
