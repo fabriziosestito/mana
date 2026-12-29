@@ -93,13 +93,13 @@ pub extern "C" fn mana_rt_pt_get(
 }
 
 /// A key in a runtime table. With `exact`, 1 and 1.0 are two keys.
-struct Key {
-    term: u64,
+pub(crate) struct Key {
+    pub(crate) term: u64,
     exact: bool,
 }
 
 impl Key {
-    fn exact(term: u64) -> Key {
+    pub(crate) fn exact(term: u64) -> Key {
         Key { term, exact: true }
     }
 }
@@ -1702,51 +1702,5 @@ pub extern "C" fn mana_rt_seed_elixir_config(ctx: *mut ProcCtx) {
     for (key, value) in settings {
         let row = [(2 << 8) | KIND_TUPLE, atom_intern(key), value];
         mana_rt_ets_insert(roots.ctx, tab, row.as_ptr() as u64, 0);
-    }
-}
-
-static APP_ENV: Mutex<BTreeMap<Key, u64>> = Mutex::new(BTreeMap::new());
-
-#[no_mangle]
-pub extern "C" fn mana_rt_app_set_env(_ctx: *mut ProcCtx, app: u64, key: u64, val: u64) -> u64 {
-    let pair = [(2 << 8) | KIND_TUPLE, app, key];
-    let val = eternal_deep_copy(val).term();
-    let mut env = APP_ENV.lock();
-    match env.get_mut(&Key::exact(pair.as_ptr() as u64)) {
-        Some(slot) => *slot = val,
-        None => {
-            let key = eternal_deep_copy(pair.as_ptr() as u64).term();
-            env.insert(Key::exact(key), val);
-        }
-    }
-    known().ok
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_app_get_env(
-    ctx: *mut ProcCtx,
-    app: u64,
-    key: u64,
-    miss: u64,
-    wrap_ok: u64,
-) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let pair = [(2 << 8) | KIND_TUPLE, app, key];
-    let found = APP_ENV
-        .lock()
-        .get(&Key::exact(pair.as_ptr() as u64))
-        .copied();
-    match found {
-        Some(v) if wrap_ok != 0 => {
-            let p = alloc_nursery(ctx, 3);
-            unsafe {
-                *p = (2 << 8) | KIND_TUPLE;
-                *p.add(1) = known().ok;
-                *p.add(2) = v;
-            }
-            p as u64
-        }
-        Some(v) => v,
-        None => miss,
     }
 }

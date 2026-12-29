@@ -301,6 +301,38 @@ pub(crate) fn runtime_bif(name: &str, arity: usize) -> Option<&'static str> {
     })
 }
 
+/// The functions of `application` that take their arguments as they are to a
+/// function of the runtime.
+pub(crate) fn application_bif(name: &str, arity: usize) -> Option<&'static str> {
+    Some(match (name, arity) {
+        ("set_env", 1) => "mana_rt_app_set_envs1",
+        ("set_env", 2) => "mana_rt_app_set_envs",
+        ("unset_env", 2) => "mana_rt_app_unset_env",
+        ("unset_env", 3) => "mana_rt_app_unset_env3",
+        ("get_all_env", 0) => "mana_rt_app_get_all_env0",
+        ("get_all_env", 1) => "mana_rt_app_get_all_env",
+        ("get_key", 1) => "mana_rt_app_get_key1",
+        ("get_key", 2) => "mana_rt_app_get_key",
+        ("get_all_key", 1) => "mana_rt_app_get_all_key",
+        ("get_application", 0) => "mana_rt_app_get_application0",
+        ("get_application", 1) => "mana_rt_app_get_application",
+        ("load", 1) => "mana_rt_app_load",
+        ("unload", 1) => "mana_rt_app_unload",
+        ("loaded_applications", 0) => "mana_rt_app_loaded_applications",
+        ("which_applications", 0) => "mana_rt_app_which_applications",
+        ("which_applications", 1) => "mana_rt_app_which_applications1",
+        ("start", 1) => "mana_rt_app_start",
+        ("start", 2) => "mana_rt_app_start2",
+        ("ensure_started", 1) => "mana_rt_app_ensure_started",
+        ("ensure_started", 2) => "mana_rt_app_ensure_started2",
+        ("ensure_all_started", 1) => "mana_rt_app_ensure_all_started",
+        ("ensure_all_started", 2) => "mana_rt_app_ensure_all_started2",
+        ("ensure_all_started", 3) => "mana_rt_app_ensure_all_started3",
+        ("stop", 1) => "mana_rt_app_stop",
+        _ => return None,
+    })
+}
+
 pub(crate) fn is_bif(module: &str, name: &str, arity: usize) -> bool {
     if COMPILED_FUNS.iter().any(|(m, _)| *m == module) {
         return !arities(COMPILED_FUNS, module, name).contains(&arity);
@@ -758,10 +790,20 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
         "application",
         &[
             ("get_env", &[2, 3]),
-            ("set_env", &[3, 4]),
-            ("get_key", &[2]),
+            ("set_env", &[1, 2, 3, 4]),
+            ("unset_env", &[2, 3]),
+            ("get_all_env", &[0, 1]),
+            ("get_key", &[1, 2]),
             ("get_all_key", &[1]),
             ("get_application", &[0, 1]),
+            ("load", &[1]),
+            ("unload", &[1]),
+            ("loaded_applications", &[0]),
+            ("which_applications", &[0, 1]),
+            ("start", &[1, 2]),
+            ("ensure_started", &[1, 2]),
+            ("ensure_all_started", &[1, 2, 3]),
+            ("stop", &[1]),
         ],
     ),
     (

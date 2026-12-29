@@ -645,20 +645,10 @@ pub extern "C" fn mana_rt_code_app_dir(ctx: *mut ProcCtx, app: u64, is_priv: u64
     if app & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctxr);
     }
-    let tab = atom_intern(b"mana_app_dirs");
-    let miss = known().undefined;
-    let hit = mana_rt_app_get_env(ctx, tab, app, miss, 1);
-    let ctxr = unsafe { &mut *ctx };
-    if hit == known().undefined {
-        let t = alloc_nursery(ctxr, 3);
-        unsafe {
-            *t = (2 << 8) | KIND_TUPLE;
-            *t.add(1) = atom_error();
-            *t.add(2) = atom_intern(b"bad_name");
-        }
-        return t as u64;
-    }
-    let dir = unsafe { *((hit & !TAG_MASK) as *const u64).add(2) };
+    let Some(dir) = app_dir(ctxr, app) else {
+        let reason = [atom_error(), atom_intern(b"bad_name")].map(Promoted::immediate);
+        return shared_tuple(ctxr, &reason).term();
+    };
     let mut bytes = bin_bytes(ctxr, dir).to_vec();
     if is_priv != 0 {
         bytes.extend_from_slice(b"/priv");

@@ -85,9 +85,9 @@
 //!   and `decode_packet.rs` hold sockets, files, and packet decoding.
 //! * `port.rs` holds the ports, which run external programs.
 //! * `system.rs` holds time and timers. `stats.rs` holds `statistics/1` and
-//!   `system_info/1`. `ets.rs` holds ets, persistent_term, and the application
-//!   env. `match_spec.rs` holds the match specs of ets. `atomics.rs` holds
-//!   atomics and counters. `apply.rs` holds the export table, apply, and the
+//!   `system_info/1`. `ets.rs` holds ets and persistent_term, and
+//!   `match_spec.rs` the match specs of ets. `app.rs` holds the applications
+//!   and their environment. `atomics.rs` holds atomics and counters. `apply.rs` holds the export table, apply, and the
 //!   code BIFs. `entry.rs` holds the start and the end of the program.
 //!   `os_signal.rs` holds the signals of the operating system.
 //!   `stacktrace.rs` holds the function that raised an error. `native.rs` holds
@@ -110,6 +110,7 @@ use corosensei::{Coroutine, CoroutineResult, Yielder};
 
 mod bigint;
 
+mod app;
 mod apply;
 mod arith;
 mod atomics;
@@ -149,6 +150,7 @@ mod tcp;
 mod term;
 mod unicode;
 
+pub(crate) use app::*;
 pub(crate) use apply::*;
 pub(crate) use arith::*;
 pub(crate) use atomics::info_map;

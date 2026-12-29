@@ -58,8 +58,9 @@ fn spawn_process(ctx: &mut ProcCtx, closure: Promoted, mut origin: Origin, opts:
     if let Some(data) = opts.message_queue_data {
         origin.message_queue_data = AtomicU64::new(data);
     }
-    let leader = cur_proc(ctx).origin.group_leader.load(Ordering::Relaxed);
-    origin.group_leader = AtomicU64::new(leader);
+    let parent = &cur_proc(ctx).origin;
+    origin.group_leader = AtomicU64::new(parent.group_leader.load(Ordering::Relaxed));
+    origin.app = AtomicU64::new(parent.app.load(Ordering::Relaxed));
     let global = ctx.global;
     let home = if global.n_scheds == 1 {
         0

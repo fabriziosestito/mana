@@ -415,15 +415,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("get_key", 2)
-            | ("get_all_key", 1)
-            | ("get_application", 0)
-            | ("get_application", 1) => self.atom_term("undefined"),
-            _ => Err(format!(
-                "unsupported BIF application:{}/{}",
-                name,
-                argv.len()
-            )),
+            (name, arity) => match application_bif(name, arity) {
+                Some(symbol) => self.call_runtime(f, symbol, &argv),
+                None => Err(format!("unsupported BIF application:{name}/{arity}")),
+            },
         }
     }
 

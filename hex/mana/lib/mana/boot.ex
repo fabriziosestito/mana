@@ -13,8 +13,9 @@ defmodule Mana.Boot do
       `\#{MIX_ENV}.exs`) is baked as `Application.put_env` data. This is the
       equivalent of the sys.config of a release.
     * Applications start in dependency order by direct
-      `Mod.start(:normal, args)` calls. The application cut has no
-      controller. `ensure_all_started` and related functions do not exist.
+      `Mod.start(:normal, args)` calls. There is no application controller.
+    * The data of the `.app` files is in the binary (see `specs/2`), so
+      `Application.spec`, `ensure_all_started` and related functions work.
     * `main/0` starts everything and parks forever (`--no-halt`).
 
   The module is compiled to a beam (with debug_info) into the out dir. So it
@@ -25,6 +26,11 @@ defmodule Mana.Boot do
   @skip ~w(kernel stdlib elixir logger crypto ssl sasl compiler
            runtime_tools inets os_mon public_key asn1 mix iex ex_unit eex
            phoenix_live_reload file_system)a
+
+  # What `elixir -e` starts before it runs the code.
+  @entry_apps [:kernel, :stdlib, :compiler, :elixir, :logger]
+
+  @no_env ~w(mix iex ex_unit eex)a
 
   @doc """
   Scrub dev-only, build-tool-backed config from the application env of the
@@ -73,19 +79,19 @@ defmodule Mana.Boot do
         {mod, args} = spec
 
         quote do
+          # The runtime notes the application of the next processes.
+          Application.put_env(:mana, :current_app, unquote(a))
           {:ok, _} = unquote(mod).start(:normal, unquote(Macro.escape(args)))
         end
       end
 
     # TODO(embed-priv): embed static assets into the binary.
-    dir_calls =
-      for a <- order ++ env_only, dir = app_dir(a), dir != nil do
-        quote do
-          Application.put_env(:mana_app_dirs, unquote(a), unquote(dir))
-        end
-      end
+    env = fn a -> for {k, v} <- Application.get_all_env(a), do: {k, scrub(a, k, v)} end
+    all = @entry_apps ++ ((env_only -- @entry_apps) ++ order)
+    specs = specs(for(a <- all, do: {a, true}), env)
 
-    env_calls = env_calls ++ dir_calls
+    env_calls =
+      env_calls ++ [quote(do: Application.put_env(:mana, :app_specs, unquote(specs)))]
 
     runtime_body = runtime_config_body()
 
@@ -155,8 +161,6 @@ defmodule Mana.Boot do
     end
   end
 
-  # What `elixir -e` loads before it runs the code.
-  @entry_apps [:kernel, :stdlib, :compiler, :elixir]
 
   # Only the compiler reads it. The analysis would keep all of Macro for it.
   @entry_skip [elixir: :dbg_callback]
@@ -172,12 +176,13 @@ defmodule Mana.Boot do
     end
 
     set_env =
-      for app <- @entry_apps,
+      for app <- @entry_apps -- [:logger],
           {key, value} <- Enum.sort(default_env(app)),
           {app, key} not in @entry_skip,
           do: call.(:application, :set_env, [app, key, value])
 
-    body = List.foldr(set_env, call.(mod, fun, []), &:cerl.c_seq/2)
+    specs = call.(:application, :set_env, [:mana, :app_specs, entry_specs()])
+    body = List.foldr(set_env ++ [specs], call.(mod, fun, []), &:cerl.c_seq/2)
     main = :cerl.c_fname(:main, 0)
     module = Mana.EntryBoot
     core = :cerl.c_module(:cerl.c_atom(module), [main], [{main, :cerl.c_fun([], body)}])
@@ -187,12 +192,47 @@ defmodule Mana.Boot do
     {module, path}
   end
 
+  # The program can also start its own application, those that it needs, and the
+  # ones of OTP that the compiler knows.
+  defp entry_specs do
+    own =
+      case Mix.Project.config()[:app] do
+        nil ->
+          []
+
+        app ->
+          {order, env_only} = closure(app)
+          order ++ env_only
+      end
+
+    others = Enum.filter(@skip -- @no_env, &loadable?/1)
+    available = Enum.uniq(own ++ others) -- @entry_apps
+    apps = for(a <- @entry_apps, do: {a, true}) ++ for(a <- available, do: {a, false})
+    specs(apps, &default_env/1)
+  end
+
+  # The data of the `.app` files for the runtime:
+  # `[{app, started?, callback?, dir, props}]` in the external term format. It is
+  # a binary, because the names of the modules would keep all of them in the
+  # program. The callback of an application of OTP or Elixir never runs.
+  defp specs(apps, env) do
+    specs =
+      for {app, started?} <- apps, dir = app_dir(app), dir != nil do
+        props = Keyword.put(app_props(app), :env, env.(app))
+        {app, started?, app not in @skip, dir, props}
+      end
+
+    :erlang.term_to_binary(specs)
+  end
+
+  defp default_env(app), do: Keyword.get(app_props(app), :env, [])
+
   # From the file, because Mix and the config of the project change the
   # environment of the running applications.
-  defp default_env(app) do
+  defp app_props(app) do
     file = :filename.join([:code.lib_dir(app), ~c"ebin", ~c"#{app}.app"])
-    {:ok, [{:application, ^app, spec}]} = :file.consult(file)
-    Keyword.get(spec, :env, [])
+    {:ok, [{:application, ^app, props}]} = :file.consult(file)
+    props
   end
 
   defp runtime_config_body do
@@ -227,8 +267,6 @@ defmodule Mana.Boot do
 
   defp config_import?({:import, _, [{:__aliases__, _, [:Config]} | _]}), do: true
   defp config_import?(_), do: false
-
-  @no_env ~w(mix iex ex_unit eex)a
 
   defp closure(root) do
     {order, seen} = visit(root, [], MapSet.new())

@@ -74,25 +74,38 @@ pub(crate) fn leader_put_chars(ctx: &mut ProcCtx, leader: usize, text: &[u8]) ->
     let message = shared_tuple(ctx, &message);
     push_and_wake(ctx, leader, message);
     let reply = atom_intern(b"io_reply");
+    let is_reply = |t: &[u64]| t.len() == 3 && t[0] == reply && t[1] == monitor;
+    match await_reply(ctx, monitor, is_reply) {
+        Some(fields) if fields[2] == known().ok => known().ok,
+        Some(_) => raise_badarg(ctx),
+        None => {
+            ctx.exc_class = atom_error();
+            ctx.exc_reason = atom_intern(b"terminated");
+            EXC_SENTINEL
+        }
+    }
+}
+
+/// Waits for the reply of a process under `monitor` and ends the monitor. None
+/// is the death of the process.
+pub(crate) fn await_reply(
+    ctx: &mut ProcCtx,
+    monitor: u64,
+    is_reply: impl Fn(&[u64]) -> bool,
+) -> Option<&'static [u64]> {
+    let is_down = |t: &[u64]| t.len() == 5 && t[0] == known().down_up && t[1] == monitor;
     loop {
         let p = cur_proc(ctx);
         drain_ingress(p);
-        let answer = p.private.iter().position(|&m| {
-            tuple_elems(m).is_some_and(|t| {
-                t.len() == 3 && t[0] == reply && t[1] == monitor
-                    || t.len() == 5 && t[0] == known().down_up && t[1] == monitor
-            })
-        });
+        let ends = |&m: &u64| tuple_elems(m).is_some_and(|t| is_reply(t) || is_down(t));
+        let answer = p.private.iter().position(ends);
         if let Some(answer) = answer.and_then(|i| p.private.remove(i)) {
             let fields = tuple_elems(answer).unwrap_or_default();
-            if fields.len() == 5 {
-                ctx.exc_class = atom_error();
-                ctx.exc_reason = atom_intern(b"terminated");
-                return EXC_SENTINEL;
+            if is_down(fields) {
+                return None;
             }
-            let ok = fields[2] == known().ok;
             demonitor_flush(ctx, monitor);
-            return if ok { known().ok } else { raise_badarg(ctx) };
+            return Some(fields);
         }
         park(ctx, None, || true);
     }
