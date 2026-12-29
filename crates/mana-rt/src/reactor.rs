@@ -120,7 +120,11 @@ pub(crate) fn with_recv_scratch<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
     RECV_SCRATCH.with(|c| f(&mut c.borrow_mut()[..]))
 }
 
+/// A process, the socket that it waits for, and whether it reads.
 pub(crate) static IO_WAKES: SegQueue<(usize, usize, bool)> = SegQueue::new();
+
+/// In place of the socket, for a process that waits for a host name.
+pub(crate) const NO_SOCKET: usize = usize::MAX;
 
 pub(crate) static REACTOR_CMDS: SegQueue<usize> = SegQueue::new();
 

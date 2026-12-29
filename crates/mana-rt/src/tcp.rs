@@ -106,7 +106,12 @@ pub(crate) fn parse_tcp_opts(mut cur: u64) -> Result<TcpOpts, ()> {
     Ok(o)
 }
 
-pub(crate) fn ip_of(t: u64) -> Result<std::net::IpAddr, ()> {
+enum Host {
+    Address(std::net::IpAddr),
+    Name(String),
+}
+
+fn host_of(t: u64) -> Result<Host, ()> {
     use std::net::{IpAddr, Ipv4Addr};
     if t & TAG_MASK == TAG_BOXED && t != 0 {
         unsafe {
@@ -124,24 +129,60 @@ pub(crate) fn ip_of(t: u64) -> Result<std::net::IpAddr, ()> {
                     }
                     *b = v as u8;
                 }
-                return Ok(IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3])));
+                let ip = Ipv4Addr::new(o[0], o[1], o[2], o[3]);
+                return Ok(Host::Address(IpAddr::V4(ip)));
             }
         }
+        return Err(());
     }
-    // A hostname as chardata or an atom: only a numeric address or localhost
-    // stays nonblocking. A general getaddrinfo call blocks, so it is not
-    // supported.
     let mut bytes = Vec::new();
     if t & TAG_MASK == TAG_ATOM {
         bytes.extend_from_slice(atom_bytes(t));
     } else if chardata_flatten(t, &mut bytes).is_err() {
         return Err(());
     }
-    let s = std::str::from_utf8(&bytes).map_err(|_| ())?;
-    if s == "localhost" {
-        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let name = String::from_utf8(bytes).map_err(|_| ())?;
+    if name == "localhost" {
+        return Ok(Host::Address(IpAddr::V4(Ipv4Addr::LOCALHOST)));
     }
-    s.parse().map_err(|_| ())
+    Ok(name.parse().map_or(Host::Name(name), Host::Address))
+}
+
+/// The IPv4 addresses of a host name, or the reason of the error. The lookup
+/// blocks, so it has its own thread.
+fn resolve(
+    ctx: &mut ProcCtx,
+    name: String,
+    deadline: Option<std::time::Instant>,
+) -> Result<Vec<std::net::IpAddr>, &'static [u8]> {
+    use std::net::ToSocketAddrs;
+    let found = std::sync::Arc::new(std::sync::OnceLock::new());
+    let (pid, notifier) = (ctx.current, Notifier::new(ctx.global));
+    let answer = found.clone();
+    let lookup = move || {
+        let addresses: Vec<_> = (name.as_str(), 0)
+            .to_socket_addrs()
+            .map(|a| a.map(|a| a.ip()).filter(|ip| ip.is_ipv4()).collect())
+            .unwrap_or_default();
+        let _ = answer.set(addresses);
+        IO_WAKES.push((pid, NO_SOCKET, true));
+        notifier.wake_all();
+    };
+    std::thread::Builder::new()
+        .name("mana-resolver".into())
+        .spawn(lookup)
+        .map_err(|_| b"system_limit".as_slice())?;
+    while found.get().is_none() {
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return Err(b"timeout");
+        }
+        drain_ingress(cur_proc(ctx));
+        park(ctx, deadline, || found.get().is_none());
+    }
+    match found.get() {
+        Some(addresses) if !addresses.is_empty() => Ok(addresses.clone()),
+        _ => Err(b"nxdomain"),
+    }
 }
 
 pub(crate) fn timeout_deadline(t: u64) -> Result<Option<std::time::Instant>, ()> {
@@ -394,14 +435,91 @@ pub(crate) fn addr_tuple(ctx: &mut ProcCtx, addr: std::net::SocketAddr) -> u64 {
     pair as u64
 }
 
+/// Returns `{ok, Socket}` or an `{error, Reason}`.
+fn connect_to(
+    ctx: &mut ProcCtx,
+    addr: std::net::SocketAddr,
+    opts: TcpOpts,
+    deadline: Option<std::time::Instant>,
+) -> Result<u64, u64> {
+    let stream = match mio::net::TcpStream::connect(addr) {
+        Ok(s) => s,
+        Err(e) => return Err(err_tuple(ctx, &e)),
+    };
+    // Passive until the connect completes. The active pump reads the
+    // socket, and that read consumes SO_ERROR.
+    let passive = TcpOpts {
+        active: ActiveMode::Passive,
+        ..opts
+    };
+    let idx = insert_socket(ctx, SockSource::Stream(stream), passive);
+    loop {
+        let armed = {
+            let mut tab = SOCKETS.lock().unwrap();
+            let Some(entry) = tab.get_mut(idx) else {
+                drop(tab);
+                return Err(closed_err(ctx));
+            };
+            let SockSource::Stream(s) = &mut entry.source else {
+                drop(tab);
+                return Err(closed_err(ctx));
+            };
+            match s.peer_addr() {
+                Ok(_) => {
+                    entry.active = opts.active;
+                    entry.write_waiters.clear();
+                    drop(tab);
+                    ensure_registered_active(ctx, idx);
+                    if opts.active != ActiveMode::Passive {
+                        IO_ACTIVE.push(idx);
+                    }
+                    let h = sock_handle(ctx, idx);
+                    return Ok(pair_term(ctx, b"ok", h));
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotConnected
+                        || e.raw_os_error() == Some(libc::EINPROGRESS) =>
+                {
+                    // A refused connect also reports NotConnected
+                    // from peer_addr. The verdict lives in SO_ERROR.
+                    if let Ok(Some(err)) = s.take_error() {
+                        tab.remove(idx);
+                        drop(tab);
+                        return Err(err_tuple(ctx, &err));
+                    }
+                    entry.arm(idx, ctx.current, false)
+                }
+                Err(_) => {
+                    let e = s
+                        .take_error()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::Other));
+                    tab.remove(idx);
+                    drop(tab);
+                    return Err(err_tuple(ctx, &e));
+                }
+            }
+        };
+        if !park_on_socket(ctx, armed, deadline) {
+            let mut tab = SOCKETS.lock().unwrap();
+            tab.remove(idx);
+            drop(tab);
+            return Err(pair_term(ctx, b"error", atom_intern(b"timeout")));
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     use std::io::Read;
     let ctx = unsafe { &mut *ctx };
     match op {
         T_CONNECT => {
-            let Ok(ip) = ip_of(a) else {
-                return raise_badarg(ctx);
+            let Ok(host) = host_of(a) else {
+                ctx.exc_class = atom_intern(b"exit");
+                ctx.exc_reason = known().badarg;
+                return EXC_SENTINEL;
             };
             if b & TAG_MASK != TAG_SMALL {
                 return raise_badarg(ctx);
@@ -413,72 +531,22 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             let Ok(deadline) = timeout_deadline(d) else {
                 return raise_badarg(ctx);
             };
-            let addr = std::net::SocketAddr::new(ip, port);
-            let stream = match mio::net::TcpStream::connect(addr) {
-                Ok(s) => s,
-                Err(e) => return err_tuple(ctx, &e),
+            let addresses = match host {
+                Host::Address(ip) => vec![ip],
+                Host::Name(name) => match resolve(ctx, name, deadline) {
+                    Ok(addresses) => addresses,
+                    Err(reason) => return pair_term(ctx, b"error", atom_intern(reason)),
+                },
             };
-            // Passive until the connect completes. The active pump reads the
-            // socket, and that read consumes SO_ERROR.
-            let passive = TcpOpts {
-                active: ActiveMode::Passive,
-                ..opts
-            };
-            let idx = insert_socket(ctx, SockSource::Stream(stream), passive);
-            loop {
-                let armed = {
-                    let mut tab = SOCKETS.lock().unwrap();
-                    let Some(entry) = tab.get_mut(idx) else {
-                        drop(tab);
-                        return closed_err(ctx);
-                    };
-                    let SockSource::Stream(s) = &mut entry.source else {
-                        drop(tab);
-                        return raise_badarg(ctx);
-                    };
-                    match s.peer_addr() {
-                        Ok(_) => {
-                            entry.active = opts.active;
-                            entry.write_waiters.clear();
-                            drop(tab);
-                            ensure_registered_active(ctx, idx);
-                            if opts.active != ActiveMode::Passive {
-                                IO_ACTIVE.push(idx);
-                            }
-                            let h = sock_handle(ctx, idx);
-                            return pair_term(ctx, b"ok", h);
-                        }
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::NotConnected
-                                || e.raw_os_error() == Some(libc::EINPROGRESS) =>
-                        {
-                            // A refused connect also reports NotConnected
-                            // from peer_addr. The verdict lives in SO_ERROR.
-                            if let Ok(Some(err)) = s.take_error() {
-                                tab.remove(idx);
-                                drop(tab);
-                                return err_tuple(ctx, &err);
-                            }
-                            entry.arm(idx, ctx.current, false)
-                        }
-                        Err(_) => {
-                            let e =
-                                s.take_error().ok().flatten().unwrap_or_else(|| {
-                                    std::io::Error::from(std::io::ErrorKind::Other)
-                                });
-                            tab.remove(idx);
-                            drop(tab);
-                            return err_tuple(ctx, &e);
-                        }
-                    }
-                };
-                if !park_on_socket(ctx, armed, deadline) {
-                    let mut tab = SOCKETS.lock().unwrap();
-                    tab.remove(idx);
-                    drop(tab);
-                    return pair_term(ctx, b"error", atom_intern(b"timeout"));
+            let mut failure = NIL;
+            for ip in addresses {
+                let addr = std::net::SocketAddr::new(ip, port);
+                match connect_to(ctx, addr, opts, deadline) {
+                    Ok(connected) => return connected,
+                    Err(error) => failure = error,
                 }
             }
+            failure
         }
         T_LISTEN => {
             if a & TAG_MASK != TAG_SMALL {
