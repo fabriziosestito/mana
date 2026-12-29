@@ -31,6 +31,10 @@ pub(crate) struct SockEntry {
     /// reorder the messages.
     pub(crate) pumping: bool,
     pub(crate) binary: bool,
+    /// A send in progress. The others wait, so that no two sends mix.
+    pub(crate) writer: Option<usize>,
+    /// Close the socket when the peer closes its side.
+    pub(crate) exit_on_close: bool,
     pub(crate) rbuf: Vec<u8>,
     pub(crate) recv_oct: u64,
     pub(crate) send_oct: u64,
@@ -47,6 +51,8 @@ impl SockEntry {
             active: opts.active,
             pumping: false,
             binary: opts.binary,
+            writer: None,
+            exit_on_close: opts.exit_on_close,
             rbuf: Vec::new(),
             recv_oct: 0,
             send_oct: 0,
@@ -214,6 +220,8 @@ pub(crate) fn drain_io_wakes(ctx: &mut ProcCtx) {
             .is_some_and(|e| e.waiters(is_read).contains(&pid));
         if still_waiting {
             IO_WAKES.push((pid, idx, is_read));
+            // The process can park now, after its scheduler saw an empty queue.
+            wake_sched(global, p.home);
         }
     }
 }

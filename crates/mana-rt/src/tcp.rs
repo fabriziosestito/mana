@@ -35,12 +35,14 @@ pub(crate) fn sock_resolve(t: u64) -> Option<usize> {
 pub(crate) struct TcpOpts {
     pub(crate) binary: bool,
     pub(crate) active: ActiveMode,
+    pub(crate) exit_on_close: bool,
 }
 
 pub(crate) fn parse_tcp_opts(mut cur: u64) -> Result<TcpOpts, ()> {
     let mut o = TcpOpts {
         binary: false,
         active: ActiveMode::Always,
+        exit_on_close: true,
     };
     while cur & TAG_MASK == TAG_CONS {
         let p = (cur & !TAG_MASK) as *const u64;
@@ -76,6 +78,13 @@ pub(crate) fn parse_tcp_opts(mut cur: u64) -> Result<TcpOpts, ()> {
                                 }
                             } else {
                                 return Err(());
+                            }
+                        }
+                        b"exit_on_close" => {
+                            o.exit_on_close = match v {
+                                _ if v == known().true_a => true,
+                                _ if v == known().false_a => false,
+                                _ => return Err(()),
                             }
                         }
                         b"packet" => {
@@ -195,6 +204,46 @@ pub(crate) fn clear_waiter(idx: usize, pid: usize, want_read: bool) {
     }
 }
 
+/// Waits until no other process sends on the socket. `Err` holds the result of
+/// the BIF. Call `end_write` after the last `send_all`.
+fn begin_write(ctx: &mut ProcCtx, idx: usize) -> Result<(), u64> {
+    // `process_death` ends the write of a killed process.
+    cur_proc(ctx).owns_sockets.store(true, Ordering::Release);
+    loop {
+        let armed = {
+            let mut tab = SOCKETS.lock().unwrap();
+            let Some(entry) = tab.get_mut(idx) else {
+                drop(tab);
+                return Err(closed_err(ctx));
+            };
+            if entry.writer.is_none() {
+                entry.writer = Some(ctx.current);
+                entry.write_waiters.retain(|&w| w != ctx.current);
+                return Ok(());
+            }
+            entry.arm(idx, ctx.current, false)
+        };
+        park_on_socket(ctx, armed, None);
+    }
+}
+
+fn end_write(ctx: &ProcCtx, idx: usize, pid: usize) {
+    let woke = {
+        let mut tab = SOCKETS.lock().unwrap();
+        match tab.get_mut(idx) {
+            Some(entry) if entry.writer == Some(pid) => {
+                entry.writer = None;
+                entry.write_waiters.retain(|&w| w != pid);
+                entry.wake_waiters(idx, false)
+            }
+            _ => false,
+        }
+    };
+    if woke {
+        Notifier::new(ctx.global).wake_all();
+    }
+}
+
 /// Sends all of `data`. `Err` holds the result of the BIF.
 fn send_all(ctx: &mut ProcCtx, idx: usize, data: &[u8]) -> Result<(), u64> {
     let mut off = 0usize;
@@ -254,7 +303,6 @@ pub extern "C" fn mana_rt_sendfile(
     len_t: u64,
     _opts: u64,
 ) -> u64 {
-    use std::os::unix::fs::FileExt;
     let ctx = unsafe { &mut *ctx };
     let Some(fidx) = file_resolve(fd_t) else {
         return raise_badarg(ctx);
@@ -271,6 +319,27 @@ pub extern "C" fn mana_rt_sendfile(
     }
     let base = (off_t as i64 >> 3) as u64;
     let want = (len_t as i64 >> 3) as u64;
+    if let Err(r) = begin_write(ctx, sidx) {
+        return r;
+    }
+    let sent = send_file(ctx, fidx, sidx, base, want);
+    end_write(ctx, sidx, ctx.current);
+    match sent {
+        Ok(sent) => pair_term(ctx, b"ok", (sent << 3) | TAG_SMALL),
+        Err(r) => r,
+    }
+}
+
+/// Sends `want` bytes, or up to the end of the file if `want` is 0. Returns the
+/// number of bytes. `Err` holds the result of the BIF.
+fn send_file(
+    ctx: &mut ProcCtx,
+    fidx: usize,
+    sidx: usize,
+    base: u64,
+    want: u64,
+) -> Result<u64, u64> {
+    use std::os::unix::fs::FileExt;
     let mut sent = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -285,31 +354,23 @@ pub extern "C" fn mana_rt_sendfile(
         let n = {
             let tab = FILES.lock().unwrap();
             let Some(entry) = tab.get(fidx) else {
-                return pair_term(ctx, b"error", atom_intern(b"ebadf"));
+                return Err(pair_term(ctx, b"error", atom_intern(b"ebadf")));
             };
             match entry.file.read_at(&mut buf[..cap], base + sent) {
                 Ok(n) => n,
                 Err(e) => {
                     drop(tab);
-                    return err_tuple(ctx, &e);
+                    return Err(err_tuple(ctx, &e));
                 }
             }
         };
         if n == 0 {
             break; // EOF: return {ok, Sent} with the real count, like BEAM.
         }
-        if let Err(r) = send_all(ctx, sidx, &buf[..n]) {
-            return r;
-        }
+        send_all(ctx, sidx, &buf[..n])?;
         sent += n as u64;
     }
-    let t = alloc_nursery(ctx, 3);
-    unsafe {
-        *t = (2 << 8) | KIND_TUPLE;
-        *t.add(1) = atom_intern(b"ok");
-        *t.add(2) = ((sent << 3) as u64) | TAG_SMALL;
-    }
-    t as u64
+    Ok(sent)
 }
 
 pub(crate) fn addr_tuple(ctx: &mut ProcCtx, addr: std::net::SocketAddr) -> u64 {
@@ -385,6 +446,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                     match s.peer_addr() {
                         Ok(_) => {
                             entry.active = opts.active;
+                            entry.write_waiters.clear();
                             drop(tab);
                             ensure_registered_active(ctx, idx);
                             if opts.active != ActiveMode::Passive {
@@ -463,6 +525,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                     let opts = TcpOpts {
                         binary: entry.binary,
                         active: entry.active,
+                        exit_on_close: entry.exit_on_close,
                     };
                     let SockSource::Listener(l) = &mut entry.source else {
                         drop(tab);
@@ -577,6 +640,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                     }
                     Step::Closed => {
                         clear_waiter(idx, ctx.current, true);
+                        peer_closed(ctx, idx);
                         return closed_err(ctx);
                     }
                     Step::Err(e) => {
@@ -600,7 +664,12 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             if iolist_flatten(b, &mut data).is_err() {
                 return raise_badarg(ctx);
             }
-            match send_all(ctx, idx, &data) {
+            if let Err(r) = begin_write(ctx, idx) {
+                return r;
+            }
+            let sent = send_all(ctx, idx, &data);
+            end_write(ctx, idx, ctx.current);
+            match sent {
                 Ok(()) => atom_intern(b"ok"),
                 Err(r) => r,
             }
@@ -681,6 +750,9 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 let was = entry.active;
                 entry.active = opts.active;
                 activated = was == ActiveMode::Passive && opts.active != ActiveMode::Passive;
+            }
+            if has_mode_opt(b, b"exit_on_close") {
+                entry.exit_on_close = opts.exit_on_close;
             }
             if has_mode_opt(b, b"binary") {
                 entry.binary = true;
@@ -926,6 +998,17 @@ fn mark_socket_owner(ctx: &ProcCtx, pid: usize) -> bool {
     })
 }
 
+fn peer_closed(ctx: &ProcCtx, idx: usize) {
+    let close = SOCKETS
+        .lock()
+        .unwrap()
+        .get(idx)
+        .is_some_and(|e| e.exit_on_close);
+    if close {
+        close_socket(ctx, idx);
+    }
+}
+
 fn close_socket(ctx: &ProcCtx, idx: usize) {
     // The drop of the source closes the fd. epoll deregisters it on close.
     let entry = SOCKETS.lock().unwrap().remove(idx);
@@ -937,13 +1020,19 @@ fn close_socket(ctx: &ProcCtx, idx: usize) {
 }
 
 pub(crate) fn socket_owner_died(ctx: &ProcCtx, pid: usize) {
-    let owned: Vec<usize> = {
+    let used: Vec<(usize, bool)> = {
         let tab = SOCKETS.lock().unwrap();
-        let owned = tab.iter().filter(|(_, e)| e.owner == pid);
-        owned.map(|(idx, _)| idx).collect()
+        let used = tab
+            .iter()
+            .filter(|(_, e)| e.owner == pid || e.writer == Some(pid));
+        used.map(|(idx, e)| (idx, e.owner == pid)).collect()
     };
-    for idx in owned {
-        close_socket(ctx, idx);
+    for (idx, owned) in used {
+        if owned {
+            close_socket(ctx, idx);
+        } else {
+            end_write(ctx, idx, pid);
+        }
     }
 }
 
@@ -1015,6 +1104,7 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                 shared_tuple(ctx, &[tag, handle, payload])
             }
             Ev::Closed => {
+                peer_closed(ctx, idx);
                 let tag = Promoted::immediate(atom_intern(b"tcp_closed"));
                 shared_tuple(ctx, &[tag, handle])
             }

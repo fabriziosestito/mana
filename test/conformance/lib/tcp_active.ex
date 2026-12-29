@@ -15,10 +15,65 @@ defmodule Conf.TcpActive do
     owner(l, port)
     stale(port)
     :ok = :gen_tcp.close(l)
+    whole_sends()
+    half_close()
     :ok
   end
 
   defp connect(port, opts \\ @opts), do: :gen_tcp.connect({127, 0, 0, 1}, port, opts)
+
+  # Two large sends on one socket do not mix.
+  defp whole_sends do
+    {:ok, l} = :gen_tcp.listen(0, @opts)
+    {:ok, port} = :inet.port(l)
+    size = 4_000_000
+
+    spawn(fn ->
+      {:ok, s} = connect(port)
+      me = self()
+
+      for c <- ["a", "b"] do
+        data = :binary.copy(c, size)
+        spawn(fn -> send(me, {:sent, :gen_tcp.send(s, data)}) end)
+      end
+
+      for _ <- 1..2, do: receive(do: ({:sent, :ok} -> :ok))
+      :ok = :gen_tcp.close(s)
+    end)
+
+    {:ok, s} = :gen_tcp.accept(l)
+    Process.sleep(50)
+    data = IO.iodata_to_binary(read_all(s))
+    <<head::binary-size(size), tail::binary>> = data
+    IO.inspect(Enum.sort([uniform(head), uniform(tail)]))
+  end
+
+  defp read_all(s) do
+    case :gen_tcp.recv(s, 0) do
+      {:ok, d} -> [d | read_all(s)]
+      {:error, :closed} -> []
+    end
+  end
+
+  defp uniform(<<c, _::binary>> = data) do
+    {<<c>>, byte_size(data), data == :binary.copy(<<c>>, byte_size(data))}
+  end
+
+  # The end of the input closes the socket, except with exit_on_close: false.
+  defp half_close do
+    for opts <- [@opts, [{:exit_on_close, false} | @opts]] do
+      {:ok, l} = :gen_tcp.listen(0, opts)
+      {:ok, port} = :inet.port(l)
+      {:ok, c} = connect(port)
+      {:ok, s} = :gen_tcp.accept(l)
+      :ok = :gen_tcp.shutdown(c, :write)
+      IO.inspect({:gen_tcp.recv(s, 0), :gen_tcp.send(s, "late")})
+      :gen_tcp.close(s)
+      IO.inspect(:gen_tcp.recv(c, 0))
+      :gen_tcp.close(c)
+      :gen_tcp.close(l)
+    end
+  end
 
   defp ordered(l, port, mode) do
     spawn(fn ->
