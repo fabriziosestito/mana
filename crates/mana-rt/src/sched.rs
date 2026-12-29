@@ -539,8 +539,9 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
             }
             CoroutineResult::Return(v) => {
                 let reason = if v == EXC_SENTINEL {
-                    let quiet = ctx.exc_class == find_atom("exit").unwrap_or(0)
-                        && exit_reason_is_quiet(ctx.exc_reason);
+                    // BEAM logs an exit only for a process of proc_lib.
+                    let quiet = ctx.exc_class == atom_intern(b"exit")
+                        && (exit_reason_is_quiet(ctx.exc_reason) || !is_proc_lib(p));
                     if pid != 0 && !quiet {
                         eprintln!(
                             "mana: process <0.{}.0> exited: {} {}",

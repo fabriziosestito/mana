@@ -166,6 +166,11 @@ pub extern "C" fn mana_rt_pd_keys(ctx: *mut ProcCtx) -> u64 {
     roots.get(list)
 }
 
+pub(crate) fn is_proc_lib(p: &Process) -> bool {
+    let key = atom_intern(b"$initial_call");
+    p.pdict.lock().iter().any(|&(k, _)| k == key)
+}
+
 pub(crate) fn pdict_to_list(ctx: &mut ProcCtx, pid: usize) -> u64 {
     let entries: Vec<(u64, u64)> = match proc_ref(ctx.global, pid) {
         Some(cell) => unsafe { proc_mut(cell) }.pdict.lock().clone(),
