@@ -408,6 +408,15 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
                 Err(e) => err_tuple(ctx, &e),
             }
         }
+        F_MAKE_SYMLINK => {
+            let (Ok(target), Ok(link)) = (path_of(a), path_of(b)) else {
+                return raise_badarg(ctx);
+            };
+            match std::os::unix::fs::symlink(&target, &link) {
+                Ok(()) => ok_atom(),
+                Err(e) => err_tuple(ctx, &e),
+            }
+        }
         F_MAKE_DIR => {
             let Ok(path) = path_of(a) else {
                 return raise_badarg(ctx);
@@ -458,13 +467,13 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
             ctx.roots_head = saved;
             pair_term(ctx, b"ok", list)
         }
-        F_FILE_INFO | F_FILE_INFO2 => {
+        F_FILE_INFO | F_FILE_INFO2 | F_LINK_INFO | F_LINK_INFO2 => {
             use std::os::unix::fs::MetadataExt;
             let Ok(path) = path_of(a) else {
                 return raise_badarg(ctx);
             };
             let mut posix_time = false;
-            if op == F_FILE_INFO2 {
+            if op == F_FILE_INFO2 || op == F_LINK_INFO2 {
                 let mut cur = b;
                 while cur & TAG_MASK == TAG_CONS {
                     let p = (cur & !TAG_MASK) as *const u64;
@@ -485,7 +494,12 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
                     cur = unsafe { *p.add(1) };
                 }
             }
-            let md = match std::fs::metadata(&path) {
+            let found = if op == F_LINK_INFO || op == F_LINK_INFO2 {
+                std::fs::symlink_metadata(&path)
+            } else {
+                std::fs::metadata(&path)
+            };
+            let md = match found {
                 Ok(md) => md,
                 Err(e) => return err_tuple(ctx, &e),
             };

@@ -159,6 +159,12 @@ pub const F_FILE_INFO: u64 = 13;
 pub const F_FILE_INFO2: u64 = 14;
 pub const F_COPY: u64 = 15;
 pub const F_GET_CWD: u64 = 16;
+pub const F_LINK_INFO: u64 = 17;
+pub const F_LINK_INFO2: u64 = 18;
+pub const F_MAKE_SYMLINK: u64 = 19;
+
+/// The longest `receive ... after` in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 0xffff_ffff;
 
 /// `mana_rt_tcp(ctx, op, ...)`.
 pub const T_CONNECT: u64 = 0;
