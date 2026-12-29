@@ -1,8 +1,11 @@
 use crate::*;
 
-/// BEAM replaces the body of such a function.
+/// BEAM replaces the body of such a function. A NIF library that is not loaded
+/// raises another reason, which a program can expect.
 fn is_nif_stub(body: &Expr) -> bool {
-    matches!(body, Expr::Call { module, name, .. } if module == "erlang" && name == "nif_error")
+    matches!(body, Expr::Call { module, name, args }
+        if module == "erlang" && name == "nif_error"
+            && matches!(args.first(), Some(Expr::Lit(Literal::Atom(a))) if a.starts_with("undef")))
 }
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
@@ -46,11 +49,23 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             if self.emit_native_override(fname)? {
                 continue;
             }
-            if is_partial_module(&self.module_name) && is_nif_stub(&fun.body) {
-                self.warn(format!(
-                    "{}:{}/{} raises undefined (unsupported BIF)",
-                    self.module_name, fname.name, fname.arity
-                ));
+            let native;
+            let mut fun = fun;
+            if is_nif_stub(&fun.body) {
+                if !is_bif(&self.module_name, &fname.name, fname.arity) {
+                    self.emit_missing_nif(fname)?;
+                    continue;
+                }
+                // A call inside the module reaches this body.
+                native = Fun {
+                    params: fun.params.clone(),
+                    body: Expr::Call {
+                        module: self.module_name.clone(),
+                        name: fname.name.clone(),
+                        args: fun.params.iter().cloned().map(Expr::Var).collect(),
+                    },
+                };
+                fun = &native;
             }
             if let Err(e) = self.compile_fn(fname, fun) {
                 self.warn(format!(
@@ -195,7 +210,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ("binary", "match", 3) => ("mana_rt_binary_match", 0, &[BIN_MATCH_FIRST]),
                 ("binary", "matches", 2) => ("mana_rt_binary_match", 0, &[NIL, BIN_MATCH_ALL]),
                 ("binary", "matches", 3) => ("mana_rt_binary_match", 0, &[BIN_MATCH_ALL]),
-                ("binary", "part", 3) => ("mana_rt_binary_part", 0, &[]),
                 ("binary", "copy", 1) => ("mana_rt_binary_copy", 0, &[SMALL1]),
                 ("binary", "copy", 2) => ("mana_rt_binary_copy", 0, &[]),
                 ("binary", "at", 2) => ("mana_rt_binary_at", 0, &[0]),
@@ -216,11 +230,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     &[(1_000_000_000u64 << 3) | TAG_SMALL],
                 ),
                 ("os", "system_time", 1) => ("mana_rt_system_time", 0, &[]),
-                ("os", "env", 0) => ("mana_rt_os_env", 0, &[]),
-                ("os", "getenv", 1) => ("mana_rt_os_getenv", 0, &[]),
-                ("os", "putenv", 2) => ("mana_rt_os_putenv", 0, &[]),
                 ("os", "unsetenv", 1) => ("mana_rt_os_putenv", 0, &[0]),
-                ("os", "getpid", 0) => ("mana_rt_os_getpid", 0, &[]),
                 // TODO(bitstring): Float.round/ceil/floor decompose IEEE
                 // bits with sub-byte segments.
                 ("Elixir.Float", "round", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_ROUND]),
@@ -236,15 +246,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     self.emit_unsupported_stub(f, "file:open with the mode compressed")?;
                     return Ok(true);
                 }
-                (module @ ("prim_file" | "prim_buffer"), name, _) => match file_nif(module, name) {
+                (module, name, arity) => match nif(module, name, arity) {
                     Some(symbol) => (symbol, 0, &[]),
-                    None if name.ends_with("_nif") => {
-                        self.emit_missing_nif(fname)?;
-                        return Ok(true);
-                    }
                     None => return Ok(false),
                 },
-                _ => return Ok(false),
             };
         let f = self.fns.borrow()[fname];
         let entry = self.ctx.append_basic_block(f, "entry");

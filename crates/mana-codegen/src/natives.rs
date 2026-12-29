@@ -34,8 +34,22 @@ pub(crate) const SERVERS: &[Server] = &[
     },
 ];
 
+/// The runtime function of a NIF of a compiled module. It takes the arguments
+/// as they are.
+pub(crate) fn nif(module: &str, name: &str, arity: usize) -> Option<&'static str> {
+    Some(match (module, name, arity) {
+        ("prim_file" | "prim_buffer", ..) => return file_nif(module, name),
+        ("binary", "part", 3) => "mana_rt_binary_part",
+        ("os", "env", 0) => "mana_rt_os_env",
+        ("os", "getenv", 1) => "mana_rt_os_getenv",
+        ("os", "getpid", 0) => "mana_rt_os_getpid",
+        ("os", "putenv", 2) => "mana_rt_os_putenv",
+        _ => return None,
+    })
+}
+
 /// The runtime function of a NIF of `prim_file` or `prim_buffer`.
-pub(crate) fn file_nif(module: &str, name: &str) -> Option<&'static str> {
+fn file_nif(module: &str, name: &str) -> Option<&'static str> {
     if module == "prim_buffer" {
         return Some(match name {
             "new" => "mana_rt_prim_buffer_new",
