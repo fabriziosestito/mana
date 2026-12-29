@@ -110,7 +110,7 @@ defmodule Mana.Boot do
 
           def main do
             start_all()
-            IO.puts("mana: #{unquote(app)} running (ctrl-c to stop)")
+            IO.puts(:stderr, "mana: #{unquote(app)} running (ctrl-c to stop)")
             Process.sleep(:infinity)
           end
 
