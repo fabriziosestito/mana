@@ -401,7 +401,7 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
     };
     match atom_bytes(item) {
         b"endian" => find_atom("little").unwrap_or(NIL),
-        b"otp_release" => bytes_to_charlist(ctx, b"26"),
+        b"otp_release" => bytes_to_charlist(ctx, b"28"),
         b"system_version" => bytes_to_charlist(ctx, b"mana\n"),
         b"version" => bytes_to_charlist(ctx, b"14.0"),
         b"emu_flavor" => atom_intern(b"emu"),
