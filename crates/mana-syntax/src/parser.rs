@@ -569,25 +569,43 @@ impl Parser {
     }
 
     fn parse_list(&mut self) -> PResult<Expr> {
+        let (heads, tail) = self.parse_list_items(Self::parse_expr)?;
+        Ok(heads
+            .into_iter()
+            .rev()
+            .fold(tail.unwrap_or(Expr::Lit(Literal::Nil)), |t, h| {
+                Expr::Cons(Box::new(h), Box::new(t))
+            }))
+    }
+
+    /// The elements of a list and its tail, if that is not `[]`. erlc prints a
+    /// list as `[1|[2|[3|[]]]]`, so a call per tail overflows the stack.
+    fn parse_list_items<T>(
+        &mut self,
+        parse: impl Fn(&mut Self) -> PResult<T>,
+    ) -> PResult<(Vec<T>, Option<T>)> {
         self.expect(Tok::LBracket)?;
-        if self.eat(&Tok::RBracket) {
-            return Ok(Expr::Lit(Literal::Nil));
+        let mut heads = Vec::new();
+        let mut tail = None;
+        let mut open = 1;
+        while *self.peek() != Tok::RBracket {
+            heads.push(parse(self)?);
+            if self.eat(&Tok::Comma) {
+                continue;
+            }
+            if !self.eat(&Tok::Bar) {
+                break;
+            }
+            if !self.eat(&Tok::LBracket) {
+                tail = Some(parse(self)?);
+                break;
+            }
+            open += 1;
         }
-        let mut heads = vec![self.parse_expr()?];
-        while self.eat(&Tok::Comma) {
-            heads.push(self.parse_expr()?);
+        for _ in 0..open {
+            self.expect(Tok::RBracket)?;
         }
-        let tail = if self.eat(&Tok::Bar) {
-            self.parse_expr()?
-        } else {
-            Expr::Lit(Literal::Nil)
-        };
-        self.expect(Tok::RBracket)?;
-        let mut e = tail;
-        for h in heads.into_iter().rev() {
-            e = Expr::Cons(Box::new(h), Box::new(e));
-        }
-        Ok(e)
+        Ok((heads, tail))
     }
 
     fn parse_binary<V>(
@@ -768,25 +786,13 @@ impl Parser {
                 Ok(Pattern::Tuple(items))
             }
             Tok::LBracket => {
-                self.bump();
-                if self.eat(&Tok::RBracket) {
-                    return Ok(Pattern::Lit(Literal::Nil));
-                }
-                let mut heads = vec![self.parse_pattern()?];
-                while self.eat(&Tok::Comma) {
-                    heads.push(self.parse_pattern()?);
-                }
-                let tail = if self.eat(&Tok::Bar) {
-                    self.parse_pattern()?
-                } else {
-                    Pattern::Lit(Literal::Nil)
-                };
-                self.expect(Tok::RBracket)?;
-                let mut p = tail;
-                for h in heads.into_iter().rev() {
-                    p = Pattern::Cons(Box::new(h), Box::new(p));
-                }
-                Ok(p)
+                let (heads, tail) = self.parse_list_items(Self::parse_pattern)?;
+                Ok(heads
+                    .into_iter()
+                    .rev()
+                    .fold(tail.unwrap_or(Pattern::Lit(Literal::Nil)), |t, h| {
+                        Pattern::Cons(Box::new(h), Box::new(t))
+                    }))
             }
             Tok::BinOpen => {
                 let segs = self.parse_binary(|p| Ok(Box::new(p.parse_pattern()?)))?;
@@ -895,6 +901,29 @@ end
 "#;
         let m = parse_module(src).expect("parse");
         assert_eq!(m.definitions.len(), 1);
+    }
+
+    /// `erlc +to_core` prints the first form, and `Mana.CoreText` the second.
+    #[test]
+    fn parses_nested_and_flat_lists() {
+        let body = |list: &str| {
+            let src = format!(
+                "module 'm' ['f'/1]\n    attributes []\n'f'/1 =\n    fun (_0) -> \n\tcase _0 of\n\t  <{list}> when 'true' -> {list}\n\tend\nend"
+            );
+            parse_module(&src).map(|m| m.definitions[0].1.body.clone())
+        };
+        for (nested, flat) in [
+            ("[1|[2|[3|[]]]]", "[1,2,3]"),
+            ("[1|[2|T]]", "[1,2|T]"),
+            ("[[1|[]]|[[]|[2|[]]]]", "[[1],[],2]"),
+        ] {
+            assert_eq!(body(nested).expect("parse"), body(flat).expect("parse"));
+        }
+        assert!(body("[1|[2|[]]").is_err());
+        assert!(body("[1|[2|[]]]]").is_err());
+
+        let long = format!("{}[]{}", "[1|".repeat(1000), "]".repeat(1000));
+        assert!(body(&long).is_ok());
     }
 
     #[test]
