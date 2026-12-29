@@ -501,7 +501,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                             term_text(ctx.exc_reason)
                         );
                     }
-                    promote_term(ctx, ctx.exc_reason)
+                    exit_reason(ctx)
                 } else {
                     Promoted::immediate(known().normal)
                 };
@@ -521,6 +521,21 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         ctx.exc_class = 0;
         ctx.exc_reason = 0;
     }
+}
+
+/// The reason that the links and monitors see for an uncaught exception.
+/// TODO(stacktraces): the stacktrace is always empty.
+fn exit_reason(ctx: &mut ProcCtx) -> Promoted {
+    let class = ctx.exc_class;
+    let mut reason = promote_term(ctx, ctx.exc_reason);
+    if class == atom_intern(b"exit") {
+        return reason;
+    }
+    if class == atom_intern(b"throw") {
+        let nocatch = Promoted::immediate(atom_intern(b"nocatch"));
+        reason = shared_tuple(ctx, &[nocatch, reason]);
+    }
+    shared_tuple(ctx, &[reason, Promoted::immediate(NIL)])
 }
 
 fn wake_expired(ctx: &mut ProcCtx) {

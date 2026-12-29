@@ -2,11 +2,11 @@ defmodule Conf.Links do
   @moduledoc """
   Conformance program for links, monitors, and exit signals. It uses exit/1
   reasons, normal exits, and kill. Those are the paths whose reasons match
-  BEAM exactly. Error-class reasons carry stacktraces that we do not build
-  yet.
+  BEAM exactly. The stacktrace of an error is empty, so it is not printed.
   """
 
   def go do
+    reasons()
     # trap_exit: the exit/1 reason of a linked child arrives as a message.
     :erlang.process_flag(:trap_exit, true)
     pid = :erlang.spawn_link(fn -> exit(:custom_reason) end)
@@ -128,4 +128,28 @@ defmodule Conf.Links do
       30 -> :ok
     end
   end
+
+  # An error and a throw reach the monitors and the links with a stacktrace.
+  defp reasons do
+    # The crash reports of BEAM go to stdout.
+    :logger.set_primary_config(:level, :none)
+
+    for fun <- [
+          fn -> raise "sp" end,
+          fn -> throw(:th) end,
+          fn -> :erlang.error(:badarg) end,
+          fn -> exit(:ex) end
+        ] do
+      {_, ref} = spawn_monitor(fun)
+      IO.inspect(shape(receive do: ({:DOWN, ^ref, _, _, reason} -> reason)))
+    end
+
+    Process.flag(:trap_exit, true)
+    pid = spawn_link(fn -> raise "linked" end)
+    IO.inspect(shape(receive do: ({:EXIT, ^pid, reason} -> reason)))
+    Process.flag(:trap_exit, false)
+  end
+
+  defp shape({reason, stack}) when is_list(stack), do: {reason, :stack}
+  defp shape(reason), do: reason
 end
