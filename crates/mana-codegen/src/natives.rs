@@ -86,6 +86,11 @@ pub(crate) fn module_bif(module: &str, name: &str, arity: usize) -> Option<&'sta
         ("crypto", "mac_final", 1) | ("crypto", "mac_finalN", 2) => "mana_rt_crypto_mac_final",
         ("crypto", "pbkdf2_hmac", 5) => "mana_rt_crypto_pbkdf2",
         ("crypto", "exor", 2) => "mana_rt_crypto_exor",
+        ("persistent_term", "put", 2) => "mana_rt_pt_put",
+        ("persistent_term", "put_new", 2) => "mana_rt_pt_put_new",
+        ("persistent_term", "get", 0) => "mana_rt_pt_get_all",
+        ("persistent_term", "erase", 1) => "mana_rt_pt_erase",
+        ("persistent_term", "info", 0) => "mana_rt_pt_info",
         _ => return None,
     })
 }
@@ -575,7 +580,13 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
     ),
     (
         "persistent_term",
-        &[("put", &[2]), ("get", &[1, 2]), ("info", &[0])],
+        &[
+            ("put", &[2]),
+            ("put_new", &[2]),
+            ("get", &[0, 1, 2]),
+            ("erase", &[1]),
+            ("info", &[0]),
+        ],
     ),
     (
         "unicode",

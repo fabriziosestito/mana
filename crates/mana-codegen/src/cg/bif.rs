@@ -90,7 +90,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return self.compile_unicode_bif(f, name, args, scope);
         }
         if module == "persistent_term" {
-            return self.compile_pt_bif(f, name, args, scope);
+            return self.compile_pt_get(f, args, scope);
         }
         if module == "code" {
             return self.compile_code_bif(f, name, args, scope);

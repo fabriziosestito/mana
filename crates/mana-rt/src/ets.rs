@@ -8,22 +8,73 @@ use super::*;
 pub(crate) static PERSISTENT_TERMS: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> =
     std::sync::Mutex::new(None);
 
-#[no_mangle]
-pub extern "C" fn mana_rt_pt_put(_ctx: *mut ProcCtx, key: u64, val: u64) -> u64 {
-    let key = eternal_deep_copy(key).term();
-    let val = eternal_deep_copy(val).term();
+/// The key and the value of the persistent term with a key equal to `key`.
+fn persistent_term(map: &std::collections::HashMap<u64, u64>, key: u64) -> Option<(u64, u64)> {
+    map.iter()
+        .map(|(&k, &v)| (k, v))
+        .find(|&(k, _)| mana_rt_eq_exact(k, key) == 1)
+}
+
+fn put_persistent_term(key: u64, val: u64, replace: bool) -> bool {
     let mut guard = PERSISTENT_TERMS.lock().unwrap();
     let map = guard.get_or_insert_with(Default::default);
-    let existing = map.keys().copied().find(|&k| mana_rt_eq_exact(k, key) == 1);
-    match existing {
-        Some(k) => {
-            map.insert(k, val);
-        }
-        None => {
-            map.insert(key, val);
-        }
+    let old = persistent_term(map, key);
+    if old.is_some_and(|(_, v)| mana_rt_eq_exact(v, val) == 1) {
+        return true;
     }
+    if old.is_some() && !replace {
+        return false;
+    }
+    let key = old.map_or_else(|| eternal_deep_copy(key).term(), |(k, _)| k);
+    map.insert(key, eternal_deep_copy(val).term());
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_pt_put(_ctx: *mut ProcCtx, key: u64, val: u64) -> u64 {
+    put_persistent_term(key, val, true);
     known().ok
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_pt_put_new(ctx: *mut ProcCtx, key: u64, val: u64) -> u64 {
+    if put_persistent_term(key, val, false) {
+        known().ok
+    } else {
+        raise_badarg(unsafe { &mut *ctx })
+    }
+}
+
+/// Another process can hold the old value, so it is not freed.
+#[no_mangle]
+pub extern "C" fn mana_rt_pt_erase(_ctx: *mut ProcCtx, key: u64) -> u64 {
+    let mut guard = PERSISTENT_TERMS.lock().unwrap();
+    let map = guard.get_or_insert_with(Default::default);
+    match persistent_term(map, key) {
+        Some((k, _)) => {
+            map.remove(&k);
+            known().true_a
+        }
+        None => known().false_a,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_pt_get_all(ctx: *mut ProcCtx) -> u64 {
+    let all: Vec<[u64; 2]> = PERSISTENT_TERMS
+        .lock()
+        .unwrap()
+        .iter()
+        .flatten()
+        .map(|(&k, &v)| [k, v])
+        .collect();
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let list = roots.push(NIL);
+    for pair in all {
+        let pair = tuple_term(roots.ctx, &pair);
+        roots.prepend(list, pair);
+    }
+    roots.get(list)
 }
 
 #[no_mangle]
@@ -33,18 +84,11 @@ pub extern "C" fn mana_rt_pt_get(
     default: u64,
     has_default: u64,
 ) -> u64 {
-    let ctx = unsafe { &mut *ctx };
     let guard = PERSISTENT_TERMS.lock().unwrap();
-    let found = guard.as_ref().and_then(|m| {
-        m.keys()
-            .copied()
-            .find(|&k| mana_rt_eq_exact(k, key) == 1)
-            .map(|k| m[&k])
-    });
-    match found {
-        Some(v) => v,
+    match guard.as_ref().and_then(|map| persistent_term(map, key)) {
+        Some((_, v)) => v,
         None if has_default != 0 => default,
-        None => raise_badarg(ctx),
+        None => raise_badarg(unsafe { &mut *ctx }),
     }
 }
 

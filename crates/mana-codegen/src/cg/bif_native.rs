@@ -466,83 +466,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    pub(crate) fn compile_pt_bif(
+    /// `persistent_term:get/1,2`
+    pub(crate) fn compile_pt_get(
         &self,
         f: FunctionValue<'ctx>,
-        name: &str,
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let quad = || {
-            self.rt_fn("mana_rt_pt_get", || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            })
-        };
-        let call = match (name, argv.len()) {
-            ("put", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_pt_put"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ptput",
-                )
-                .map_err(be)?,
-            ("get", 1) => self
-                .builder
-                .build_call(
-                    quad(),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        self.i64t.const_zero().into(),
-                        self.i64t.const_zero().into(),
-                    ],
-                    "ptget",
-                )
-                .map_err(be)?,
-            ("get", 2) => self
-                .builder
-                .build_call(
-                    quad(),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        self.i64t.const_int(1, false).into(),
-                    ],
-                    "ptget",
-                )
-                .map_err(be)?,
-            ("info", 0) => self
-                .builder
-                .build_call(
-                    self.rt_fn("mana_rt_pt_info", || {
-                        self.i64t
-                            .fn_type(&[BasicMetadataTypeEnum::PointerType(self.ptrt)], false)
-                    }),
-                    &[self.ctx_val().into()],
-                    "ptinfo",
-                )
-                .map_err(be)?,
-            _ => {
-                return Err(format!(
-                    "unsupported BIF persistent_term:{}/{}",
-                    name,
-                    argv.len()
-                ))
-            }
-        };
-        let v = call_result(call)?.into_int_value();
-        self.check_exc(f, v)
+        let zero = self.i64t.const_zero();
+        let default = argv.get(1).copied().unwrap_or(zero);
+        let has_default = self.i64t.const_int((argv.len() == 2) as u64, false);
+        self.call_runtime(f, "mana_rt_pt_get", &[argv[0], default, has_default])
     }
 
     pub(crate) fn compile_unicode_bif(
