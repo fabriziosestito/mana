@@ -29,6 +29,15 @@ defmodule Conf.Bin do
     :erlang.display(<<b::binary, 0, b::binary>>)
     :erlang.display(byte_size(<<1, b::binary, n::32>>))
 
+    # a literal size takes the start of the source
+    :erlang.display(sized("abcdefgh", "xyz"))
+    :erlang.display(sized(:erlang.binary_part("0123456789", 3, 7), "xyz123"))
+    :erlang.display(catcher(fn -> sized("abc", "xyz") end))
+    :erlang.display(catcher(fn -> sized("abcd", "xy") end))
+    :erlang.display(catcher(fn -> sized("abcd", :xyz) end))
+    :erlang.display(mixed(n, "abcdef", 3, "tail"))
+    :erlang.display(catcher(fn -> mixed(n, "abcdef", 7, "tail") end))
+
     # patterns
     <<h::8, rest::binary>> = "hello"
     :erlang.display({h, rest})
@@ -108,6 +117,12 @@ defmodule Conf.Bin do
   defp compute(x), do: x + 0
 
   defp opaque, do: :atom
+
+  defp sized(x, y), do: <<x::binary-size(4), y::binary-size(3)>>
+
+  defp mixed(n, x, size, y) do
+    <<1, x::binary-size(2), n::16, x::binary-size(size), "lit", x::binary-size(0), y::binary>>
+  end
 
   defp parse(<<"MAGIC-", payload::binary>>), do: {:ok, payload}
   defp parse(_), do: :error

@@ -371,6 +371,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     None,
                     SegKind::Int {
                         size: SegSize::Bytes(n),
+                    }
+                    | SegKind::Bin {
+                        size: SegSize::Bytes(n),
                     },
                 ) => const_total += n,
                 _ => {}
