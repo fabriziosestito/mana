@@ -231,20 +231,62 @@ pub extern "C" fn mana_rt_zlib_gunzip(ctx: *mut ProcCtx, data: u64) -> u64 {
     }
     match gunzip_bytes(&input) {
         Some(out) => bytes_to_new_bin(ctx, &out),
-        None => raise_badarg(ctx),
+        None => raise_zlib(ctx, b"data_error"),
     }
 }
 
-pub(crate) fn gunzip_bytes(input: &[u8]) -> Option<Vec<u8>> {
+fn raise_zlib(ctx: &mut ProcCtx, reason: &[u8]) -> u64 {
+    ctx.exc_class = atom_intern(b"error");
+    ctx.exc_reason = atom_intern(reason);
+    EXC_SENTINEL
+}
+
+/// Inflates every member of a gzip file.
+fn gunzip_bytes(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut rest = input;
+    loop {
+        let start = out.len();
+        rest = &rest[gzip_header_len(rest)?..];
+        rest = &rest[inflate_raw(rest, &mut out)?..];
+        let (trailer, next) = rest.split_at_checked(8)?;
+        let mut expected = crc32(&out[start..]).to_le_bytes().to_vec();
+        expected.extend_from_slice(&((out.len() - start) as u32).to_le_bytes());
+        if trailer != expected {
+            return None;
+        }
+        if next.is_empty() {
+            return Some(out);
+        }
+        rest = next;
+    }
+}
+
+/// Appends one deflate stream to `out`. Returns the length of the stream.
+fn inflate_raw(input: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    use miniz_oxide::{inflate::stream, DataFormat, MZFlush, MZStatus};
+    let mut state = stream::InflateState::new_boxed(DataFormat::Raw);
+    let mut chunk = vec![0u8; 32 * 1024];
+    let mut read = 0;
+    loop {
+        let res = stream::inflate(&mut state, &input[read..], &mut chunk, MZFlush::None);
+        read += res.bytes_consumed;
+        out.extend_from_slice(&chunk[..res.bytes_written]);
+        match res.status {
+            Ok(MZStatus::StreamEnd) => return Some(read),
+            Ok(_) if res.bytes_consumed + res.bytes_written > 0 => {}
+            _ => return None,
+        }
+    }
+}
+
+fn gzip_header_len(input: &[u8]) -> Option<usize> {
     if input.len() < 18 || !input.starts_with(&GZIP_DEFLATE) {
         return None;
     }
     let flg = input[3];
     let mut off = 10usize;
     if flg & GZIP_FEXTRA != 0 {
-        if off + 2 > input.len() {
-            return None;
-        }
         let xlen = u16::from_le_bytes([input[off], input[off + 1]]) as usize;
         off += 2 + xlen;
     }
@@ -257,18 +299,7 @@ pub(crate) fn gunzip_bytes(input: &[u8]) -> Option<Vec<u8>> {
     if flg & GZIP_FHCRC != 0 {
         off += 2;
     }
-    if off + 8 > input.len() {
-        return None;
-    }
-    let body = &input[off..input.len() - 8];
-    let out = miniz_oxide::inflate::decompress_to_vec(body).ok()?;
-    let n = input.len();
-    let crc = u32::from_le_bytes([input[n - 8], input[n - 7], input[n - 6], input[n - 5]]);
-    let isize = u32::from_le_bytes([input[n - 4], input[n - 3], input[n - 2], input[n - 1]]);
-    if crc32(&out) != crc || out.len() as u32 != isize {
-        return None;
-    }
-    Some(out)
+    (off <= input.len()).then_some(off)
 }
 
 pub(crate) fn skip_cstr(input: &[u8], mut off: usize) -> Option<usize> {
@@ -311,7 +342,7 @@ pub extern "C" fn mana_rt_zlib_uncompress(ctx: *mut ProcCtx, data: u64, raw: u64
     };
     match res {
         Ok(out) => bytes_to_new_bin(ctx, &out),
-        Err(_) => raise_badarg(ctx),
+        Err(_) => raise_zlib(ctx, b"data_error"),
     }
 }
 
@@ -321,6 +352,8 @@ pub(crate) enum ZStream {
         state: Box<miniz_oxide::inflate::stream::InflateState>,
         window_bits: i32,
         pending: Vec<u8>,
+        /// The end of the stream was read.
+        ended: bool,
     },
     Deflate {
         comp: Box<miniz_oxide::deflate::core::CompressorOxide>,
@@ -416,8 +449,13 @@ pub extern "C" fn mana_rt_zlib_inflate_init(ctx: *mut ProcCtx, z: u64, window_bi
         return raise_badarg(ctx);
     };
     let wb = zlib_window_bits(window_bits);
+    if wb.abs() > 15 {
+        let msg = b"zlib:inflateInit with WindowBits for gzip";
+        mana_rt_unsupported(msg.as_ptr(), msg.len() as u64);
+    }
     let mut s = arc.lock().unwrap();
     *s = ZStream::Inflate {
+        ended: false,
         state: miniz_oxide::inflate::stream::InflateState::new_boxed_with_window_bits(wb),
         window_bits: wb,
         pending: Vec::new(),
@@ -527,42 +565,57 @@ pub extern "C" fn mana_rt_zlib_deflate(ctx: *mut ProcCtx, z: u64, data: u64, flu
 
 #[no_mangle]
 pub extern "C" fn mana_rt_zlib_safe_inflate(ctx: *mut ProcCtx, z: u64, data: u64) -> u64 {
-    use miniz_oxide::{MZFlush, MZStatus};
+    use miniz_oxide::{MZError, MZFlush, MZStatus};
     let ctx = unsafe { &mut *ctx };
     let mut newdata = Vec::new();
     if iolist_flatten(data, &mut newdata).is_err() {
         return raise_badarg(ctx);
     }
     let Some((_, arc)) = zlib_resolve(z) else {
-        return raise_badarg(ctx);
+        return raise_zlib(ctx, b"not_initialized");
     };
     const CHUNK: usize = 16 * 1024;
     let mut s = arc.lock().unwrap();
-    let ZStream::Inflate { state, pending, .. } = &mut *s else {
-        return raise_badarg(ctx);
+    let ZStream::Inflate {
+        state,
+        pending,
+        ended,
+        ..
+    } = &mut *s
+    else {
+        return raise_zlib(ctx, b"not_initialized");
     };
     pending.extend_from_slice(&newdata);
     let mut scratch = vec![0u8; CHUNK];
-    let res = miniz_oxide::inflate::stream::inflate(state, pending, &mut scratch, MZFlush::None);
-    let consumed = res.bytes_consumed;
-    let written = res.bytes_written;
-    pending.drain(..consumed);
-    let done = matches!(res.status, Ok(MZStatus::StreamEnd)) || written < CHUNK;
-    let out = scratch[..written].to_vec();
-    drop(s);
-    let bin = bytes_to_new_bin(ctx, &out);
-    let mut fr = [ctx.roots_head, 1, bin];
-    ctx.roots_head = fr.as_ptr() as u64;
-    let tag = atom_intern(if done { b"finished" } else { b"continue" });
-    let p = alloc_nursery(ctx, 3);
-    unsafe {
-        *p = (2 << 8) | KIND_TUPLE;
-        *p.add(1) = tag;
-        *p.add(2) = fr[2];
+    let mut written = 0;
+    let mut more = false;
+    if *ended {
+        pending.clear();
+    } else {
+        let res =
+            miniz_oxide::inflate::stream::inflate(state, pending, &mut scratch, MZFlush::None);
+        // A buffer error asks for more input.
+        if matches!(res.status, Err(e) if e != MZError::Buf) {
+            return raise_zlib(ctx, b"data_error");
+        }
+        written = res.bytes_written;
+        pending.drain(..res.bytes_consumed);
+        *ended = res.status == Ok(MZStatus::StreamEnd);
+        more = if *ended {
+            !pending.is_empty()
+        } else {
+            written == CHUNK
+        };
     }
-    ctx.roots_head = fr[0];
-    let _ = &mut fr;
-    p as u64
+    drop(s);
+    let mut roots = Roots::new(ctx);
+    let out = roots.push(NIL);
+    if written > 0 {
+        let bin = bytes_to_new_bin(roots.ctx, &scratch[..written]);
+        roots.prepend(out, bin);
+    }
+    let out = roots.get(out);
+    pair_term(roots.ctx, if more { b"continue" } else { b"finished" }, out)
 }
 
 #[no_mangle]
@@ -577,7 +630,9 @@ pub extern "C" fn mana_rt_zlib_reset(ctx: *mut ProcCtx, z: u64) -> u64 {
             state,
             window_bits,
             pending,
+            ended,
         } => {
+            *ended = false;
             state.reset(miniz_oxide::DataFormat::from_window_bits(*window_bits));
             pending.clear();
         }
@@ -595,6 +650,10 @@ pub extern "C" fn mana_rt_zlib_end(ctx: *mut ProcCtx, z: u64) -> u64 {
     let Some((_, arc)) = zlib_resolve(z) else {
         return raise_badarg(ctx);
     };
-    *arc.lock().unwrap() = ZStream::Idle;
-    known().ok
+    let old = std::mem::replace(&mut *arc.lock().unwrap(), ZStream::Idle);
+    match old {
+        ZStream::Inflate { ended: false, .. } => raise_zlib(ctx, b"data_error"),
+        ZStream::Idle => raise_zlib(ctx, b"not_initialized"),
+        _ => known().ok,
+    }
 }

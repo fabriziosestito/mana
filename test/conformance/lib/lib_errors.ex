@@ -5,6 +5,8 @@ defmodule Conf.LibErrors do
   """
 
   def go do
+    zlib()
+    streams()
     encode_unsigned()
     md5()
     connect()
@@ -22,6 +24,76 @@ defmodule Conf.LibErrors do
       end
 
     IO.puts("#{name}: #{result}")
+  end
+
+  defp cut(bin), do: binary_part(bin, 0, byte_size(bin) - 3)
+
+  defp flip(bin) do
+    size = byte_size(bin) - 2
+    <<head::binary-size(^size), byte, rest::binary>> = bin
+    <<head::binary, Bitwise.bxor(byte, 1), rest::binary>>
+  end
+
+  defp zlib do
+    text = "hello hello hello"
+
+    for {name, inflate, data} <- [
+          {"uncompress", &:zlib.uncompress/1, :zlib.compress(text)},
+          {"gunzip", &:zlib.gunzip/1, :zlib.gzip(text)},
+          {"unzip", &:zlib.unzip/1, :zlib.zip(text)}
+        ] do
+      try_it(name <> " ok", fn -> inflate.(data) end)
+      try_it(name <> " garbage", fn -> inflate.("not compressed") end)
+      try_it(name <> " empty", fn -> inflate.("") end)
+      try_it(name <> " cut", fn -> inflate.(cut(data)) end)
+      try_it(name <> " trailing", fn -> inflate.(data <> "trailing") end)
+      try_it(name <> " twice", fn -> inflate.(data <> data) end)
+      try_it(name <> " no iodata", fn -> inflate.(:x) end)
+    end
+
+    try_it("uncompress checksum", fn -> :zlib.uncompress(flip(:zlib.compress(text))) end)
+    try_it("gunzip size", fn -> :zlib.gunzip(flip(:zlib.gzip(text))) end)
+    <<_::binary-size(10), rest::binary>> = :zlib.gzip(text)
+    named = <<31, 139, 8, 8, 0, 0, 0, 0, 0, 3, "name", 0>> <> rest
+    try_it("gunzip name", fn -> :zlib.gunzip(named) end)
+  end
+
+  defp streams do
+    good = :zlib.compress("hello hello hello")
+
+    for {name, data} <- [
+          ok: good,
+          garbage: "not compressed at all",
+          checksum: flip(good),
+          trailing: good <> "tt"
+        ] do
+      z = :zlib.open()
+      :zlib.inflateInit(z)
+      try_it("#{name}", fn -> :zlib.safeInflate(z, data) end)
+      try_it("#{name} again", fn -> :zlib.safeInflate(z, "") end)
+      try_it("#{name} end", fn -> :zlib.inflateEnd(z) end)
+    end
+
+    z = :zlib.open()
+    try_it("not initialized", fn -> :zlib.safeInflate(z, "x") end)
+    try_it("end not initialized", fn -> :zlib.inflateEnd(z) end)
+    :zlib.inflateInit(z)
+    try_it("end too early", fn -> :zlib.inflateEnd(z) end)
+    try_it("reset", fn -> reset(good) end)
+  end
+
+  defp reset(good) do
+    z = :zlib.open()
+    :zlib.inflateInit(z)
+
+    try do
+      :zlib.safeInflate(z, "garbage")
+    rescue
+      _ -> :ok
+    end
+
+    :zlib.inflateReset(z)
+    :zlib.safeInflate(z, good)
   end
 
   defp encode_unsigned do
