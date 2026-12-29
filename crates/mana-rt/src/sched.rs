@@ -456,6 +456,8 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         }
         reclaim_processes(ctx);
         park_if_stw(ctx);
+        // Messages from outside fill the old space without a minor collection.
+        major_collect_if_full(ctx);
         drain_timer_deliveries(ctx);
         drain_port_events(ctx);
         drain_io_wakes(ctx);

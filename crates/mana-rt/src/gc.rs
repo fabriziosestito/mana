@@ -62,10 +62,7 @@ pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 
     let words = words as usize;
     park_if_stw(ctx);
     let promoted = minor_collect(ctx);
-    let g = ctx.global;
-    if g.old_used.load(Ordering::Relaxed) > g.old_limit.load(Ordering::Relaxed) {
-        stw_major(ctx);
-    }
+    major_collect_if_full(ctx);
     let grow_to = if words > ctx.nursery_words {
         usize::max(ctx.nursery_words * 2, words * 2)
     } else if promoted > ctx.nursery_words / 16 {
@@ -321,7 +318,14 @@ pub(crate) fn park_if_stw(ctx: &mut ProcCtx) {
     }
 }
 
-pub(crate) fn stw_major(ctx: &mut ProcCtx) {
+pub(crate) fn major_collect_if_full(ctx: &mut ProcCtx) {
+    let g = ctx.global;
+    if g.old_used.load(Ordering::Relaxed) > g.old_limit.load(Ordering::Relaxed) {
+        stw_major(ctx);
+    }
+}
+
+fn stw_major(ctx: &mut ProcCtx) {
     let g = ctx.global;
     {
         let mut stw = g.stw.lock();

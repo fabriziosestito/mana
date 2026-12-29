@@ -2,7 +2,8 @@
 //! `{mana_port, N}`.
 //!
 //! Two threads for each port do the blocking work. They cannot reach a process,
-//! so they queue events, and a scheduler turns the events into messages.
+//! so they queue events, and a scheduler turns the events into messages. A
+//! reader waits while too much of its output is in the queue.
 
 use super::*;
 use std::io::{Read, Write};
@@ -25,6 +26,7 @@ struct Port {
     output: u64,
     /// The input of the program. None if the port only reads.
     stdin: Option<Sender<Vec<u8>>>,
+    queued: OpenQueue,
     /// The drop stops the reader thread.
     _cancel: UnixStream,
 }
@@ -42,7 +44,71 @@ enum Event {
 
 static PORTS: Mutex<Handles<Port>> = Mutex::new(Handles::new());
 
-static EVENTS: SegQueue<(usize, Event)> = SegQueue::new();
+struct Queued {
+    port: usize,
+    cost: usize,
+    event: Event,
+}
+
+static EVENTS: SegQueue<Queued> = SegQueue::new();
+
+/// The schedulers know of the events in the queue.
+static ANNOUNCED: AtomicBool = AtomicBool::new(false);
+
+/// The bytes that one port can have in the queue.
+const PORT_QUEUE_LIMIT: usize = 256 * 1024;
+
+/// The bytes that a scheduler delivers before it runs a process again.
+const DELIVERY_LIMIT: usize = 256 * 1024;
+
+const EVENT_COST: usize = 1024;
+
+fn queue_event(port: usize, cost: usize, event: Event, notifier: Notifier) {
+    EVENTS.push(Queued { port, cost, event });
+    if !ANNOUNCED.swap(true, Ordering::SeqCst) {
+        notifier.wake_all();
+    }
+}
+
+/// The bytes that a port has in `EVENTS`, or None after it closed.
+struct PortQueue {
+    bytes: Mutex<Option<usize>>,
+    changed: Condvar,
+}
+
+impl PortQueue {
+    /// Waits until the queue has room. Returns false if the port is closed.
+    fn reserve(&self, cost: usize) -> bool {
+        let mut bytes = self.bytes.lock();
+        loop {
+            match &mut *bytes {
+                None => return false,
+                Some(n) if *n < PORT_QUEUE_LIMIT => {
+                    *n += cost;
+                    return true;
+                }
+                Some(_) => self.changed.wait(&mut bytes),
+            }
+        }
+    }
+
+    fn release(&self, cost: usize) {
+        if let Some(n) = &mut *self.bytes.lock() {
+            *n -= cost;
+        }
+        self.changed.notify_one();
+    }
+}
+
+/// The drop lets a waiting reader end.
+struct OpenQueue(std::sync::Arc<PortQueue>);
+
+impl Drop for OpenQueue {
+    fn drop(&mut self) {
+        *self.0.bytes.lock() = None;
+        self.0.changed.notify_one();
+    }
+}
 
 const PORT_TAG: &[u8] = b"mana_port";
 
@@ -277,8 +343,13 @@ pub extern "C" fn mana_rt_open_port(ctx: *mut ProcCtx, name: u64, options: u64) 
     let Ok((cancel, cancelled)) = UnixStream::pair() else {
         return raise_reason(ctx, atom_intern(b"emfile"));
     };
+    let queued = std::sync::Arc::new(PortQueue {
+        bytes: Mutex::new(Some(0)),
+        changed: Condvar::new(),
+    });
     let mut reader = Reader {
         port: 0,
+        queued: queued.clone(),
         line: o.line,
         buffer: Vec::new(),
         eof: o.eof,
@@ -318,6 +389,7 @@ pub extern "C" fn mana_rt_open_port(ctx: *mut ProcCtx, name: u64, options: u64) 
         input: 0,
         output: 0,
         stdin: writes.then_some(sender),
+        queued: OpenQueue(queued),
         _cancel: cancel,
     });
     reader.port = id;
@@ -373,15 +445,14 @@ fn write_chunks(
     }
     for chunk in chunks {
         if stdin.write_all(&chunk).is_err() {
-            EVENTS.push((port, Event::Closed(b"epipe")));
-            notifier.wake_all();
-            return;
+            return queue_event(port, 0, Event::Closed(b"epipe"), notifier);
         }
     }
 }
 
 struct Reader {
     port: usize,
+    queued: std::sync::Arc<PortQueue>,
     line: Option<usize>,
     /// The start of a line.
     buffer: Vec<u8>,
@@ -394,8 +465,14 @@ struct Reader {
 
 impl Reader {
     fn push(&self, event: Event) {
-        EVENTS.push((self.port, event));
-        self.notifier.wake_all();
+        let bytes = match &event {
+            Event::Data(bytes) | Event::Line(_, bytes) => bytes.len(),
+            _ => 0,
+        };
+        let cost = EVENT_COST + bytes;
+        if self.queued.reserve(cost) {
+            queue_event(self.port, cost, event, self.notifier);
+        }
     }
 
     fn run(mut self, child: Result<Child, i32>, out: Option<ChildStdout>) {
@@ -480,18 +557,31 @@ impl Reader {
 }
 
 pub(crate) fn drain_port_events(ctx: &mut ProcCtx) {
-    if EVENTS.is_empty() {
-        return;
-    }
     // Two schedulers must not reorder the messages of one port.
     static ORDER: Mutex<()> = Mutex::new(());
-    let _order = ORDER.lock();
-    while let Some((id, event)) = EVENTS.pop() {
-        port_event(ctx, id, event);
+    while !EVENTS.is_empty() {
+        // The holder looks at the queue again after it unlocks.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let Some(order) = ORDER.try_lock() else {
+            return;
+        };
+        ANNOUNCED.store(false, Ordering::SeqCst);
+        let mut delivered = 0;
+        while let Some(queued) = EVENTS.pop() {
+            port_event(ctx, queued.port, queued.cost, queued.event);
+            delivered += queued.cost;
+            if delivered >= DELIVERY_LIMIT {
+                // Do not sleep on the rest.
+                wake_sched(ctx.global, ctx.sched_id);
+                return;
+            }
+        }
+        drop(order);
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 }
 
-fn port_event(ctx: &mut ProcCtx, id: usize, event: Event) {
+fn port_event(ctx: &mut ProcCtx, id: usize, cost: usize, event: Event) {
     let (owner, binary) = {
         let mut ports = PORTS.lock();
         let Some(port) = ports.get_mut(id) else {
@@ -500,6 +590,7 @@ fn port_event(ctx: &mut ProcCtx, id: usize, event: Event) {
         if let Event::Data(bytes) | Event::Line(_, bytes) | Event::ExitStatus(_, bytes) = &event {
             port.input += bytes.len() as u64;
         }
+        port.queued.0.release(cost);
         (port.owner, port.binary)
     };
     let data = |ctx: &mut ProcCtx, bytes: &[u8]| match binary {
