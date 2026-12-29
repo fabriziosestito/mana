@@ -70,6 +70,7 @@
 //!   helpers.
 //! * `sched.rs` holds `ProcCtx`, processes, and schedulers. `gc.rs` holds
 //!   minor and major collection and the always-on heap checks.
+//!   `overflow.rs` reports the overflow of a process stack.
 //!   `gc_verify.rs` holds the `MANA_GC_VERIFY` heap walk. `promoted.rs`
 //!   holds promotion and the types of the terms that can leave a scheduler.
 //! * `signals.rs` holds links, monitors, and exit signals. `proc.rs` holds
@@ -118,6 +119,7 @@ mod handles;
 mod io;
 mod maps;
 mod native;
+mod overflow;
 mod proc;
 mod promoted;
 mod re;
@@ -141,6 +143,7 @@ pub(crate) use gc_verify::*;
 pub(crate) use handles::*;
 pub(crate) use io::*;
 pub(crate) use maps::*;
+pub(crate) use overflow::*;
 pub(crate) use proc::*;
 pub(crate) use promoted::*;
 pub(crate) use reactor::*;

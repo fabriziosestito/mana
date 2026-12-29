@@ -59,7 +59,7 @@ fn spawn_process(
         global,
         Process::new(
             home,
-            make_coroutine(global, home, new_stack()),
+            make_coroutine(global, home, new_stack(STACK_BYTES)),
             Some(closure),
         ),
     );

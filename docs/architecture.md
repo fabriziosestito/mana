@@ -185,5 +185,5 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
 - Stacktraces are not built (`TODO(stacktraces)`).
 - ETS supports part of the match spec language and part of the functions of `ets` (`TODO(ets)`).
-- Process stacks have a fixed size (`TODO(stacks)`).
+- Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
 - There is no distribution.

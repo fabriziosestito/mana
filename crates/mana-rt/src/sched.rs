@@ -1,5 +1,7 @@
 use super::*;
 
+use corosensei::stack::Stack;
+
 pub(crate) struct OldSpace {
     pub(crate) chunks: Vec<Chunk>,
 }
@@ -44,6 +46,8 @@ pub(crate) type ProcCoro = Coroutine<(), (), u64, DefaultStack>;
 pub(crate) struct Process {
     pub(crate) home: usize,
     pub(crate) coro: Option<ProcCoro>,
+    /// The lowest address of the stack, where its guard page starts.
+    pub(crate) stack_guard: usize,
     pub(crate) yielder: *const Yielder<(), ()>,
     pub(crate) saved_roots: u64,
     pub(crate) saved_exc_class: u64,
@@ -69,10 +73,15 @@ pub(crate) struct Process {
 }
 
 impl Process {
-    pub(crate) fn new(home: usize, coro: ProcCoro, pending_closure: Option<Promoted>) -> Process {
+    pub(crate) fn new(
+        home: usize,
+        (coro, stack_guard): (ProcCoro, usize),
+        pending_closure: Option<Promoted>,
+    ) -> Process {
         Process {
             home,
             coro: Some(coro),
+            stack_guard,
             yielder: std::ptr::null(),
             saved_roots: 0,
             saved_exc_class: 0,
@@ -359,16 +368,25 @@ fn reclaim_processes(ctx: &mut ProcCtx) {
     }
 }
 
-pub(crate) fn new_stack() -> DefaultStack {
-    DefaultStack::new(STACK_BYTES).expect("stack allocation failed")
+pub(crate) fn new_stack(bytes: usize) -> DefaultStack {
+    DefaultStack::new(bytes).expect("stack allocation failed")
+}
+
+/// Returns a coroutine and the lowest address of its stack.
+fn coroutine_with_stack(
+    stack: DefaultStack,
+    body: impl FnOnce(&Yielder<(), ()>, ()) -> u64 + 'static,
+) -> (ProcCoro, usize) {
+    let guard = stack.limit().get();
+    (Coroutine::with_stack(stack, body), guard)
 }
 
 pub(crate) fn make_coroutine(
     global: &'static Global,
     home: usize,
     stack: DefaultStack,
-) -> ProcCoro {
-    Coroutine::with_stack(stack, move |yielder, _| {
+) -> (ProcCoro, usize) {
+    coroutine_with_stack(stack, move |yielder, _| {
         let ctx = global.scheds[home].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
         let ctx_ref = unsafe { &mut *ctx };
         cur_proc(ctx_ref).yielder = yielder as *const _;
@@ -391,10 +409,10 @@ pub(crate) fn make_coroutine(
 #[no_mangle]
 pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcCtx) -> u64) -> u64 {
     let global = unsafe { (*ctx).global };
+    install_overflow_handler();
 
     {
-        let stack = DefaultStack::new(ROOT_STACK_BYTES).expect("stack allocation failed");
-        let coro = Coroutine::with_stack(stack, move |yielder, _| {
+        let coro = coroutine_with_stack(new_stack(ROOT_STACK_BYTES), move |yielder, _| {
             let ctx = global.scheds[0].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
             let ctx_ref = unsafe { &mut *ctx };
             cur_proc(ctx_ref).yielder = yielder as *const _;
@@ -423,6 +441,7 @@ pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcC
 
 pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64>) {
     let global = ctx.global;
+    install_signal_stack();
     loop {
         if global.shutdown.load(Ordering::Acquire) {
             return;
@@ -475,12 +494,15 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         ctx.current_cell = (cell as *const ProcessCell) as usize;
 
         let mut coro = p.coro.take().unwrap();
-        match coro.resume(()) {
+        enter_stack(p.stack_guard, pid);
+        let resumed = coro.resume(());
+        leave_stack();
+        match resumed {
             CoroutineResult::Yield(()) => {
                 if p.hibernating {
                     // As in `process_death`, without an unwind.
                     unsafe { coro.force_reset() };
-                    coro = make_coroutine(global, p.home, coro.into_stack());
+                    (coro, p.stack_guard) = make_coroutine(global, p.home, coro.into_stack());
                     ctx.roots_head = 0;
                 }
                 p.coro = Some(coro);

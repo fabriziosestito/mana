@@ -69,6 +69,19 @@ defmodule ConformanceTest do
     |> String.trim_trailing()
   end
 
+  # BEAM has no counterpart, so this test states the expected output.
+  test "a stack overflow ends the program with a message" do
+    out_dir = Path.join(System.tmp_dir!(), "mana_stack_overflow")
+    Mix.Task.rerun("mana.compile", ["--entry", "StackOverflow.main/0", "--out", out_dir])
+    app = Path.join(out_dir, "app")
+
+    for pid <- 0..2, schedulers <- [1, 2] do
+      env = [{"OVERFLOW_PID", "#{pid}"}, {"MANA_SCHEDULERS", "#{schedulers}"}]
+      result = System.cmd(app, [], env: env, stderr_to_stdout: true)
+      assert result == {"before\nmana: stack overflow in process <0.#{pid}.0>\n", 70}
+    end
+  end
+
   # Release-style boot gate: `mix mana.compile --app` on the scaffolded
   # Phoenix app. The SAME generated Mana.AppBoot module boots the app on
   # both runtimes (the native binary and a plain `elixir -pa`, with no Mix
