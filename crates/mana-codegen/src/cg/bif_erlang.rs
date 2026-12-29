@@ -258,10 +258,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("binary_to_float", 1) | ("list_to_float", 1) => {
+                let helper = if name == "binary_to_float" {
+                    "mana_rt_binary_to_float"
+                } else {
+                    "mana_rt_list_to_float"
+                };
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_parse_float"),
+                        self.rt_pt_i64(helper),
                         &[self.ctx_val().into(), argv[0].into()],
                         "pf",
                     )

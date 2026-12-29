@@ -602,40 +602,55 @@ pub extern "C" fn mana_rt_float_to_binary(
     }
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_parse_float(ctx: *mut ProcCtx, t: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let bytes: Vec<u8> = if bin_parts(t).is_some() {
-        bin_bytes(ctx, t).to_vec()
-    } else {
-        let mut out = Vec::new();
-        let mut cur = t;
-        loop {
-            if cur == NIL {
-                break;
-            }
-            if cur & TAG_MASK != TAG_CONS {
-                return raise_badarg(ctx);
-            }
-            let p = (cur & !TAG_MASK) as *const u64;
-            let h = unsafe { *p };
-            if h & TAG_MASK != TAG_SMALL {
-                return raise_badarg(ctx);
-            }
-            out.push((h as i64 >> 3) as u8);
-            cur = unsafe { *p.add(1) };
-        }
-        out
-    };
-    let s = match std::str::from_utf8(&bytes) {
-        Ok(s) => s,
-        Err(_) => return raise_badarg(ctx),
-    };
-    if !s.contains('.') {
-        return raise_badarg(ctx);
+/// `[+-]Digits.Digits[e[+-]Digits]`, and nothing else that Rust parses.
+fn parse_float(text: &[u8]) -> Option<f64> {
+    fn digits(s: &[u8]) -> Option<&[u8]> {
+        let n = s.iter().take_while(|b| b.is_ascii_digit()).count();
+        (n > 0).then(|| &s[n..])
     }
-    match s.parse::<f64>() {
-        Ok(f) if f.is_finite() => box_float(ctx, f),
+    fn unsigned(s: &[u8]) -> &[u8] {
+        match s {
+            [b'+' | b'-', rest @ ..] => rest,
+            _ => s,
+        }
+    }
+    let rest = digits(unsigned(text))?.strip_prefix(b".")?;
+    match digits(rest)? {
+        [] => {}
+        [b'e' | b'E', exp @ ..] if digits(unsigned(exp))?.is_empty() => {}
+        _ => return None,
+    }
+    let f: f64 = std::str::from_utf8(text).ok()?.parse().ok()?;
+    f.is_finite().then_some(f)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_binary_to_float(ctx: *mut ProcCtx, t: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let parsed = bin_parts(t).and_then(|_| parse_float(bin_bytes(ctx, t)));
+    match parsed {
+        Some(f) => box_float(ctx, f),
+        None => raise_badarg(ctx),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_list_to_float(ctx: *mut ProcCtx, t: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut text = Vec::new();
+    let mut cur = t;
+    while cur & TAG_MASK == TAG_CONS {
+        let p = (cur & !TAG_MASK) as *const u64;
+        let h = unsafe { *p };
+        let byte = u8::try_from(h as i64 >> 3).ok();
+        let Some(byte) = byte.filter(|_| h & TAG_MASK == TAG_SMALL) else {
+            return raise_badarg(ctx);
+        };
+        text.push(byte);
+        cur = unsafe { *p.add(1) };
+    }
+    match parse_float(&text) {
+        Some(f) if cur == NIL => box_float(ctx, f),
         _ => raise_badarg(ctx),
     }
 }

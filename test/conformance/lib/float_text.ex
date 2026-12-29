@@ -10,6 +10,7 @@ defmodule Conf.FloatText do
     math()
     decode()
     options()
+    syntax()
     random(400, 12345)
   end
 
@@ -126,6 +127,24 @@ defmodule Conf.FloatText do
     show(fn -> :erlang.float_to_list(1.5) end)
     show(fn -> :erlang.float_to_list(id(1), [:short]) end)
     show(fn -> :erlang.float_to_binary(id(:a)) end)
+  end
+
+  defp syntax do
+    texts =
+      ~w(1.5 .5 1. +1.5 -1.5 1.5e3 1.5E3 1.5e 1.5e+ 1.5e+3 1.5e-3 1e3 1.0e400 -1.0e400 1.0e-400 1_0.5 -.5 +-1.5) ++
+        ~w(1.5e3.0 inf nan infinity 0x1.8p1 -0.0 1.5f 00001.50000 1.5e0000000000003 1 . e) ++
+        ["", " 1.5", "1.5 ", "1.5\n", "123456789012345678901234567890.123456789012345678901234567890"]
+
+    for text <- texts do
+      show(fn -> {text, :erlang.binary_to_float(text)} end)
+      show(fn -> {text, :erlang.list_to_float(String.to_charlist(text))} end)
+    end
+
+    show(fn -> :erlang.list_to_float([?1, ?., id(?5 + 256)]) end)
+    show(fn -> :erlang.list_to_float([?1, ?., ?5 | id(:x)]) end)
+    show(fn -> :erlang.list_to_float([?1, ?., ?5, id(-1)]) end)
+    show(fn -> :erlang.list_to_float(id("1.5")) end)
+    show(fn -> :erlang.binary_to_float(id(~c"1.5")) end)
   end
 
   # Floats from a fixed sequence of bit patterns, of which half have a small
