@@ -78,6 +78,11 @@ pub(crate) fn raise_map_err(ctx: &mut ProcCtx, tag_is_badmap: bool, culprit: u64
     raise_pair(ctx, atom_by_name(tag), culprit)
 }
 
+#[no_mangle]
+pub extern "C" fn mana_rt_raise_badmap(ctx: *mut ProcCtx, culprit: u64) -> u64 {
+    raise_map_err(unsafe { &mut *ctx }, true, culprit)
+}
+
 /// Raises the error `{Tag, Culprit}`.
 pub(crate) fn raise_pair(ctx: &mut ProcCtx, tag: u64, culprit: u64) -> u64 {
     let p = mana_rt_alloc_eternal(ctx, 3, 0);

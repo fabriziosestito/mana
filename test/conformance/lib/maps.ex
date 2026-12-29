@@ -24,6 +24,8 @@ defmodule Conf.Maps do
     :erlang.display(:maps.get(:missing, m, :fallback))
     :erlang.display(:maps.find(:a, m))
     :erlang.display(:maps.find(:nope, m))
+    :erlang.display(catch_error(fn -> :maps.find(:a, k(:not_a_map)) end))
+    :erlang.display(catch_error(fn -> map_size(k(:not_a_map)) end))
     :erlang.display(:maps.is_key(:c, m))
     :erlang.display(:maps.is_key(:z, m))
     dump(:maps.put(:d, 4, m))
@@ -153,5 +155,11 @@ defmodule Conf.Maps do
     v = :maps.get(key, m2)
     m3 = if rem(n, 5) == 0, do: :maps.remove(rem(n + 3, 16), m2), else: m2
     churn(n - 1, m3, acc + :erlang.hd(v))
+  end
+
+  defp catch_error(f) do
+    f.()
+  catch
+    :error, reason -> reason
   end
 end

@@ -143,6 +143,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .into_int_value())
             }
             ("find", 2) => {
+                self.guard_map(f, argv[1])?;
                 let call = self
                     .builder
                     .build_call(
@@ -537,11 +538,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    pub(crate) fn map_size_of(
-        &self,
-        f: FunctionValue<'ctx>,
-        m: IntValue<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
+    /// Raises `{badmap, M}` when `m` is not a map.
+    fn guard_map(&self, f: FunctionValue<'ctx>, m: IntValue<'ctx>) -> CgResult<()> {
         let is_map = self.kind_test(f, m, |s, header| {
             let k = s
                 .builder
@@ -556,7 +554,33 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 )
                 .map_err(be)
         })?;
-        self.guard_badarg(f, is_map)?;
+        let bad = self.ctx.append_basic_block(f, "badmap");
+        let cont = self.ctx.append_basic_block(f, "ok");
+        self.builder
+            .build_conditional_branch(is_map, cont, bad)
+            .map_err(be)?;
+        self.builder.position_at_end(bad);
+        self.builder
+            .build_call(
+                self.rt_pt_i64("mana_rt_raise_badmap"),
+                &[self.ctx_val().into(), m.into()],
+                "",
+            )
+            .map_err(be)?;
+        let target = self.unwind_target(f)?;
+        self.builder
+            .build_unconditional_branch(target)
+            .map_err(be)?;
+        self.builder.position_at_end(cont);
+        Ok(())
+    }
+
+    pub(crate) fn map_size_of(
+        &self,
+        f: FunctionValue<'ctx>,
+        m: IntValue<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        self.guard_map(f, m)?;
         let p = self
             .builder
             .build_int_to_ptr(m, self.ptrt, "ms.p")
