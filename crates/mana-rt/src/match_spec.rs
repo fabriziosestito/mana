@@ -265,24 +265,67 @@ pub(crate) fn keeps_key(spec: u64, keypos: usize) -> Option<bool> {
             return Some(true);
         }
         let key = |t: u64| tuple_elems(t)?.get(keypos - 1).copied();
-        let new = match tuple_elems(result) {
-            Some(&[new]) => key(new),
-            _ => None,
+        let (new, literal) = match tuple_elems(result) {
+            Some(&[new]) => (key(new), false),
+            _ => (
+                option_pair(result).and_then(const_value).and_then(key),
+                true,
+            ),
         };
         let (Some(old), Some(new)) = (key(head), new) else {
             return Some(false);
         };
-        let new = match option_pair(new) {
-            Some((b"const", literal)) => literal,
-            _ if tuple_elems(new).is_some() => return Some(false),
-            _ => new,
-        };
-        let known = match_var(old).is_some() || is_ground(old);
-        Some(known && mana_rt_eq_exact(old, new) == 1)
+        let small = ((keypos as u64) << 3) | TAG_SMALL;
+        let element = !literal
+            && tuple_elems(new) == Some(&[atom_intern(b"element"), small, atom_intern(b"$_")]);
+        Some(element || builds_match(old, new, literal))
     };
     let clauses = list_elems(spec)?;
     let all: Option<Vec<bool>> = clauses.into_iter().map(keeps).collect();
     Some(all?.iter().all(|&keeps| keeps))
+}
+
+fn const_value(pair: (&[u8], u64)) -> Option<u64> {
+    (pair.0 == b"const").then_some(pair.1)
+}
+
+/// Whether the expression gives the term that the pattern matched. In a
+/// `literal`, a tuple and a variable stand for themselves. A map pattern does
+/// not tell the other pairs of the map.
+fn builds_match(pat: u64, expr: u64, literal: bool) -> bool {
+    if expr & TAG_MASK == TAG_CONS {
+        if pat & TAG_MASK != TAG_CONS {
+            return false;
+        }
+        let cell = |t: u64| unsafe {
+            let p = (t & !TAG_MASK) as *const u64;
+            (*p, *p.add(1))
+        };
+        let ((h, t), (eh, et)) = (cell(pat), cell(expr));
+        return builds_match(h, eh, literal) && builds_match(t, et, literal);
+    }
+    if let Some(elems) = tuple_elems(expr) {
+        if let (false, Some(value)) = (literal, option_pair(expr).and_then(const_value)) {
+            return builds_match(pat, value, true);
+        }
+        let fields = match elems {
+            _ if literal => Some(elems),
+            &[inner] => tuple_elems(inner),
+            _ => None,
+        };
+        return match (tuple_elems(pat), fields) {
+            (Some(pats), Some(fields)) => {
+                pats.len() == fields.len()
+                    && (pats.iter().zip(fields)).all(|(&p, &e)| builds_match(p, e, literal))
+            }
+            _ => false,
+        };
+    }
+    if expr & TAG_MASK == TAG_ATOM {
+        let special = matches!(atom_bytes(expr), b"_" | b"$_" | b"$$");
+        return pat == expr && !special && !(literal && match_var(expr).is_some());
+    }
+    map_parts(expr).is_none() && mana_rt_eq_exact(pat, expr) == 1
 }
 
 fn parse_expr(roots: &mut Roots, t: u64, vars: &[i64]) -> Result<Expr, ()> {
