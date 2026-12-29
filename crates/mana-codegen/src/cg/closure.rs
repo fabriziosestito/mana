@@ -556,7 +556,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let saved_frame = self.cur_frame.get();
             let saved_slots = self.var_slots.borrow().clone();
             let saved_next = self.next_slot.get();
-            let saved_cap = self.slot_cap.get();
+            let saved_alloca = self.frame_alloca.get();
             let saved_peak = self.peak_slot.get();
             let saved_memset = self.frame_memset.get();
             let saved_len_store = self.frame_len_store.get();
@@ -583,7 +583,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.cur_frame.set(saved_frame);
             *self.var_slots.borrow_mut() = saved_slots;
             self.next_slot.set(saved_next);
-            self.slot_cap.set(saved_cap);
+            self.frame_alloca.set(saved_alloca);
             self.peak_slot.set(saved_peak);
             self.frame_memset.set(saved_memset);
             self.frame_len_store.set(saved_len_store);

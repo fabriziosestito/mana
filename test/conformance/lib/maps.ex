@@ -9,6 +9,40 @@ defmodule Conf.Maps do
   maps display fine as they are.
   """
 
+  # The values and the elements stay in slots of the frame until the last one
+  # is there.
+  defp many_allocations(u) do
+    map = %{
+      id: String.upcase(u),
+      a: %{},
+      b: %{},
+      c: [u],
+      d: {u},
+      e: [%{f: String.upcase(u)}, %{g: [u | u]}, %{h: {[u], {u, %{}}}}],
+      i: "i" <> u,
+      j: String.duplicate(u, 2),
+      k: fn -> u end,
+      l: %{},
+      m: [[u], [u, String.upcase(u)]],
+      n: %{}
+    }
+
+    dump(Map.delete(map, :k))
+    :erlang.display(map.k.())
+    dump(%{map | id: [u], a: {u}, b: String.upcase(u), c: %{}, d: [u, u], k: {}, l: {u, [u]}})
+    dump(Map.delete(%{String.upcase(u) => {u}, [u] => [u], {u} => %{}, %{} => {u, u}}, :none))
+
+    :erlang.display(
+      {String.upcase(u), [u], {u}, String.duplicate(u, 2), [u, [u], {u}], {[u], [u]}, "x" <> u,
+       [{u}, {u}, {u, [String.upcase(u)]}], String.upcase(u), {u, {u, {u, [u]}}}}
+    )
+
+    :erlang.display(
+      <<String.upcase(u)::binary, String.duplicate(u, 2)::binary, String.upcase(u)::binary,
+        String.duplicate(u, 3)::binary, String.upcase(u)::binary>>
+    )
+  end
+
   def go do
     m = %{b: 2, a: 1, c: 3}
     dump(m)
@@ -18,6 +52,8 @@ defmodule Conf.Maps do
 
     # Duplicate keys in a literal: the last one wins.
     :erlang.display(%{k(:a) => 1, k(:a) => 2})
+
+    many_allocations("user")
 
     # BIF pack
     :erlang.display(:maps.get(:b, m))

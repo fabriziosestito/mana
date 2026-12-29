@@ -21,28 +21,15 @@ fn map_key_may_gc(key: &Expr) -> bool {
     !matches!(key, Expr::Var(_) | Expr::Lit(_)) && !is_static_term(key)
 }
 
-pub(crate) fn pattern_spill_sites(p: &Pattern) -> usize {
-    let own = pattern_may_gc(p) as usize;
-    own + match p {
-        Pattern::Alias(_, inner) => pattern_spill_sites(inner),
-        Pattern::Tuple(ps) => ps.iter().map(pattern_spill_sites).sum(),
-        Pattern::Cons(h, t) => pattern_spill_sites(h) + pattern_spill_sites(t),
-        Pattern::Map(pairs) => pairs.iter().map(|(_, s)| pattern_spill_sites(s)).sum(),
-        _ => 0,
-    }
-}
-
-pub(crate) fn frame_prepass(e: &Expr, vars: &mut BTreeSet<String>, nodes: &mut usize) {
+/// Collects the variables of a function body. Each one has its own slot in the
+/// frame.
+fn frame_vars(e: &Expr, vars: &mut BTreeSet<String>) {
     match e {
         Expr::Var(_) | Expr::Lit(_) | Expr::FunRef { .. } | Expr::Fun(_) => {}
-        Expr::Tuple(items) | Expr::Values(items) => {
-            *nodes += items.len();
-            items.iter().for_each(|i| frame_prepass(i, vars, nodes))
-        }
+        Expr::Tuple(items) | Expr::Values(items) => items.iter().for_each(|i| frame_vars(i, vars)),
         Expr::Cons(h, t) => {
-            *nodes += 2;
-            frame_prepass(h, vars, nodes);
-            frame_prepass(t, vars, nodes);
+            frame_vars(h, vars);
+            frame_vars(t, vars);
         }
         Expr::Let {
             vars: vs,
@@ -50,43 +37,32 @@ pub(crate) fn frame_prepass(e: &Expr, vars: &mut BTreeSet<String>, nodes: &mut u
             body,
         } => {
             vars.extend(vs.iter().cloned());
-            frame_prepass(arg, vars, nodes);
-            frame_prepass(body, vars, nodes);
+            frame_vars(arg, vars);
+            frame_vars(body, vars);
         }
         Expr::LetRec { body, .. } => {
-            *nodes += 1;
-            frame_prepass(body, vars, nodes);
+            frame_vars(body, vars);
         }
-        Expr::Apply { args, .. } => {
-            *nodes += args.len();
-            args.iter().for_each(|a| frame_prepass(a, vars, nodes))
-        }
+        Expr::Apply { args, .. } => args.iter().for_each(|a| frame_vars(a, vars)),
         Expr::CallDyn { module, name, args } => {
-            *nodes += args.len() + 2;
-            frame_prepass(module, vars, nodes);
-            frame_prepass(name, vars, nodes);
-            args.iter().for_each(|a| frame_prepass(a, vars, nodes));
+            frame_vars(module, vars);
+            frame_vars(name, vars);
+            args.iter().for_each(|a| frame_vars(a, vars));
         }
         Expr::Call { args, .. } | Expr::PrimOp { args, .. } => {
-            *nodes += args.len();
-            args.iter().for_each(|a| frame_prepass(a, vars, nodes))
+            args.iter().for_each(|a| frame_vars(a, vars))
         }
         Expr::Case { arg, clauses } => {
-            *nodes += match arg.as_ref() {
-                Expr::Values(es) => es.len(),
-                _ => 1,
-            };
-            frame_prepass(arg, vars, nodes);
+            frame_vars(arg, vars);
             for c in clauses {
                 let mut pvars = Vec::new();
                 c.patterns.iter().for_each(|p| pattern_vars(p, &mut pvars));
                 vars.extend(pvars);
                 for p in &c.patterns {
-                    *nodes += pattern_spill_sites(p);
-                    p.for_each_expr(&mut |x| frame_prepass(x, vars, nodes));
+                    p.for_each_expr(&mut |x| frame_vars(x, vars));
                 }
-                frame_prepass(&c.guard, vars, nodes);
-                frame_prepass(&c.body, vars, nodes);
+                frame_vars(&c.guard, vars);
+                frame_vars(&c.body, vars);
             }
         }
         Expr::Try {
@@ -98,31 +74,28 @@ pub(crate) fn frame_prepass(e: &Expr, vars: &mut BTreeSet<String>, nodes: &mut u
         } => {
             vars.extend(vs.iter().cloned());
             vars.extend(evars.iter().cloned());
-            frame_prepass(arg, vars, nodes);
-            frame_prepass(body, vars, nodes);
-            frame_prepass(handler, vars, nodes);
+            frame_vars(arg, vars);
+            frame_vars(body, vars);
+            frame_vars(handler, vars);
         }
         Expr::Binary(segs) => {
             for s in segs {
-                frame_prepass(&s.value, vars, nodes);
-                s.spec
-                    .exprs()
-                    .into_iter()
-                    .for_each(|x| frame_prepass(x, vars, nodes));
+                frame_vars(&s.value, vars);
+                s.spec.exprs().into_iter().for_each(|x| frame_vars(x, vars));
             }
         }
         Expr::Map { pairs, update } => {
             for (k, _, v) in pairs {
-                frame_prepass(k, vars, nodes);
-                frame_prepass(v, vars, nodes);
+                frame_vars(k, vars);
+                frame_vars(v, vars);
             }
             if let Some(u) = update {
-                frame_prepass(u, vars, nodes);
+                frame_vars(u, vars);
             }
         }
         Expr::Do(a, b) => {
-            frame_prepass(a, vars, nodes);
-            frame_prepass(b, vars, nodes);
+            frame_vars(a, vars);
+            frame_vars(b, vars);
         }
     }
 }
@@ -135,6 +108,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         letrec_sibs: &[FunName],
     ) -> CgResult<()> {
         self.var_slots.borrow_mut().clear();
+        self.frame_alloca.set(None);
         self.frame_memset.set(None);
         self.frame_len_store.set(None);
         self.frame_skip.set(0);
@@ -145,10 +119,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
 
         let mut vars: BTreeSet<String> = var_names.iter().cloned().collect();
-        let mut nodes = 0usize;
-        frame_prepass(body, &mut vars, &mut nodes);
+        frame_vars(body, &mut vars);
         let nvars = vars.len() as u64;
-        let cap = nvars + nodes as u64 + 8;
 
         let skip;
         {
@@ -168,15 +140,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
         }
         self.next_slot.set(nvars);
-        self.slot_cap.set(cap);
         self.peak_slot.set(nvars);
         self.frame_skip.set(skip);
 
-        let frame_ty = self.i64t.array_type((cap + 2) as u32);
+        // The number of slots is known only after the body. `patch_frame` writes
+        // it into the alloca, the length, and the memset.
+        let unknown = self.i64t.const_int(1, false);
         let frame = self
             .builder
-            .build_alloca(frame_ty, "gc.frame")
+            .build_array_alloca(self.i64t, unknown, "gc.frame")
             .map_err(be)?;
+        self.frame_alloca.set(frame.as_instruction());
         let ctx = self.ctx_val();
         let prev = self.mem_load(ctx, CTX_ROOTS, MemKind::Ctx)?;
         self.mem_store(frame, 0, prev, MemKind::Frame)?;
@@ -185,10 +159,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 .build_in_bounds_gep(self.i64t, frame, &[self.i64t.const_int(1, false)], "len")
                 .map_err(be)?
         };
-        let len_store = self
-            .builder
-            .build_store(len_slot, self.i64t.const_int(cap, false))
-            .map_err(be)?;
+        let len_store = self.builder.build_store(len_slot, unknown).map_err(be)?;
         let _ = len_store.set_metadata(self.tbaa_frame, self.tbaa_kind);
         self.frame_len_store.set(Some(len_store));
         let slots = unsafe {
@@ -203,12 +174,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         };
         let ms = self
             .builder
-            .build_memset(
-                slots,
-                8,
-                self.ctx.i8_type().const_zero(),
-                self.i64t.const_int((cap - skip) * 8, false),
-            )
+            .build_memset(slots, 8, self.ctx.i8_type().const_zero(), unknown)
             .map_err(be)?;
         self.frame_memset.set(ms.as_instruction());
         let frame_int = self
@@ -222,6 +188,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
     pub(crate) fn patch_frame(&self) {
         let peak = self.peak_slot.get();
+        if let Some(alloca) = self.frame_alloca.take() {
+            let ok = alloca.set_operand(0, self.i64t.const_int(peak + 2, false));
+            debug_assert!(ok, "frame size operand patch failed");
+        }
         if let Some(ls) = self.frame_len_store.take() {
             let ok = ls.set_operand(0, self.i64t.const_int(peak, false));
             debug_assert!(ok, "frame len store operand patch failed");
@@ -286,7 +256,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
     pub(crate) fn alloc_temp(&self) -> u64 {
         let n = self.next_slot.get();
-        assert!(n < self.slot_cap.get(), "frame slot capacity exceeded");
         self.next_slot.set(n + 1);
         if n + 1 > self.peak_slot.get() {
             self.peak_slot.set(n + 1);
