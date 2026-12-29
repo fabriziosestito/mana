@@ -92,6 +92,7 @@ pub(crate) fn file_nif(module: &str, name: &str) -> Option<&'static str> {
 pub(crate) fn runtime_bif(name: &str, arity: usize) -> Option<&'static str> {
     Some(match (name, arity) {
         ("iolist_to_iovec", 1) => "mana_rt_iolist_to_iovec",
+        ("md5", 1) => "mana_rt_md5",
         ("localtime", 0) => "mana_rt_localtime",
         ("universaltime", 0) => "mana_rt_universaltime",
         ("posixtime_to_universaltime", 1) => "mana_rt_posixtime_to_universaltime",
@@ -361,6 +362,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("nif_error", &[1, 2]),
             ("halt", &[0, 1, 2]),
             ("iolist_to_iovec", &[1]),
+            ("md5", &[1]),
             ("localtime", &[0]),
             ("universaltime", &[0]),
             ("posixtime_to_universaltime", &[1]),

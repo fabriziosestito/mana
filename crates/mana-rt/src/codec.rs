@@ -8,6 +8,7 @@ pub(crate) fn crypto_bin_arg(t: u64) -> Result<Vec<u8>, ()> {
 pub(crate) fn crypto_hash(alg: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     use sha1::Digest;
     match alg {
+        b"md5" => Some(md5::Md5::digest(data).to_vec()),
         b"sha" => Some(sha1::Sha1::digest(data).to_vec()),
         b"sha224" => Some(sha2::Sha224::digest(data).to_vec()),
         b"sha256" => Some(sha2::Sha256::digest(data).to_vec()),
@@ -27,6 +28,7 @@ pub(crate) fn crypto_hmac(alg: &[u8], key: &[u8], data: &[u8]) -> Option<Vec<u8>
         }};
     }
     match alg {
+        b"md5" => mac!(md5::Md5),
         b"sha" => mac!(sha1::Sha1),
         b"sha224" => mac!(sha2::Sha224),
         b"sha256" => mac!(sha2::Sha256),
@@ -158,6 +160,16 @@ pub extern "C" fn mana_rt_crypto(
             }
         }
         _ => raise_badarg(ctx),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_md5(ctx: *mut ProcCtx, data: u64) -> u64 {
+    use md5::Digest;
+    let ctx = unsafe { &mut *ctx };
+    match crypto_bin_arg(data) {
+        Ok(data) => bytes_to_new_bin(ctx, &md5::Md5::digest(data)),
+        Err(()) => raise_badarg(ctx),
     }
 }
 

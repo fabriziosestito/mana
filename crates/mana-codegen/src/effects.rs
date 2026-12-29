@@ -157,6 +157,7 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("raise", 3)
             | ("halt", 1 | 2)
             | ("iolist_to_iovec", 1)
+            | ("md5", 1)
             | ("posixtime_to_universaltime", 1)
             | ("universaltime_to_posixtime", 1)
             | ("universaltime_to_localtime", 1)

@@ -6,6 +6,7 @@ defmodule Conf.LibErrors do
 
   def go do
     encode_unsigned()
+    md5()
     connect()
   end
 
@@ -33,6 +34,13 @@ defmodule Conf.LibErrors do
     try_it("endian", fn -> :binary.decode_unsigned("a", :middle) end)
     n = 3 ** 500
     IO.inspect(:binary.decode_unsigned(:binary.encode_unsigned(n)) == n)
+  end
+
+  defp md5 do
+    IO.inspect(Base.encode16(:erlang.md5("abc")))
+    IO.inspect(:erlang.md5(["a", ?b, ["c"]]) == :crypto.hash(:md5, "abc"))
+    IO.inspect(Base.encode16(:crypto.mac(:hmac, :md5, "key", "data")))
+    try_it("md5", fn -> :erlang.md5(:x) end)
   end
 
   defp connect do
