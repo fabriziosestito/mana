@@ -92,6 +92,28 @@ defmodule Conf.Links do
     after
       50 -> :erlang.display(:unlink_survived)
     end
+
+    # Short-lived processes race with the link and the monitor. Every round gets
+    # its signals, and a process that spawns with a link never reports noproc.
+    :erlang.process_flag(:trap_exit, true)
+    :erlang.display({:bad_reasons, short_lived(1000, 0)})
+  end
+
+  defp short_lived(0, bad), do: bad
+
+  defp short_lived(n, bad) do
+    linked = :erlang.spawn_link(fn -> :ok end)
+    r1 = receive do: ({:EXIT, ^linked, r} -> r)
+    {pid, ref} = :erlang.spawn_monitor(fn -> :ok end)
+    r2 = receive do: ({:DOWN, ^ref, :process, ^pid, r} -> r)
+
+    late = :erlang.spawn(fn -> :ok end)
+    late_ref = :erlang.monitor(:process, late)
+    :erlang.link(late)
+    receive do: ({:DOWN, ^late_ref, :process, ^late, _} -> :ok)
+    receive do: ({:EXIT, ^late, _} -> :ok)
+
+    short_lived(n - 1, if(r1 == :normal and r2 == :normal, do: bad, else: bad + 1))
   end
 
   defp waiter do
