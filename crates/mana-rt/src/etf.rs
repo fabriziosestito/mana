@@ -203,10 +203,18 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
                 d.u16()? as usize
             };
             let name = d.take(n)?;
-            if safe && !atom_exists(name) {
+            let name: String = if tag == 118 || tag == 119 {
+                std::str::from_utf8(name).map_err(|_| ())?.to_owned()
+            } else {
+                name.iter().map(|&b| b as char).collect()
+            };
+            if name.chars().count() > ATOM_MAX_CHARS {
                 return Err(());
             }
-            Ok(atom_intern(name))
+            if safe && !atom_exists(name.as_bytes()) {
+                return Err(());
+            }
+            Ok(atom_intern(name.as_bytes()))
         }
         NIL_EXT => Ok(NIL),
         STRING_EXT => {

@@ -157,6 +157,8 @@ pub(crate) fn in_my_nursery(ctx: &ProcCtx, addr: u64) -> bool {
     addr >= start && addr < start + (ctx.nursery_words as u64) * 8
 }
 
+pub(crate) const ATOM_MAX_CHARS: usize = 255;
+
 pub(crate) fn atom_exists(name: &[u8]) -> bool {
     atom_table_lock().read().unwrap().contains_key(name)
 }

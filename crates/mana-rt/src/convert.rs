@@ -233,36 +233,58 @@ fn atom_encoding(t: u64) -> Option<AtomEncoding> {
     }
 }
 
+/// The atom with the given characters, where `None` is not a character. The
+/// limit applies before the characters after it are looked at.
+fn atom_from_chars(
+    ctx: &mut ProcCtx,
+    chars: impl Iterator<Item = Option<char>>,
+    existing: bool,
+) -> u64 {
+    let mut name = String::new();
+    for (i, c) in chars.enumerate() {
+        if i == ATOM_MAX_CHARS {
+            if existing {
+                return raise_badarg(ctx);
+            }
+            ctx.exc_class = atom_error();
+            ctx.exc_reason = atom_intern(b"system_limit");
+            return EXC_SENTINEL;
+        }
+        let Some(c) = c else {
+            return raise_badarg(ctx);
+        };
+        name.push(c);
+    }
+    if !existing {
+        return atom_intern(name.as_bytes());
+    }
+    match atom_lookup(name.as_bytes()) {
+        Some(a) => a,
+        None => raise_badarg(ctx),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_list_to_atom(ctx: *mut ProcCtx, l: u64, existing: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let mut bytes = Vec::new();
     let mut cur = l;
-    while cur != NIL {
+    let chars = std::iter::from_fn(|| {
+        if cur == NIL {
+            return None;
+        }
         if cur & TAG_MASK != TAG_CONS {
-            return raise_badarg(ctx);
+            return Some(None);
         }
         let p = (cur & !TAG_MASK) as *const u64;
         let h = unsafe { *p };
-        if h & TAG_MASK != TAG_SMALL {
-            return raise_badarg(ctx);
-        }
-        let cp = h as i64 >> 3;
-        let Some(c) = u32::try_from(cp).ok().and_then(char::from_u32) else {
-            return raise_badarg(ctx);
-        };
-        let mut buf = [0u8; 4];
-        bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
         cur = unsafe { *p.add(1) };
-    }
-    if existing != 0 {
-        match atom_lookup(&bytes) {
-            Some(a) => a,
-            None => raise_badarg(ctx),
-        }
-    } else {
-        atom_intern(&bytes)
-    }
+        let cp = u32::try_from(h as i64 >> 3).ok();
+        Some(
+            cp.filter(|_| h & TAG_MASK == TAG_SMALL)
+                .and_then(char::from_u32),
+        )
+    });
+    atom_from_chars(ctx, chars, existing != 0)
 }
 
 #[no_mangle]
@@ -277,21 +299,18 @@ pub extern "C" fn mana_rt_binary_to_atom(
         return raise_badarg(ctx);
     };
     let bytes = unsafe { std::slice::from_raw_parts(p, n) };
-    let name = match atom_encoding(encoding) {
-        Some(AtomEncoding::Utf8) => std::str::from_utf8(bytes).ok().map(str::to_owned),
-        Some(AtomEncoding::Latin1) => Some(bytes.iter().map(|&b| b as char).collect()),
-        None => None,
-    };
-    let Some(name) = name else {
-        return raise_badarg(ctx);
-    };
-    let bytes = name.as_bytes();
-    if existing != 0 {
-        match atom_lookup(bytes) {
-            Some(a) => a,
-            None => raise_badarg(ctx),
+    match atom_encoding(encoding) {
+        Some(AtomEncoding::Utf8) => {
+            let mut chunks = bytes.utf8_chunks();
+            let chars = chunks.by_ref().flat_map(|c| {
+                let bad = (!c.invalid().is_empty()).then_some(None);
+                c.valid().chars().map(Some).chain(bad)
+            });
+            atom_from_chars(ctx, chars, existing != 0)
         }
-    } else {
-        atom_intern(bytes)
+        Some(AtomEncoding::Latin1) => {
+            atom_from_chars(ctx, bytes.iter().map(|&b| Some(b as char)), existing != 0)
+        }
+        None => raise_badarg(ctx),
     }
 }
