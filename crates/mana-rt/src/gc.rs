@@ -329,10 +329,23 @@ pub(crate) fn park_if_stw(ctx: &mut ProcCtx) {
     }
 }
 
+/// Only a major collection frees the old space and the retired blocks.
+fn is_full(g: &Global) -> bool {
+    g.old_used.load(Ordering::Relaxed) + retired_words() > g.old_limit.load(Ordering::Relaxed)
+}
+
 pub(crate) fn major_collect_if_full(ctx: &mut ProcCtx) {
-    let g = ctx.global;
-    if g.old_used.load(Ordering::Relaxed) > g.old_limit.load(Ordering::Relaxed) {
+    if is_full(ctx.global) {
         stw_major(ctx);
+    }
+}
+
+/// Makes the process yield soon if a collection is due. A loop that replaces
+/// the rows of a table does not allocate from the nursery, so without this call
+/// it collects only at the end of its time slice.
+pub(crate) fn yield_if_full(ctx: &mut ProcCtx) {
+    if is_full(ctx.global) {
+        ctx.reductions = ctx.reductions.min(0);
     }
 }
 
@@ -346,6 +359,11 @@ fn stw_major(ctx: &mut ProcCtx) {
             return;
         }
         stw.collecting = true;
+    }
+    // The other schedulers still run while this one sorts the blocks.
+    let mut suspects = Suspects::take();
+    {
+        let mut stw = g.stw.lock();
         g.stw_flag.store(true, Ordering::Release);
         for id in 0..g.n_scheds {
             if id != ctx.sched_id {
@@ -357,16 +375,19 @@ fn stw_major(ctx: &mut ProcCtx) {
         }
     }
 
-    major_collect_stw(ctx);
+    major_collect_stw(ctx, &mut suspects);
+    let garbage = suspects.split();
 
     let mut stw = g.stw.lock();
     stw.collecting = false;
     g.stw_flag.store(false, Ordering::Release);
     stw.gen += 1;
     g.stw_cv.notify_all();
+    drop(stw);
+    garbage.free(g.gc_poison);
 }
 
-pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
+fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
     let g = ctx.global;
     let used_before = g.old_used.load(Ordering::Relaxed);
 
@@ -408,13 +429,14 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
                 let len = *frame.add(1) as usize;
                 for i in 0..len {
                     let s = frame.add(2 + i);
-                    *s = forward_major(*s, from, &mut top, &mut worklist);
+                    *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
                 }
                 frame = *frame as *mut u64;
             }
-            octx.exc_class = forward_major(octx.exc_class, from, &mut top, &mut worklist);
+            octx.exc_class = forward_major(octx.exc_class, from, &mut top, &mut worklist, suspects);
             octx.error_site = None;
-            octx.exc_reason = forward_major(octx.exc_reason, from, &mut top, &mut worklist);
+            octx.exc_reason =
+                forward_major(octx.exc_reason, from, &mut top, &mut worklist, suspects);
         }
         {
             let tab = g.procs.read();
@@ -423,16 +445,16 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
                 let p = proc_mut(cell);
                 if !running.contains(&id) {
                     walk_proc_roots(p, |s| {
-                        *s = forward_major(*s, from, &mut top, &mut worklist);
+                        *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
                     });
                 } else {
                     walk_proc_shared_roots(p, |s| {
-                        *s = forward_major(*s, from, &mut top, &mut worklist);
+                        *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
                     });
                 }
                 drain_ingress(p);
                 for m in p.private.iter_mut() {
-                    *m = forward_major(*m, from, &mut top, &mut worklist);
+                    *m = forward_major(*m, from, &mut top, &mut worklist, suspects);
                 }
             }
         }
@@ -440,7 +462,7 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
             let eternal = g.eternal.lock();
             for (pa, is_cons) in eternal.iter() {
                 scan_fields(*pa as *mut u64, *is_cons, &mut |s| {
-                    *s = forward_major(*s, from, &mut top, &mut worklist);
+                    *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
                 });
             }
         }
@@ -448,7 +470,7 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
             let is_cons = t & TAG_MASK == TAG_CONS;
             let p = (t & !TAG_MASK) as *mut u64;
             scan_fields(p, is_cons, &mut |s| {
-                *s = forward_major(*s, from, &mut top, &mut worklist);
+                *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
             });
         }
         for chunk in old.chunks.iter() {
@@ -459,6 +481,8 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
         }
     }
 
+    suspects.mark_pinned(g);
+
     let live = (top as usize - to_space as usize) / 8;
     old.chunks = vec![Chunk {
         start: to_space,
@@ -467,16 +491,19 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
         words: to_words,
     }];
     g.old_used.store(live, Ordering::Relaxed);
-    g.old_limit
-        .store(usize::max(4 * live, OLD_LIMIT_INIT), Ordering::Relaxed);
+    g.old_limit.store(
+        usize::max(4 * (live + suspects.words_in_use), OLD_LIMIT_INIT),
+        Ordering::Relaxed,
+    );
     if g.gc_verify {
-        verify_after_major(g, &old);
+        verify_after_major(g, &old, suspects);
     }
     if g.gc_log {
         eprintln!(
-            "mana: major gc, {} -> {} live words (limit {})",
+            "mana: major gc, {} -> {} live words, {} retired words in use (limit {})",
             used_before,
             live,
+            suspects.words_in_use,
             g.old_limit.load(Ordering::Relaxed)
         );
     }
@@ -487,6 +514,7 @@ pub(crate) unsafe fn forward_major(
     from: &[(usize, usize)],
     top: &mut *mut u64,
     worklist: &mut Vec<u64>,
+    suspects: &mut Suspects,
 ) -> u64 {
     if t == 0 {
         return 0;
@@ -503,6 +531,7 @@ pub(crate) unsafe fn forward_major(
         TAG_CONS => unsafe {
             let p = (t & !TAG_MASK) as *mut u64;
             let Some(end) = from_end(p as u64) else {
+                suspects.mark(p as u64);
                 return t;
             };
             if p.add(2) > end as *mut u64 {
@@ -528,6 +557,7 @@ pub(crate) unsafe fn forward_major(
         TAG_BOXED => unsafe {
             let p = t as *mut u64;
             let Some(end) = from_end(p as u64) else {
+                suspects.mark(p as u64);
                 return t;
             };
             if *p & TAG_MASK == TAG_FORWARD {

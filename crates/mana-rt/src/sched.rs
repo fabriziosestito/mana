@@ -159,7 +159,7 @@ pub(crate) struct Watcher {
     /// The registered name that the watcher monitored.
     pub(crate) name: Option<u64>,
     /// The first element of the message.
-    pub(crate) tag: Eternal,
+    pub(crate) tag: Block,
 }
 
 pub(crate) struct Monitoring {
@@ -197,6 +197,8 @@ pub(crate) struct SchedShared {
     /// The value of `Global::epoch` when the scheduler last held no reference
     /// to a process, or `IDLE_EPOCH` while it sleeps.
     pub(crate) epoch: AtomicU64,
+    /// The epoch of the oldest `Pin` of the scheduler, or `NO_PIN`.
+    pub(crate) pin: AtomicU64,
     pub(crate) cv: Condvar,
     pub(crate) cv_m: Mutex<bool>,
     pub(crate) ctx_addr: AtomicUsize,
@@ -298,6 +300,7 @@ pub extern "C" fn mana_rt_init() -> *mut ProcCtx {
                 queue_requests: SegQueue::new(),
                 counters: Counters::default(),
                 epoch: AtomicU64::new(0),
+                pin: AtomicU64::new(NO_PIN),
                 cv: Condvar::new(),
                 cv_m: Mutex::new(false),
                 ctx_addr: AtomicUsize::new(0),
@@ -373,7 +376,7 @@ impl Notifier {
     }
 
     /// A scheduler moves the message to the process at its next safepoint.
-    pub(crate) fn deliver(self, pid: usize, msg: Eternal) {
+    pub(crate) fn deliver(self, pid: usize, msg: Block) {
         TIMER_DELIVERIES.push((pid, msg));
         self.wake_all();
     }

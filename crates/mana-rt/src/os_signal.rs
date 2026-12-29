@@ -3,7 +3,6 @@
 
 use super::*;
 use std::sync::atomic::AtomicI32;
-use std::sync::OnceLock;
 
 const SIGNALS: &[(&[u8], libc::c_int)] = &[
     (b"sighup", libc::SIGHUP),
@@ -90,7 +89,6 @@ pub(crate) fn install_signal_handlers(notifier: Notifier) {
 }
 
 fn deliver(notifier: Notifier, signal: libc::c_int) {
-    static MESSAGES: [OnceLock<Eternal>; 64] = [const { OnceLock::new() }; 64];
     let Some((name, _)) = SIGNALS.iter().find(|(_, s)| *s == signal) else {
         return;
     };
@@ -99,15 +97,12 @@ fn deliver(notifier: Notifier, signal: libc::c_int) {
     let pid = names.as_ref().and_then(|names| names.get(&server).copied());
     drop(names);
     if let Some(pid) = pid {
-        let msg = MESSAGES[signal as usize].get_or_init(|| {
-            let msg = [
-                (2 << 8) | KIND_TUPLE,
-                atom_intern(b"notify"),
-                atom_intern(name),
-            ];
-            eternal_deep_copy(msg.as_ptr() as u64)
-        });
-        return notifier.deliver(pid, *msg);
+        let msg = [
+            (2 << 8) | KIND_TUPLE,
+            atom_intern(b"notify"),
+            atom_intern(name),
+        ];
+        return notifier.deliver(pid, Block::copy(msg.as_ptr() as u64));
     }
     // The program has no `erl_signal_server`. This is what its first handler,
     // `erl_signal_handler`, does.

@@ -4,13 +4,11 @@
 //! `.app` files with `set_env(mana, app_specs, Binary)`, and this module reads
 //! them when the program asks for an application.
 
-use std::collections::BTreeMap;
-
 use super::*;
 use crate::etf::{etf_decode, EtfDec};
 
 /// The values by `{App, Key}`.
-static APP_ENV: Mutex<BTreeMap<Key, Eternal>> = Mutex::new(BTreeMap::new());
+static APP_ENV: Mutex<TermMap> = Mutex::new(TermMap::new());
 
 #[no_mangle]
 pub extern "C" fn mana_rt_app_set_env(ctx: *mut ProcCtx, app: u64, key: u64, val: u64) -> u64 {
@@ -20,35 +18,31 @@ pub extern "C" fn mana_rt_app_set_env(ctx: *mut ProcCtx, app: u64, key: u64, val
         me.origin.app.store(val, Ordering::Relaxed);
         return known().ok;
     }
-    put_env(app, key, eternal_deep_copy(val), true);
+    put_env(app, key, val, true);
+    yield_if_full(unsafe { &mut *ctx });
     known().ok
 }
 
 /// Without `replace`, a value that is there stays.
-fn put_env(app: u64, key: u64, val: Eternal, replace: bool) {
+fn put_env(app: u64, key: u64, val: u64, replace: bool) {
     let pair = [(2 << 8) | KIND_TUPLE, app, key];
     let pair = pair.as_ptr() as u64;
     let mut env = APP_ENV.lock();
-    match env.get_mut(&Key::exact(pair)) {
-        Some(slot) if replace => *slot = val,
+    match env.get_mut(pair) {
+        Some(old) if replace => *old = Block::copy(val),
         Some(_) => {}
-        None => {
-            let key = eternal_deep_copy(pair).term();
-            env.insert(Key::exact(key), val);
-        }
+        None => env.insert(pair, Block::copy(val)),
     }
 }
 
 fn delete_env(app: u64, key: u64) {
     let pair = [(2 << 8) | KIND_TUPLE, app, key];
-    APP_ENV.lock().remove(&Key::exact(pair.as_ptr() as u64));
+    APP_ENV.lock().remove(pair.as_ptr() as u64);
 }
 
 fn env_value(app: u64, key: u64) -> Option<u64> {
     let pair = [(2 << 8) | KIND_TUPLE, app, key];
-    let env = APP_ENV.lock();
-    let value = env.get(&Key::exact(pair.as_ptr() as u64));
-    value.map(|v| v.term())
+    APP_ENV.lock().get(pair.as_ptr() as u64)
 }
 
 #[no_mangle]
@@ -69,8 +63,10 @@ pub extern "C" fn mana_rt_app_get_env(
 #[no_mangle]
 pub extern "C" fn mana_rt_app_unset_env(ctx: *mut ProcCtx, app: u64, key: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let app = stable(app);
-    let key = stable(key);
+    let app_copy = stable(app);
+    let app = app_copy.term();
+    let key_copy = stable(key);
+    let key = key_copy.term();
     // The first use of the applications completes the environment.
     with_apps(ctx, |_| ());
     delete_env(app, key);
@@ -117,14 +113,14 @@ fn env_pairs(app: u64) -> Vec<(u64, u64)> {
     let env = APP_ENV.lock();
     let pairs = env
         .iter()
-        .filter_map(|(key, value)| match tuple_elems(key.term) {
-            Some(&[a, key]) if a == app => Some((key, value.term())),
+        .filter_map(|(key, value)| match tuple_elems(key) {
+            Some(&[a, key]) if a == app => Some((key, value)),
             _ => None,
         });
     pairs.collect()
 }
 
-/// `[{Key, Value}]` for terms that never move.
+/// `[{Key, Value}]`
 fn env_list(ctx: &mut ProcCtx, app: u64) -> Promoted {
     let pairs: Vec<Promoted> = env_pairs(app)
         .into_iter()
@@ -136,7 +132,8 @@ fn env_list(ctx: &mut ProcCtx, app: u64) -> Promoted {
 #[no_mangle]
 pub extern "C" fn mana_rt_app_get_all_env(ctx: *mut ProcCtx, app: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let app = stable(app);
+    let app_copy = stable(app);
+    let app = app_copy.term();
     with_apps(ctx, |_| ());
     env_list(ctx, app).term()
 }
@@ -193,7 +190,7 @@ struct App {
 }
 
 impl App {
-    /// `props` never moves.
+    /// The application keeps pointers into `props`, which must never be freed.
     fn new(name: u64, props: &[u64]) -> App {
         let value = |(key, default): &(&[u8], Default)| {
             let mut pairs = props.iter().filter_map(|&t| option_pair(t));
@@ -226,7 +223,7 @@ impl App {
     fn set_default_env(&self, replace: bool) {
         for pair in self.list(b"env") {
             if let Some(&[key, value]) = tuple_elems(pair) {
-                put_env(self.name, key, eternal_deep_copy(value), replace);
+                put_env(self.name, key, value, replace);
             }
         }
     }
@@ -276,10 +273,10 @@ impl Apps {
 /// lock.
 static APPS: Mutex<Option<Apps>> = Mutex::new(None);
 
-/// A copy that a collection does not move. The first use of the applications
-/// can collect, and the caller can pass any term as a name.
-fn stable(t: u64) -> u64 {
-    eternal_deep_copy(t).term()
+/// The first use of the applications can collect, and the caller can pass any
+/// term as a name. The caller holds the copy while it uses the term.
+fn stable(t: u64) -> Block {
+    Block::copy(t)
 }
 
 fn with_apps<T>(ctx: &mut ProcCtx, f: impl FnOnce(&mut Apps) -> T) -> T {
@@ -305,8 +302,8 @@ fn read_specs(ctx: &mut ProcCtx) -> Apps {
         pos: 1,
     };
     let specs = etf_decode(ctx, &mut dec, false).expect("the boot module has valid data");
-    let specs = eternal_deep_copy(specs);
-    for spec in list_elems(specs.term()).unwrap_or_default() {
+    let specs = Block::copy(specs).leak();
+    for spec in list_elems(specs).unwrap_or_default() {
         let Some(&[name, started, callback, dir, props]) = tuple_elems(spec) else {
             continue;
         };
@@ -324,7 +321,7 @@ fn read_specs(ctx: &mut ProcCtx) -> Apps {
     apps
 }
 
-/// The directory of an application, a binary that never moves.
+/// The directory of an application, a binary that is never freed.
 pub(crate) fn app_dir(ctx: &mut ProcCtx, app: u64) -> Option<u64> {
     with_apps(ctx, |apps| apps.find(app)?.dir)
 }
@@ -395,7 +392,7 @@ pub extern "C" fn mana_rt_app_load(ctx: *mut ProcCtx, app: u64) -> u64 {
     }
     let spec = match tuple_elems(app) {
         Some(&[tag, name, props]) if tag == atom_intern(b"application") && is_atom(name) => {
-            list_elems(props).map(|_| (name, eternal_deep_copy(props)))
+            list_elems(props).map(|_| (name, Block::copy(props).leak()))
         }
         _ => None,
     };
@@ -408,7 +405,7 @@ pub extern "C" fn mana_rt_app_load(ctx: *mut ProcCtx, app: u64) -> u64 {
         if apps.loaded(name).is_some() {
             return Err(Failure::State(b"already_loaded", name));
         }
-        let app = App::new(name, &list_elems(props.term()).unwrap_or_default());
+        let app = App::new(name, &list_elems(props).unwrap_or_default());
         apps.all.retain(|app| app.name != name);
         apps.all.push(app);
         apps.load(name).map(|_| ())
@@ -419,7 +416,8 @@ pub extern "C" fn mana_rt_app_load(ctx: *mut ProcCtx, app: u64) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_app_unload(ctx: *mut ProcCtx, name: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let name = stable(name);
+    let name_copy = stable(name);
+    let name = name_copy.term();
     let result = with_apps(ctx, |apps| {
         let Some(app) = apps.loaded(name) else {
             return Err(Failure::State(b"not_loaded", name));
@@ -491,7 +489,8 @@ pub extern "C" fn mana_rt_app_get_application0(ctx: *mut ProcCtx) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_app_get_application(ctx: *mut ProcCtx, of: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let of = stable(of);
+    let of_copy = stable(of);
+    let of = of_copy.term();
     let app = if let Some(pid) = pid_id(of) {
         proc_ref(ctx.global, pid).and_then(|cell| app_of(unsafe { &*cell.0.get() }))
     } else {
@@ -515,7 +514,8 @@ fn ok_or_undefined(ctx: &mut ProcCtx, value: Option<u64>) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_app_get_key(ctx: *mut ProcCtx, name: u64, key: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let name = stable(name);
+    let name_copy = stable(name);
+    let name = name_copy.term();
     let key = if is_atom(key) { atom_bytes(key) } else { b"" };
     let value = with_apps(ctx, |apps| apps.loaded(name)?.value(key));
     if value.is_some() && key == b"env" {
@@ -536,7 +536,8 @@ pub extern "C" fn mana_rt_app_get_key1(ctx: *mut ProcCtx, key: u64) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_app_get_all_key(ctx: *mut ProcCtx, name: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let name = stable(name);
+    let name_copy = stable(name);
+    let name = name_copy.term();
     let values = with_apps(ctx, |apps| Some(apps.loaded(name)?.values.clone()));
     let Some(values) = values else {
         return known().undefined;
@@ -641,7 +642,8 @@ pub extern "C" fn mana_rt_app_start(ctx: *mut ProcCtx, name: u64) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_app_start2(ctx: *mut ProcCtx, name: u64, kind: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let name = stable(name);
+    let name_copy = stable(name);
+    let name = name_copy.term();
     let result = check_start_type(kind).and_then(|()| start(ctx, name));
     outcome(ctx, result)
 }
@@ -654,7 +656,8 @@ pub extern "C" fn mana_rt_app_ensure_started(ctx: *mut ProcCtx, name: u64) -> u6
 #[no_mangle]
 pub extern "C" fn mana_rt_app_ensure_started2(ctx: *mut ProcCtx, name: u64, kind: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let name = stable(name);
+    let name_copy = stable(name);
+    let name = name_copy.term();
     let result = match check_start_type(kind).and_then(|()| start(ctx, name)) {
         Err(Failure::State(b"already_started", _)) => Ok(()),
         result => result,
@@ -720,11 +723,12 @@ pub extern "C" fn mana_rt_app_ensure_all_started3(
     for name in names {
         if let Err((app, failure)) = ensure_tree(ctx, name, &mut started) {
             let reason = failure.reason(ctx);
-            let reason = eternal_deep_copy(reason.term()).into();
+            // A stop can collect.
+            let kept = Block::copy(reason.term());
             for &name in started.iter().rev() {
                 let _ = stop(ctx, name);
             }
-            let reason = shared_tuple(ctx, &[Promoted::immediate(app), reason]);
+            let reason = shared_tuple(ctx, &[Promoted::immediate(app), Promoted::from(&kept)]);
             return error(ctx, reason).term();
         }
     }
@@ -750,7 +754,8 @@ fn stop(ctx: &mut ProcCtx, name: u64) -> Result<(), Failure> {
 #[no_mangle]
 pub extern "C" fn mana_rt_app_stop(ctx: *mut ProcCtx, name: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let name = stable(name);
+    let name_copy = stable(name);
+    let name = name_copy.term();
     let result = stop(ctx, name);
     outcome(ctx, result)
 }

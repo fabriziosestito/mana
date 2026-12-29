@@ -402,12 +402,7 @@ pub extern "C" fn mana_rt_system_flag(ctx: *mut ProcCtx, flag: u64, _value: u64)
 #[no_mangle]
 pub extern "C" fn mana_rt_pt_info(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let count = PERSISTENT_TERMS
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|m| m.len() as u64)
-        .unwrap_or(0);
+    let count = PERSISTENT_TERMS.lock().len() as u64;
     let t = alloc_nursery(ctx, 5);
     unsafe {
         *t = (2 << 8) | KIND_MAP;
@@ -646,12 +641,10 @@ pub extern "C" fn mana_rt_convert_time_unit(ctx: *mut ProcCtx, t: u64, from: u64
     in_time_unit(ctx, nanos, to)
 }
 
-// TODO(timer-gc): GC integration for the timer heap.
-
 pub(crate) struct TimerEntry {
     pub(crate) dest_pid: Option<usize>,
     pub(crate) dest_name: Option<u64>,
-    pub(crate) msg: Eternal,
+    pub(crate) msg: Block,
 }
 
 pub(crate) struct Timers {
@@ -667,7 +660,7 @@ pub(crate) static TIMERS: std::sync::Mutex<Option<Timers>> = std::sync::Mutex::n
 
 pub(crate) static TIMER_CV: std::sync::Condvar = std::sync::Condvar::new();
 
-pub(crate) static TIMER_DELIVERIES: SegQueue<(usize, Eternal)> = SegQueue::new();
+pub(crate) static TIMER_DELIVERIES: SegQueue<(usize, Block)> = SegQueue::new();
 
 pub(crate) fn drain_timer_deliveries(ctx: &mut ProcCtx) {
     if TIMER_DELIVERIES.is_empty() {
@@ -677,7 +670,7 @@ pub(crate) fn drain_timer_deliveries(ctx: &mut ProcCtx) {
     static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _order = ORDER.lock().unwrap();
     while let Some((id, msg)) = TIMER_DELIVERIES.pop() {
-        push_and_wake(ctx, id, msg.into());
+        push_and_wake(ctx, id, Promoted::from(&msg));
     }
 }
 
@@ -801,9 +794,9 @@ pub extern "C" fn mana_rt_send_after(
             *p.add(2) = r;
             *p.add(3) = roots.get(msg);
         }
-        eternal_deep_copy(p as u64)
+        Block::copy(p as u64)
     } else {
-        eternal_deep_copy(msg)
+        Block::copy(msg)
     };
     let mut guard = TIMERS.lock().unwrap();
     let t = guard.get_or_insert_with(|| Timers {

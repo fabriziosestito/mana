@@ -58,6 +58,11 @@
 //!   schedulers park at safepoints (the scheduler loop, the allocation slow
 //!   path). The requester evacuates all nurseries, then compacts the old
 //!   space.
+//! * The rows of ets, the persistent terms and the other terms in runtime tables
+//!   are **blocks** outside both spaces (`blocks.rs`). They do not move, and a
+//!   lookup returns a pointer into one. When a block leaves its table, it is
+//!   retired, and a major collection frees it if no root reaches it. A pointer
+//!   into a block must be a root like any other term.
 //!
 //! A process is a corosensei coroutine **pinned to its home scheduler**.
 //! Only the home thread touches the coroutine, the cursor, and the saved
@@ -73,6 +78,7 @@
 //!   `overflow.rs` reports the overflow of a process stack.
 //!   `gc_verify.rs` holds the `MANA_GC_VERIFY` heap walk. `promoted.rs`
 //!   holds promotion and the types of the terms that can leave a scheduler.
+//!   `blocks.rs` holds the terms that belong to a table and not to a process.
 //! * `signals.rs` holds links, monitors, and exit signals. `proc.rs` holds
 //!   the spawn, send, and receive primops, the process dictionary, and the
 //!   name registry. `process_info.rs` holds what a program can ask about a
@@ -115,6 +121,7 @@ mod apply;
 mod arith;
 mod atomics;
 mod binary;
+mod blocks;
 mod codec;
 mod compare;
 mod convert;
@@ -155,6 +162,7 @@ pub(crate) use apply::*;
 pub(crate) use arith::*;
 pub(crate) use atomics::info_map;
 pub(crate) use binary::*;
+pub(crate) use blocks::*;
 pub(crate) use compare::*;
 pub(crate) use convert::*;
 pub(crate) use entry::*;

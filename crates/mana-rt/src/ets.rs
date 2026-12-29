@@ -1,77 +1,53 @@
-//! TODO(ets): GC of replaced values.
-
+use std::collections::btree_map::{Entry, OccupiedEntry, VacantEntry};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
 use super::*;
 
-pub(crate) static PERSISTENT_TERMS: std::sync::Mutex<Option<std::collections::HashMap<u64, u64>>> =
-    std::sync::Mutex::new(None);
+pub(crate) static PERSISTENT_TERMS: Mutex<TermMap> = Mutex::new(TermMap::new());
 
-/// The key and the value of the persistent term with a key equal to `key`.
-fn persistent_term(map: &std::collections::HashMap<u64, u64>, key: u64) -> Option<(u64, u64)> {
-    map.iter()
-        .map(|(&k, &v)| (k, v))
-        .find(|&(k, _)| mana_rt_eq_exact(k, key) == 1)
-}
-
-fn put_persistent_term(key: u64, val: u64, replace: bool) -> bool {
-    let mut guard = PERSISTENT_TERMS.lock().unwrap();
-    let map = guard.get_or_insert_with(Default::default);
-    let old = persistent_term(map, key);
-    if old.is_some_and(|(_, v)| mana_rt_eq_exact(v, val) == 1) {
-        return true;
+fn put_persistent_term(ctx: &mut ProcCtx, key: u64, val: u64, replace: bool) -> bool {
+    let mut terms = PERSISTENT_TERMS.lock();
+    match terms.get_mut(key) {
+        Some(old) if mana_rt_eq_exact(old.term(), val) == 1 => return true,
+        Some(_) if !replace => return false,
+        Some(old) => *old = Block::copy(val),
+        None => terms.insert(key, Block::copy(val)),
     }
-    if old.is_some() && !replace {
-        return false;
-    }
-    let key = old.map_or_else(|| eternal_deep_copy(key).term(), |(k, _)| k);
-    map.insert(key, eternal_deep_copy(val).term());
+    yield_if_full(ctx);
     true
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_pt_put(_ctx: *mut ProcCtx, key: u64, val: u64) -> u64 {
-    put_persistent_term(key, val, true);
+pub extern "C" fn mana_rt_pt_put(ctx: *mut ProcCtx, key: u64, val: u64) -> u64 {
+    put_persistent_term(unsafe { &mut *ctx }, key, val, true);
     known().ok
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_pt_put_new(ctx: *mut ProcCtx, key: u64, val: u64) -> u64 {
-    if put_persistent_term(key, val, false) {
+    let ctx = unsafe { &mut *ctx };
+    if put_persistent_term(ctx, key, val, false) {
         known().ok
     } else {
-        raise_badarg(unsafe { &mut *ctx })
+        raise_badarg(ctx)
     }
 }
 
-/// Another process can hold the old value, so it is not freed.
 #[no_mangle]
 pub extern "C" fn mana_rt_pt_erase(_ctx: *mut ProcCtx, key: u64) -> u64 {
-    let mut guard = PERSISTENT_TERMS.lock().unwrap();
-    let map = guard.get_or_insert_with(Default::default);
-    match persistent_term(map, key) {
-        Some((k, _)) => {
-            map.remove(&k);
-            known().true_a
-        }
-        None => known().false_a,
-    }
+    bool_term(PERSISTENT_TERMS.lock().remove(key))
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_pt_get_all(ctx: *mut ProcCtx) -> u64 {
-    let all: Vec<[u64; 2]> = PERSISTENT_TERMS
-        .lock()
-        .unwrap()
-        .iter()
-        .flatten()
-        .map(|(&k, &v)| [k, v])
-        .collect();
-    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let ctx = unsafe { &mut *ctx };
+    let _pin = Pin::new(ctx);
+    let all: Vec<(u64, u64)> = PERSISTENT_TERMS.lock().iter().collect();
+    let mut roots = Roots::new(ctx);
     let list = roots.push(NIL);
-    for pair in all {
-        let pair = tuple_term(roots.ctx, &pair);
+    for (key, value) in all {
+        let pair = tuple_term(roots.ctx, &[key, value]);
         roots.prepend(list, pair);
     }
     roots.get(list)
@@ -84,9 +60,9 @@ pub extern "C" fn mana_rt_pt_get(
     default: u64,
     has_default: u64,
 ) -> u64 {
-    let guard = PERSISTENT_TERMS.lock().unwrap();
-    match guard.as_ref().and_then(|map| persistent_term(map, key)) {
-        Some((_, v)) => v,
+    let found = PERSISTENT_TERMS.lock().get(key);
+    match found {
+        Some(v) => v,
         None if has_default != 0 => default,
         None => raise_badarg(unsafe { &mut *ctx }),
     }
@@ -94,19 +70,27 @@ pub extern "C" fn mana_rt_pt_get(
 
 /// A key in a runtime table. With `exact`, 1 and 1.0 are two keys.
 pub(crate) struct Key {
-    pub(crate) term: u64,
+    /// An atomic, so that the key of a table can move to another row.
+    term: AtomicU64,
     exact: bool,
 }
 
 impl Key {
     pub(crate) fn exact(term: u64) -> Key {
-        Key { term, exact: true }
+        Key {
+            term: AtomicU64::new(term),
+            exact: true,
+        }
+    }
+
+    pub(crate) fn term(&self) -> u64 {
+        self.term.load(Ordering::Relaxed)
     }
 }
 
 impl Ord for Key {
     fn cmp(&self, other: &Key) -> std::cmp::Ordering {
-        compare_terms(self.term, other.term, self.exact)
+        compare_terms(self.term(), other.term(), self.exact)
     }
 }
 
@@ -139,40 +123,26 @@ enum Access {
 struct Heir {
     pid: usize,
     /// Without data, the heir gets the table and no message.
-    data: Option<Eternal>,
+    data: Option<Block>,
 }
 
-/// The rows of each key, in insertion order.
+/// The rows of each key, in insertion order. The key in the map points into the
+/// first row.
 #[derive(Default)]
 struct Rows {
-    map: BTreeMap<Key, Vec<u64>>,
+    map: BTreeMap<Key, Vec<Block>>,
     size: usize,
 }
 
 impl Rows {
-    fn get(&self, key: &Key) -> &[u64] {
+    fn get(&self, key: &Key) -> &[Block] {
         self.map.get(key).map_or(&[], Vec::as_slice)
     }
 
-    fn take(&mut self, key: &Key) -> Vec<u64> {
+    fn take(&mut self, key: &Key) -> Vec<Block> {
         let rows = self.map.remove(key).unwrap_or_default();
         self.size -= rows.len();
         rows
-    }
-
-    /// Removes the rows of `key` for which `gone` holds. Returns their number.
-    fn remove(&mut self, key: &Key, gone: impl Fn(u64) -> bool) -> usize {
-        let Some(same) = self.map.get_mut(key) else {
-            return 0;
-        };
-        let before = same.len();
-        same.retain(|&row| !gone(row));
-        let left = same.len();
-        if left == 0 {
-            self.map.remove(key);
-        }
-        self.size -= before - left;
-        before - left
     }
 }
 
@@ -187,7 +157,7 @@ struct Fixed {
     by: Vec<Fixation>,
 }
 
-/// A row is a tuple that never moves, so it is also a valid result.
+/// A lookup returns a pointer to the row.
 struct Table {
     id: u64,
     name: u64,
@@ -257,7 +227,7 @@ impl Table {
 
     fn key(&self, term: u64) -> Key {
         Key {
-            term,
+            term: AtomicU64::new(term),
             exact: self.kind != ORDERED_SET,
         }
     }
@@ -284,18 +254,18 @@ impl Table {
         }
         let Rows { map, size } = &mut *rows;
         for (&obj, &key) in objs.iter().zip(&keys) {
-            match map.get_mut(&self.key(key)) {
-                Some(same)
+            match map.entry(self.key(key)) {
+                Entry::Occupied(same)
                     if self.kind == BAG
-                        && same.iter().any(|&row| mana_rt_eq_exact(row, obj) == 1) => {}
-                Some(same) if self.is_bag() => {
-                    same.push(eternal_deep_copy(obj).term());
+                        && (same.get().iter())
+                            .any(|row| mana_rt_eq_exact(row.term(), obj) == 1) => {}
+                Entry::Occupied(mut same) if self.is_bag() => {
+                    same.get_mut().push(Block::copy(obj));
                     *size += 1;
                 }
-                Some(same) => same[0] = eternal_deep_copy(obj).term(),
-                None => {
-                    let row = eternal_deep_copy(obj).term();
-                    map.insert(self.key(self.key_of(row)?), vec![row]);
+                Entry::Occupied(same) => self.replace(same, Block::copy(obj)),
+                Entry::Vacant(place) => {
+                    self.fill(place, Block::copy(obj));
                     *size += 1;
                 }
             }
@@ -303,8 +273,39 @@ impl Table {
         Some(true)
     }
 
-    fn lookup(&self, key: u64) -> Vec<u64> {
-        self.rows.read().get(&self.key(key)).to_vec()
+    /// Makes the key in the map point into `first`, the first row of the key.
+    fn move_key(&self, key: &Key, first: &Block) {
+        let term = self.key_of(first.term()).expect("a row has a key");
+        key.term.store(term, Ordering::Relaxed);
+    }
+
+    fn fill(&self, place: VacantEntry<Key, Vec<Block>>, row: Block) {
+        self.move_key(place.key(), &row);
+        place.insert(vec![row]);
+    }
+
+    /// Replaces the only row of a key.
+    fn replace(&self, mut place: OccupiedEntry<Key, Vec<Block>>, row: Block) {
+        self.move_key(place.key(), &row);
+        place.get_mut()[0] = row;
+    }
+
+    /// Removes the rows of `key` for which `gone` holds. Returns their number.
+    fn remove(&self, rows: &mut Rows, key: u64, gone: impl Fn(u64) -> bool) -> usize {
+        let Entry::Occupied(mut place) = rows.map.entry(self.key(key)) else {
+            return 0;
+        };
+        let before = place.get().len();
+        place.get_mut().retain(|row| !gone(row.term()));
+        let left = place.get().len();
+        match place.get().first() {
+            Some(first) => self.move_key(place.key(), first),
+            None => {
+                place.remove();
+            }
+        }
+        rows.size -= before - left;
+        before - left
     }
 
     /// The next rows for which `keep` holds. It must not allocate from the
@@ -313,16 +314,16 @@ impl Table {
         let rows = self.rows.read();
         let mut hits = Vec::new();
         let start = scan.from.map(|from| (self.key(from.key), from.taken));
-        let mut visit = |key: &Key, same: &[u64]| {
+        let mut visit = |key: &Key, same: &[Block]| {
             let done = match &start {
                 Some((from, taken)) if from == key => *taken,
                 _ => 0,
             };
             for i in done..same.len() {
-                let row = same[if scan.back { same.len() - 1 - i } else { i }];
+                let row = same[if scan.back { same.len() - 1 - i } else { i }].term();
                 if keep(row) {
                     let at = Position {
-                        key: key.term,
+                        key: key.term(),
                         taken: i + 1,
                     };
                     hits.push(Hit { row, at });
@@ -418,6 +419,18 @@ impl Tables {
 /// lock. Lock `Table::rows` after it.
 static TABLES: std::sync::LazyLock<RwLock<Tables>> = std::sync::LazyLock::new(Default::default);
 
+/// The terms in the tables and the persistent terms.
+pub(crate) fn stored_terms(out: &mut Vec<u64>) {
+    for table in TABLES.read().by_id.values() {
+        for (key, rows) in &table.rows.read().map {
+            out.push(key.term());
+            out.extend(rows.iter().map(Block::term));
+        }
+    }
+    let terms = PERSISTENT_TERMS.lock();
+    out.extend(terms.iter().flat_map(|(key, value)| [key, value]));
+}
+
 pub(crate) fn table_count() -> usize {
     TABLES.read().by_id.len()
 }
@@ -469,7 +482,7 @@ fn parse_heir(opt: u64) -> Option<Option<Heir>> {
     let (pid, data) = match elems[1..] {
         [none] if none == atom_intern(b"none") => return Some(None),
         [pid] => (pid_id(pid)?, None),
-        [pid, data] => (pid_id(pid)?, Some(eternal_deep_copy(data))),
+        [pid, data] => (pid_id(pid)?, Some(Block::copy(data))),
         _ => return None,
     };
     Some(Some(Heir { pid, data }))
@@ -530,14 +543,10 @@ pub(crate) fn list_elems(list: u64) -> Option<Vec<u64>> {
     Some(out)
 }
 
-/// A list of terms that never move.
-fn list_of_rows(ctx: &mut ProcCtx, rows: &[u64]) -> u64 {
+fn list_of(ctx: &mut ProcCtx, terms: &[u64]) -> u64 {
     let mut roots = Roots::new(ctx);
-    let out = roots.push(NIL);
-    for &row in rows.iter().rev() {
-        roots.prepend(out, row);
-    }
-    roots.get(out)
+    roots.extend(terms.iter().copied());
+    roots.list_from(0)
 }
 
 pub(crate) fn bool_term(v: bool) -> u64 {
@@ -623,12 +632,13 @@ pub(crate) fn ets_owner_died(ctx: &mut ProcCtx, pid: usize) {
                 return false;
             };
             table.owner = Some(heir.pid);
-            transfers.extend(heir.data.map(|data| (heir.pid, table.handle(), data)));
+            let data = heir.data.as_ref().map(Promoted::from);
+            transfers.extend(data.map(|data| (heir.pid, table.handle(), data)));
             true
         });
     }
     for (heir, handle, data) in transfers {
-        send_transfer(ctx, heir, handle, pid, data.into());
+        send_transfer(ctx, heir, handle, pid, data);
     }
 }
 
@@ -670,28 +680,6 @@ const LISTED_ITEMS: usize = 15;
 /// The words of an empty table on BEAM.
 const TABLE_WORDS: usize = 305;
 
-fn words(t: u64) -> usize {
-    let mut total = 0;
-    let mut cur = t;
-    while cur & TAG_MASK == TAG_CONS {
-        let p = (cur & !TAG_MASK) as *const u64;
-        total += 2 + words(unsafe { *p });
-        cur = unsafe { *p.add(1) };
-    }
-    if cur & TAG_MASK != TAG_BOXED {
-        return total;
-    }
-    total += 1 + payload_words(unsafe { *(cur as *const u64) });
-    if let Some(elems) = tuple_elems(cur) {
-        total += elems.iter().map(|&e| words(e)).sum::<usize>();
-    } else if let Some((p, n)) = map_parts(cur) {
-        total += (0..2 * n)
-            .map(|i| words(unsafe { *p.add(1 + i) }))
-            .sum::<usize>();
-    }
-    total
-}
-
 fn info_value(ctx: &mut ProcCtx, table: &Table, item: &[u8]) -> Promoted {
     let int = |n: usize| Promoted::immediate(((n as u64) << 3) | TAG_SMALL);
     let atom = |name: &[u8]| Promoted::immediate(atom_intern(name));
@@ -704,7 +692,7 @@ fn info_value(ctx: &mut ProcCtx, table: &Table, item: &[u8]) -> Promoted {
         b"compressed" => bool_term(table.compressed),
         b"memory" => {
             let rows = table.rows.read();
-            let rows: usize = rows.map.values().flatten().map(|&row| words(row)).sum();
+            let rows: usize = rows.map.values().flatten().map(Block::words).sum();
             return int(TABLE_WORDS + rows);
         }
         b"owner" => return pid(table.owner),
@@ -907,19 +895,21 @@ pub extern "C" fn mana_rt_ets_insert(ctx: *mut ProcCtx, tab: u64, obj: u64, new:
     let done = tables
         .open(ctx, tab, Access::Write)
         .and_then(|t| t.insert(&objs, new != 0));
+    yield_if_full(ctx);
     done.map_or_else(|| raise_badarg(ctx), bool_term)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_lookup(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    let mut roots = Roots::new(ctx);
     let found = TABLES
         .read()
-        .open(ctx, tab, Access::Read)
-        .map(|t| t.lookup(key));
+        .open(roots.ctx, tab, Access::Read)
+        .map(|t| roots.extend(t.rows.read().get(&t.key(key)).iter().map(Block::term)));
     match found {
-        Some(rows) => list_of_rows(ctx, &rows),
-        None => raise_badarg(ctx),
+        Some(()) => roots.list_from(0),
+        None => raise_badarg(roots.ctx),
     }
 }
 
@@ -954,21 +944,16 @@ pub extern "C" fn mana_rt_ets_lookup_element4(
 
 /// None is a badarg, and Some(None) is a key that is not in the table.
 fn lookup_element(ctx: &mut ProcCtx, tab: u64, key: u64, pos: u64) -> Option<Option<u64>> {
-    let (rows, is_bag) = {
-        let tables = TABLES.read();
-        let table = tables.open(ctx, tab, Access::Read)?;
-        (table.lookup(key), table.is_bag())
-    };
-    if pos & TAG_MASK != TAG_SMALL {
-        return None;
-    }
-    let index = usize::try_from((pos as i64 >> 3) - 1).ok()?;
-    let elems: Vec<u64> = rows
-        .iter()
-        .map(|&row| tuple_elems(row)?.get(index).copied())
+    let tables = TABLES.read();
+    let table = tables.open(ctx, tab, Access::Read)?;
+    let index = usize::try_from(small_int(pos)? - 1).ok()?;
+    let elems: Vec<u64> = (table.rows.read().get(&table.key(key)).iter())
+        .map(|row| tuple_elems(row.term())?.get(index).copied())
         .collect::<Option<_>>()?;
+    let is_bag = table.is_bag();
+    drop(tables);
     Some(match elems.first() {
-        Some(_) if is_bag => Some(list_of_rows(ctx, &elems)),
+        Some(_) if is_bag => Some(list_of(ctx, &elems)),
         first => first.copied(),
     })
 }
@@ -1002,7 +987,7 @@ fn step(ctx: &ProcCtx, tab: u64, from: Option<u64>, back: bool) -> Result<Step, 
     } else {
         rows.map.range((start, Bound::Unbounded)).next()
     };
-    Ok(found.and_then(|(_, same)| Some((table.key_of(same[0])?, same.clone()))))
+    Ok(found.map(|(key, same)| (key.term(), same.iter().map(Block::term).collect())))
 }
 
 fn step_key(ctx: *mut ProcCtx, tab: u64, from: Option<u64>, back: bool) -> u64 {
@@ -1022,8 +1007,11 @@ fn step_lookup(ctx: *mut ProcCtx, tab: u64, from: Option<u64>, back: bool) -> u6
         Ok(None) => return end_of_table(),
         Err(()) => return raise_badarg(ctx),
     };
-    let rows = list_of_rows(ctx, &rows);
-    tuple2(&mut Roots::new(ctx), key, rows)
+    let mut roots = Roots::new(ctx);
+    let key = roots.push(key);
+    let rows = list_of(roots.ctx, &rows);
+    let key = roots.get(key);
+    tuple2(&mut roots, key, rows)
 }
 
 fn end_of_table() -> u64 {
@@ -1091,10 +1079,14 @@ pub extern "C" fn mana_rt_ets_slot(ctx: *mut ProcCtx, tab: u64, i: u64) -> u64 {
     let found = i.and_then(|i| {
         let tables = TABLES.read();
         let rows = tables.open(ctx, tab, Access::Read)?.rows.read();
-        (i <= rows.map.len()).then(|| rows.map.values().nth(i).cloned())
+        let terms = |same: &Vec<Block>| same.iter().map(Block::term).collect();
+        (i <= rows.map.len()).then(|| rows.map.values().nth(i).map(terms))
     });
     match found {
-        Some(Some(rows)) => list_of_rows(ctx, &rows),
+        Some(Some(rows)) => {
+            let rows: Vec<u64> = rows;
+            list_of(ctx, &rows)
+        }
         Some(None) => end_of_table(),
         None => raise_badarg(ctx),
     }
@@ -1108,7 +1100,10 @@ pub extern "C" fn mana_rt_ets_take(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64
         .open(ctx, tab, Access::Write)
         .map(|t| t.rows.write().take(&t.key(key)));
     match taken {
-        Some(rows) => list_of_rows(ctx, &rows),
+        Some(rows) => {
+            let rows: Vec<u64> = rows.iter().map(Block::term).collect();
+            list_of(ctx, &rows)
+        }
         None => raise_badarg(ctx),
     }
 }
@@ -1151,13 +1146,15 @@ pub extern "C" fn mana_rt_ets_delete_object(ctx: *mut ProcCtx, tab: u64, obj: u6
         return raise_badarg(ctx);
     };
     let same_row = |row| mana_rt_eq_exact(row, obj) == 1;
-    table.rows.write().remove(&table.key(key), same_row);
+    table.remove(&mut table.rows.write(), key, same_row);
     known().true_a
 }
 
 /// The next rows that a match spec can take. The spec itself runs without the
-/// lock, because it can collect. The rows never move, so this is a snapshot.
+/// lock, because it can collect. The pin keeps the rows and the keys of the
+/// result alive, so this is a snapshot.
 fn scan(
+    _pin: &Pin,
     roots: &Roots,
     tab: u64,
     clauses: &[Clause],
@@ -1236,7 +1233,17 @@ pub extern "C" fn mana_rt_ets_select(ctx: *mut ProcCtx, tab: u64, spec: u64, bac
         return raise_badarg(roots.ctx);
     };
     let all = usize::MAX;
-    let Some(hits) = scan(&roots, tab, &clauses, Access::Read, None, back != 0, all) else {
+    let pin = Pin::new(roots.ctx);
+    let Some(hits) = scan(
+        &pin,
+        &roots,
+        tab,
+        &clauses,
+        Access::Read,
+        None,
+        back != 0,
+        all,
+    ) else {
         return raise_badarg(roots.ctx);
     };
     let out = roots.push(NIL);
@@ -1310,12 +1317,13 @@ fn select_chunk(
     let from_key = roots.push(from.map_or(NIL, |from| from.key));
     let mut taken = from.map(|from| from.taken);
     let first = roots.len();
+    let pin = Pin::new(roots.ctx);
     let mut last = None;
     'scan: loop {
         let max = (limit - (roots.len() - first)).clamp(MIN_BATCH, MIN_BATCH.max(limit));
         let key = roots.get(from_key);
         let from = taken.map(|taken| Position { key, taken });
-        let Some(hits) = scan(&roots, tab, &clauses, Access::Read, from, back, max) else {
+        let Some(hits) = scan(&pin, &roots, tab, &clauses, Access::Read, from, back, max) else {
             return raise_badarg(roots.ctx);
         };
         for hit in &hits {
@@ -1339,11 +1347,8 @@ fn select_chunk(
     if end == first {
         return end_of_table();
     }
-    let list = roots.push(NIL);
-    for i in (first..end).rev() {
-        let v = roots.get(i);
-        roots.prepend(list, v);
-    }
+    let list = roots.list_from(first);
+    let list = roots.push(list);
     let Some(at) = last else {
         let results = roots.get(list);
         return tuple2(&mut roots, results, end_of_table());
@@ -1374,9 +1379,15 @@ fn select_chunk(
 }
 
 /// `select_count` and `select_delete` take a row only if the result is `true`.
-fn true_hits(roots: &mut Roots, tab: u64, spec: u64, access: Access) -> Option<Vec<Hit>> {
+fn true_hits(
+    pin: &Pin,
+    roots: &mut Roots,
+    tab: u64,
+    spec: u64,
+    access: Access,
+) -> Option<Vec<Hit>> {
     let clauses = parse_match_spec(roots, spec).ok()?;
-    let mut hits = scan(roots, tab, &clauses, access, None, false, usize::MAX)?;
+    let mut hits = scan(pin, roots, tab, &clauses, access, None, false, usize::MAX)?;
     hits.retain(|hit| run_on_row(roots, &clauses, hit.row) == Some(known().true_a));
     Some(hits)
 }
@@ -1384,7 +1395,8 @@ fn true_hits(roots: &mut Roots, tab: u64, spec: u64, access: Access) -> Option<V
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_select_count(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
     let mut roots = Roots::new(unsafe { &mut *ctx });
-    match true_hits(&mut roots, tab, spec, Access::Read) {
+    let pin = Pin::new(roots.ctx);
+    match true_hits(&pin, &mut roots, tab, spec, Access::Read) {
         Some(hits) => ((hits.len() as u64) << 3) | TAG_SMALL,
         None => raise_badarg(roots.ctx),
     }
@@ -1394,13 +1406,14 @@ pub extern "C" fn mana_rt_ets_select_count(ctx: *mut ProcCtx, tab: u64, spec: u6
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_select_delete(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
     let mut roots = Roots::new(unsafe { &mut *ctx });
-    let hits = true_hits(&mut roots, tab, spec, Access::Write);
+    let pin = Pin::new(roots.ctx);
+    let hits = true_hits(&pin, &mut roots, tab, spec, Access::Write);
     let gone = hits.and_then(|hits| {
         let tables = TABLES.read();
         let table = tables.open(roots.ctx, tab, Access::Write)?;
         let mut rows = table.rows.write();
         // A row that another process replaced in the meantime stays.
-        let gone = |hit: &Hit| rows.remove(&table.key(hit.at.key), |row| row == hit.row);
+        let gone = |hit: &Hit| table.remove(&mut rows, hit.at.key, |row| row == hit.row);
         Some(hits.iter().map(gone).sum::<usize>())
     });
     match gone {
@@ -1428,20 +1441,31 @@ fn select_replace(roots: &mut Roots, tab: u64, spec: u64) -> Option<usize> {
         return None;
     }
     let clauses = parse_match_spec(roots, spec).ok()?;
-    let hits = scan(roots, tab, &clauses, Access::Write, None, false, usize::MAX)?;
+    let pin = Pin::new(roots.ctx);
+    let hits = scan(
+        &pin,
+        roots,
+        tab,
+        &clauses,
+        Access::Write,
+        None,
+        false,
+        usize::MAX,
+    )?;
     let mut replaced = 0;
     for hit in hits {
         let Some(new) = run_on_row(roots, &clauses, hit.row) else {
             continue;
         };
-        let new = eternal_deep_copy(new).term();
+        let new = Block::copy(new);
         let tables = TABLES.read();
         let table = tables.open(roots.ctx, tab, Access::Write)?;
-        let key = table.key(hit.at.key);
         let mut rows = table.rows.write();
-        if let Some(row) = rows.map.get_mut(&key).and_then(|same| same.first_mut()) {
-            if *row == hit.row && table.key_of(new).is_some_and(|k| table.key(k) == key) {
-                *row = new;
+        if let Entry::Occupied(place) = rows.map.entry(table.key(hit.at.key)) {
+            let new_key = table.key_of(new.term());
+            let same_key = new_key.is_some_and(|k| table.key(k) == *place.key());
+            if same_key && place.get()[0].term() == hit.row {
+                table.replace(place, new);
                 replaced += 1;
             }
         }
@@ -1451,7 +1475,8 @@ fn select_replace(roots: &mut Roots, tab: u64, spec: u64) -> Option<usize> {
 
 /// Changes the first row of `key` with `change`, which gets the fields. The
 /// result is None if the table has no such key and there is no default. No step
-/// collects, so the terms can be young.
+/// collects, so the terms can be young, and a row that another process replaces
+/// keeps its memory until the end.
 fn update_row<T>(
     ctx: &mut ProcCtx,
     tab: u64,
@@ -1470,52 +1495,51 @@ fn update_row<T>(
             if table.is_bag() {
                 return Err(());
             }
-            let old = table.rows.read().get(&table.key(key)).first().copied();
+            let old = table
+                .rows
+                .read()
+                .get(&table.key(key))
+                .first()
+                .map(Block::term);
             (old, table.keypos)
         };
         let old_fields = old.and_then(tuple_elems);
-        let mut fields = match (old_fields, default) {
-            (Some(fields), _) => fields.to_vec(),
-            (None, Some(default)) => {
-                let mut fields = default.to_vec();
-                *fields.get_mut(keypos - 1).ok_or(())? = key;
-                fields
-            }
-            (None, None) => return Ok(None),
+        let fields = old_fields.or(default);
+        let Some(fields) = fields else {
+            return Ok(None);
         };
-        let result = change(ctx, keypos, &mut fields).ok_or(())?;
-        let old_fields = old_fields.unwrap_or(&[]);
-        if fields == old_fields {
+        let mut row = Vec::with_capacity(1 + fields.len());
+        row.push(((fields.len() as u64) << 8) | KIND_TUPLE);
+        row.extend(fields);
+        let fields = &mut row[1..];
+        if old.is_none() {
+            *fields.get_mut(keypos - 1).ok_or(())? = key;
+        }
+        let result = change(ctx, keypos, fields).ok_or(())?;
+        if old_fields.is_some_and(|old| old == fields) {
             return Ok(Some(result));
         }
         let tables = TABLES.read();
         let table = tables.open(ctx, tab, Access::Write).ok_or(())?;
         let mut rows = table.rows.write();
-        let current = rows.get(&table.key(key)).first().copied();
+        let Rows { map, size } = &mut *rows;
+        let place = map.entry(table.key(key));
+        let current = match &place {
+            Entry::Occupied(same) => Some(same.get()[0].term()),
+            Entry::Vacant(_) => None,
+        };
         if current != old {
             continue;
         }
-        let row = alloc_space(1 + fields.len());
-        unsafe {
-            *row = ((fields.len() as u64) << 8) | KIND_TUPLE;
-            for (i, &field) in fields.iter().enumerate() {
-                let same = old_fields.get(i) == Some(&field);
-                *row.add(1 + i) = if same {
-                    field
-                } else {
-                    eternal_deep_copy(field).term()
-                };
+        let row = Block::copy(row.as_ptr() as u64);
+        match place {
+            Entry::Occupied(same) => table.replace(same, row),
+            Entry::Vacant(place) => {
+                table.fill(place, row);
+                *size += 1;
             }
         }
-        let row = row as u64;
-        match rows.map.get_mut(&table.key(key)) {
-            Some(same) => same[0] = row,
-            None => {
-                let key = table.key(table.key_of(row).ok_or(())?);
-                rows.map.insert(key, vec![row]);
-                rows.size += 1;
-            }
-        }
+        yield_if_full(ctx);
         return Ok(Some(result));
     }
 }
@@ -1635,16 +1659,7 @@ pub extern "C" fn mana_rt_ets_update_counter(
     if list.is_none() {
         return values[0];
     }
-    let mut roots = Roots::new(ctx);
-    for &value in &values {
-        roots.push(value);
-    }
-    let out = roots.push(NIL);
-    for i in (0..values.len()).rev() {
-        let value = roots.get(i);
-        roots.prepend(out, value);
-    }
-    roots.get(out)
+    list_of(ctx, &values)
 }
 
 pub(crate) fn tuple_elems(t: u64) -> Option<&'static [u64]> {

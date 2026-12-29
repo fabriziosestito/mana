@@ -2,16 +2,11 @@
 
 use super::*;
 
-/// An old, eternal, or immediate term. There is no remembered set: a minor
+/// A term that is immediate, or in the old space or in a block. There is no remembered set: a minor
 /// collection does not see a young term in old space or in another process.
 /// This is not a GC root. A major collection moves old terms.
 #[derive(Clone, Copy)]
 pub(crate) struct Promoted(u64);
-
-/// A term that no collection moves or frees. A queue that the collector does
-/// not scan can hold it.
-#[derive(Clone, Copy)]
-pub(crate) struct Eternal(u64);
 
 impl Promoted {
     /// Panics if `t` is a pointer to a cons cell or to a boxed object.
@@ -30,15 +25,9 @@ impl Promoted {
     }
 }
 
-impl Eternal {
-    pub(crate) fn term(self) -> u64 {
-        self.0
-    }
-}
-
-impl From<Eternal> for Promoted {
-    fn from(t: Eternal) -> Promoted {
-        Promoted(t.0)
+impl From<&Block> for Promoted {
+    fn from(block: &Block) -> Promoted {
+        Promoted(block.term())
     }
 }
 
@@ -166,75 +155,4 @@ pub(crate) fn shared_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> Promoted {
         tail = cell as u64 | TAG_CONS;
     }
     Promoted(tail)
-}
-
-pub(crate) fn eternal_deep_copy(t: u64) -> Eternal {
-    Eternal(eternal_copy(t))
-}
-
-fn eternal_copy(t: u64) -> u64 {
-    match t & TAG_MASK {
-        TAG_CONS => {
-            // A loop, because a long list would overflow the stack.
-            let mut head = 0;
-            let mut link: *mut u64 = &mut head;
-            let mut cur = t;
-            while cur & TAG_MASK == TAG_CONS {
-                let p = (cur & !TAG_MASK) as *const u64;
-                let np = alloc_space(2);
-                unsafe {
-                    *np = eternal_copy(*p);
-                    *link = np as u64 | TAG_CONS;
-                    link = np.add(1);
-                    cur = *p.add(1);
-                }
-            }
-            unsafe { *link = eternal_copy(cur) };
-            head
-        }
-        TAG_BOXED if t != 0 => {
-            let p = t as *const u64;
-            let header = unsafe { *p };
-            if header & 0xff == KIND_SUBBIN {
-                let bytes = unsafe { bin_bytes_unguarded(t) };
-                let bwords = 1 + bytes.len().div_ceil(8);
-                let bp = alloc_space(bwords);
-                unsafe {
-                    *bp = ((bytes.len() as u64) << 8) | KIND_BIN;
-                    if bytes.len() % 8 != 0 {
-                        *bp.add(bwords - 1) = 0;
-                    }
-                    std::ptr::copy_nonoverlapping(
-                        bytes.as_ptr(),
-                        bp.add(1) as *mut u8,
-                        bytes.len(),
-                    );
-                }
-                return bp as u64;
-            }
-            let words = 1 + payload_words(header);
-            let np = alloc_space(words);
-            unsafe {
-                *np = header;
-                match header & 0xff {
-                    KIND_FLOAT | KIND_BIN | KIND_BIGNUM => {
-                        std::ptr::copy_nonoverlapping(p.add(1), np.add(1), words - 1);
-                    }
-                    KIND_FUN => {
-                        *np.add(1) = *p.add(1);
-                        for i in 2..words {
-                            *np.add(i) = eternal_copy(*p.add(i));
-                        }
-                    }
-                    _ => {
-                        for i in 1..words {
-                            *np.add(i) = eternal_copy(*p.add(i));
-                        }
-                    }
-                }
-            }
-            np as u64
-        }
-        _ => t,
-    }
 }

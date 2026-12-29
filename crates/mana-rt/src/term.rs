@@ -328,6 +328,11 @@ impl<'a> Roots<'a> {
         self.len() - 1
     }
 
+    pub(crate) fn extend(&mut self, terms: impl Iterator<Item = u64>) {
+        self.words.extend(terms);
+        self.install();
+    }
+
     pub(crate) fn get(&self, i: usize) -> u64 {
         self.words[2 + i]
     }
@@ -349,6 +354,19 @@ impl<'a> Roots<'a> {
             *cell.add(1) = self.get(tail);
         }
         cell as u64 | TAG_CONS
+    }
+
+    /// Takes the terms from `first` on out of the frame and returns their list.
+    /// The list is not rooted.
+    pub(crate) fn list_from(&mut self, first: usize) -> u64 {
+        let list = self.push(NIL);
+        for i in (first..list).rev() {
+            let cell = self.cons(i, list);
+            self.set(list, cell);
+        }
+        let out = self.get(list);
+        self.truncate(first);
+        out
     }
 
     /// Replaces the rooted list `list` with `[head | list]`.

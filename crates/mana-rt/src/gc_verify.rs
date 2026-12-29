@@ -1,11 +1,13 @@
 use super::*;
 use rustc_hash::FxHashSet;
 
-struct Forbidden {
+struct Forbidden<'a> {
     nurseries: Vec<(u64, u64)>,
+    /// None after a minor collection, which frees no block.
+    suspects: Option<&'a Suspects>,
 }
 
-impl Forbidden {
+impl Forbidden<'_> {
     fn contains(&self, addr: u64) -> bool {
         self.nurseries.iter().any(|&(s, e)| addr >= s && addr < e)
     }
@@ -37,6 +39,9 @@ unsafe fn verify_reachable(
         };
         if !seen.insert(t) {
             continue;
+        }
+        if forbidden.suspects.is_some_and(|s| s.is_garbage(addr)) {
+            gc_abort(phase, addr, t, "verify: a root reaches a freed block");
         }
         if forbidden.contains(addr) {
             gc_abort(
@@ -125,12 +130,13 @@ pub(crate) fn verify_after_minor(ctx: &ProcCtx) {
     }
     let forbidden = Forbidden {
         nurseries: vec![nursery_range(ctx)],
+        suspects: None,
     };
     let old = old_ranges(&g.old.lock());
     unsafe { verify_reachable("minor collection", roots, &forbidden, &old) };
 }
 
-pub(crate) fn verify_after_major(g: &'static Global, old: &OldSpace) {
+pub(crate) fn verify_after_major(g: &'static Global, old: &OldSpace, suspects: &Suspects) {
     let mut roots = Vec::new();
     let mut nurseries = Vec::new();
     let mut running: Vec<usize> = Vec::new();
@@ -159,7 +165,11 @@ pub(crate) fn verify_after_major(g: &'static Global, old: &OldSpace) {
             unsafe { scan_fields(pa as *mut u64, is_cons, &mut |s| roots.push(*s)) };
         }
     }
-    let forbidden = Forbidden { nurseries };
+    stored_terms(&mut roots);
+    let forbidden = Forbidden {
+        nurseries,
+        suspects: Some(suspects),
+    };
     let old = old_ranges(old);
     unsafe { verify_reachable("major collection", roots, &forbidden, &old) };
 }

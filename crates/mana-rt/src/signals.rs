@@ -161,7 +161,7 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         let w = unsafe { proc_mut(cell) };
         let ref_term = (ref_id << 4) | REF_TAG4;
         let object = monitored_object(ctx, pid, name);
-        let msg = down_message(ctx, tag, ref_term, object, reason);
+        let msg = down_message(ctx, &tag, ref_term, object, reason);
         end_monitor_alias(ref_term);
         {
             // As in `exit_signal`: no 'DOWN' message after `demonitor` returns.
@@ -278,13 +278,13 @@ pub(crate) fn monitored_object(ctx: &mut ProcCtx, pid: usize, name: Option<u64>)
 
 fn down_message(
     ctx: &mut ProcCtx,
-    tag: Eternal,
+    tag: &Block,
     r: u64,
     object: Promoted,
     reason: Promoted,
 ) -> Promoted {
     let [r, kind] = [r, known().process].map(Promoted::immediate);
-    shared_tuple(ctx, &[tag.into(), r, kind, object, reason])
+    shared_tuple(ctx, &[Promoted::from(tag), r, kind, object, reason])
 }
 
 pub(crate) fn node_name() -> u64 {
@@ -325,36 +325,36 @@ pub(crate) fn monitor_process(
     if let Some(mode) = opts.alias {
         add_alias(ctx, r, mode);
     }
-    let tag = opts.tag;
+    let mut tag = Some(opts.tag);
     let ref_id = r >> 4;
     let me = ctx.current;
-    let monitored = id.is_some_and(|id| {
+    if let Some(id) = id {
         // This side first, as in `mana_rt_link`.
         cur_proc(ctx).lstate.lock().monitoring.push(Monitoring {
             ref_id,
             pid: id,
             name,
         });
-        proc_ref(ctx.global, id).is_some_and(|cell| {
+        if let Some(cell) = proc_ref(ctx.global, id) {
             let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
             if !ls.dead {
-                ls.monitors_on_me.push(Watcher {
+                ls.monitors_on_me.extend(tag.take().map(|tag| Watcher {
                     ref_id,
                     pid: me,
                     name,
                     tag,
-                });
+                }));
             }
-            !ls.dead
-        })
-    });
-    if !monitored {
+        }
+    }
+    // The process is dead.
+    if let Some(tag) = tag {
         let mut mine = cur_proc(ctx).lstate.lock();
         mine.monitoring.retain(|m| m.ref_id != ref_id);
         drop(mine);
         let object = monitored_object(ctx, id.unwrap_or(0), name);
         let noproc = Promoted::immediate(known().noproc);
-        let msg = down_message(ctx, tag, r, object, noproc);
+        let msg = down_message(ctx, &tag, r, object, noproc);
         end_monitor_alias(r);
         push_and_wake(ctx, me, msg);
     }
@@ -561,14 +561,14 @@ pub(crate) fn is_one_of(t: u64, names: &[&[u8]]) -> bool {
 }
 
 pub(crate) struct MonitorOpts {
-    tag: Eternal,
+    tag: Block,
     alias: Option<AliasMode>,
 }
 
 impl MonitorOpts {
     pub(crate) fn new() -> MonitorOpts {
         MonitorOpts {
-            tag: eternal_deep_copy(known().down_up),
+            tag: Block::copy(known().down_up),
             alias: None,
         }
     }
@@ -577,7 +577,7 @@ impl MonitorOpts {
         let mut opts = MonitorOpts::new();
         for item in list_items(list)? {
             match option_pair(item)? {
-                (b"tag", tag) => opts.tag = eternal_deep_copy(tag),
+                (b"tag", tag) => opts.tag = Block::copy(tag),
                 (b"alias", mode) if mode & TAG_MASK == TAG_ATOM => {
                     opts.alias = Some(match atom_bytes(mode) {
                         b"explicit_unalias" => AliasMode::Explicit,
