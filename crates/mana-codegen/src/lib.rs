@@ -15,7 +15,7 @@
 //! emitters: `abi.rs`, `statics.rs`, `frame.rs`, `exc.rs`, `module.rs`,
 //! `expr.rs`, `closure.rs`, `arith.rs`, `case.rs`, `pattern.rs`,
 //! `binary.rs`, `bif.rs`, `bif_erlang.rs`, `bif_erlang_proc.rs`,
-//! `bif_native.rs`, and `maps.rs`.
+//! `bif_native.rs`, `maps.rs`, and `zip.rs`.
 //!
 //! # Process-context ABI
 //!

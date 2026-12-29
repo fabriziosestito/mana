@@ -465,6 +465,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         defs: &[(FunName, Fun)],
         scope: &Scope<'ctx>,
     ) -> CgResult<Scope<'ctx>> {
+        let mut defs = defs.to_vec();
+        thread_zip_loops(&mut defs)?;
         let indices: Vec<usize> = defs
             .iter()
             .map(|(fname, fun)| {
@@ -477,7 +479,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
         // The group shadows functions of the same name around it.
         let mut outer = scope.clone();
-        for (fname, _) in defs {
+        for (fname, _) in &defs {
             outer.funs.remove(fname);
         }
         let (captures, mut funs) = self.captures(defs.iter().map(|(_, fun)| fun), &outer);

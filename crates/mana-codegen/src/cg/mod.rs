@@ -14,9 +14,11 @@ mod maps;
 mod module;
 mod pattern;
 mod statics;
+mod zip;
 
 pub(crate) use binary::*;
 pub(crate) use closure::*;
 pub(crate) use frame::*;
 pub(crate) use maps::*;
 pub(crate) use statics::*;
+pub(crate) use zip::*;

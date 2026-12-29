@@ -1,6 +1,6 @@
 %% The Erlang part of Conf.Erl.
 -module(conf_erl).
--export([booleans/0, map_generators/0, comprehensions/0, value_lists/0]).
+-export([booleans/0, map_generators/0, comprehensions/0, zip_generators/0, value_lists/0]).
 
 %% 'not', 'and', 'or', and 'xor' take only booleans. In a guard, another operand
 %% makes the clause fail.
@@ -63,6 +63,41 @@ comprehensions() ->
     show([catcher(fun() -> {X, Y} end) || X <- L, Y <- [hd([X])], is_integer(Y)]),
     show(length([{X, [Y], integer_to_list(X * Y)} || X <- lists:seq(1, 80), Y <- lists:seq(1, 80), X < Y])),
     show(catcher(fun() -> [{X, Y} || X <- L, Y <- X] end)).
+
+%% The generators of a zip advance together. erlc compiles a binary
+%% comprehension over one to a loop that relies on an append in place.
+zip_generators() ->
+    L = [1, 2, 3],
+    M = [a, b, c],
+    show([{X, Y} || X <- L && Y <- M]),
+    show(#{X => Y || X <- L && Y <- M}),
+    show(<< <<X:16>> || X <- L && _ <- M >>),
+    show(<< <<1, 2>> || _ <- L && _ <- M >>),
+    show(<< <<X>> || X <- [] && _ <- [] >>),
+    show(<< <<X:16>> || X <- [1, 5, 9] && <<Y>> <= <<4, 4, 4>>, X > Y >>),
+    show(<< (integer_to_binary(X * X)) || X <- [5, 6, 7] && _ <- M >>),
+    show(<< (case X of 1 -> <<>>; _ -> <<X, (length(L))>> end) || X <- L && _ <- M >>),
+    show(<< <<X, Y>> || X := Y <- #{1 => 2, 3 => 4, 5 => 6} && _ <- M, Y > 2 >>),
+    show(<< <<X, B/binary>> || X <- L && <<N, B:N/binary>> <= <<1, "a", 0, 2, "bc">> >>),
+    show(<< <<X, B/binary>> || X <- L && <<N, B:(N * 2)/binary>> <= <<1, "ab", 0, 1, "cd">> >>),
+    %% The generators and the filters around a zip.
+    show(<< <<X:16, Y/binary>> || {X, Y} <- [{1, <<"a">>}, {2, <<"b">>}, {5, <<"c">>}] && Z <- [0, 3, 4],
+                                  X > Z, _ <- [1, 2] >>),
+    show(<< <<X, Y>> || X <- L && _ <- M, Y <- L && _ <- M, X =/= Y >>),
+    show(<< <<X, Y>> || X <- L, Y <- L && _ <- M >>),
+    show(<< <<X, Y, Z>> || X <- L, Y <- L && _ <- M, Y > X, <<Z>> <= <<1, 2, 3>>, Z < 3 >>),
+    show(<< <<X>> || X <- L && _ <- M, _ <- [], _ <- L >>),
+    show(<< <<X, Y>> || Y <- [7, 8], X <- L && _ <- M, begin Z = X > 1, Z end >>),
+    show(<< <<X, Y>> || X <- L && Y <- [3, 1, 5], begin Q = X + Y, Q > 3 end,
+                        _ <- [a, b] && _ <- [c, d] && W <- [X, Y], W > 1 >>),
+    show(<< << <<Q>> || <<Q>> <= << <<X, Y>> || Y <- L && _ <- M, Y =/= X >> >> || X <- L && _ <- M >>),
+    show(erlang:md5(<< <<X:32, Y>> || X <- lists:seq(1, 500) && Y <- lists:seq(1, 500) >>)),
+    show([catcher(F) || F <- [
+        fun() -> << <<X>> || X <- [1, 2] && _ <- [1] >> end,
+        fun() -> << <<X>> || X <- [1, a] && _ <- [1, 2] >> end,
+        fun() -> << <<X, Y>> || X <:- L && <<Y>> <:= <<1, 2>> >> end,
+        fun() -> << <<X>> || X <- L && _ <- M, hd([X]) >> end
+    ]]).
 
 %% The compiler turns the tuples of such a case into value lists. The second
 %% value can collect, and the first one stays valid.
