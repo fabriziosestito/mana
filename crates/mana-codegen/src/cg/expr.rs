@@ -608,7 +608,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let mut acc = false;
         for i in (0..exprs.len()).rev() {
             gc_after[i] = acc;
-            acc = acc || self.expr_gc(&exprs[i]);
+            acc = acc || self.expr_gc(exprs[i]);
         }
         enum Held<'ctx> {
             Val(IntValue<'ctx>),

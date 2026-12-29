@@ -662,10 +662,9 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                             return raise_badarg(ctx);
                         };
                         match with_recv_scratch(|chunk| {
-                            s.read(chunk).map(|k| {
+                            s.read(chunk).inspect(|&k| {
                                 entry.recv_oct += k as u64;
                                 entry.rbuf.extend_from_slice(&chunk[..k]);
-                                k
                             })
                         }) {
                             Ok(0) => Step::Closed,
@@ -1020,11 +1019,9 @@ pub(crate) fn ensure_registered_active(ctx: &mut ProcCtx, idx: usize) {
     {
         let mut tab = SOCKETS.lock().unwrap();
         if let Some(e) = tab.get_mut(idx) {
-            if e.active != ActiveMode::Passive {
-                if !e.registered {
-                    e.registered = true;
-                    need = true;
-                }
+            if e.active != ActiveMode::Passive && !e.registered {
+                e.registered = true;
+                need = true;
             }
         }
     }

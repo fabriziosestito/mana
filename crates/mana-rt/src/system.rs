@@ -222,7 +222,7 @@ pub extern "C" fn mana_rt_process_flag(ctx: *mut ProcCtx, flag: u64, value: u64)
         b"priority" => atom_intern(b"normal"),
         b"message_queue_data" => atom_intern(b"off_heap"),
         b"min_heap_size" | b"min_bin_vheap_size" | b"max_heap_size" | b"fullsweep_after" => {
-            (0 << 3) | TAG_SMALL
+            TAG_SMALL
         }
         b"sensitive" | b"error_handler" => known().false_a,
         _ => raise_badarg(ctx),
@@ -365,7 +365,7 @@ pub extern "C" fn mana_rt_fun_info(ctx: *mut ProcCtx, fun: u64, item: u64) -> u6
     let external = header & FUN_EXTERNAL != 0;
     let capture = |i: usize| unsafe { *(fun as *const u64).add(2 + i) };
     let value = match atom_bytes(item) {
-        b"arity" => ((((header >> 8) & 0xff) << 3) as u64) | TAG_SMALL,
+        b"arity" => (((header >> 8) & 0xff) << 3) | TAG_SMALL,
         b"env" => NIL,
         b"type" if external => atom_intern(b"external"),
         b"type" => atom_intern(b"local"),
@@ -540,11 +540,11 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
             t as u64
         }
         b"logical_processors" | b"logical_processors_available" | b"logical_processors_online" => {
-            ((cpus() << 3) as u64) | TAG_SMALL
+            (cpus() << 3) | TAG_SMALL
         }
         b"schedulers" | b"schedulers_online" => {
             let n = ctx.global.n_scheds as u64;
-            ((n << 3) as u64) | TAG_SMALL
+            (n << 3) | TAG_SMALL
         }
         b"process_count" => {
             let n = ctx
@@ -554,13 +554,13 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
                 .iter()
                 .filter(|s| s.is_some())
                 .count() as u64;
-            ((n << 3) as u64) | TAG_SMALL
+            (n << 3) | TAG_SMALL
         }
-        b"atom_count" => ((interned_atom_count() << 3) as u64) | TAG_SMALL,
-        b"port_count" => TAG_SMALL,
-        b"process_limit" => ((262_144u64 << 3) as u64) | TAG_SMALL,
-        b"atom_limit" => ((1_048_576u64 << 3) as u64) | TAG_SMALL,
-        b"port_limit" => ((65_536u64 << 3) as u64) | TAG_SMALL,
+        b"atom_count" => (interned_atom_count() << 3) | TAG_SMALL,
+        b"port_count" => ((port_count() as u64) << 3) | TAG_SMALL,
+        b"process_limit" => (262_144u64 << 3) | TAG_SMALL,
+        b"atom_limit" => (1_048_576u64 << 3) | TAG_SMALL,
+        b"port_limit" => (65_536u64 << 3) | TAG_SMALL,
         b"os_monotonic_time_source" => {
             let cell = alloc_nursery(ctx, 5);
             unsafe {
@@ -647,41 +647,39 @@ pub(crate) fn drain_timer_deliveries(ctx: &mut ProcCtx) {
 }
 
 pub(crate) fn timer_thread() {
+    let mut guard = TIMERS.lock().unwrap();
     loop {
-        let mut guard = TIMERS.lock().unwrap();
-        loop {
-            let now = std::time::Instant::now();
-            let t = guard.as_mut().unwrap();
-            let notifier = t.notifier;
-            while let Some(first) = t.entries.first_entry() {
-                if first.key().0 > now {
-                    break;
-                }
-                let ((_, ref_id), e) = first.remove_entry();
-                t.deadlines.remove(&ref_id);
-                let pid = e.dest_pid.or_else(|| {
-                    e.dest_name.and_then(|name| {
-                        NAME_REGISTRY
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .and_then(|m| m.get(&name).copied())
-                    })
-                });
-                if let Some(pid) = pid {
-                    notifier.deliver(pid, e.msg);
-                }
+        let now = std::time::Instant::now();
+        let t = guard.as_mut().unwrap();
+        let notifier = t.notifier;
+        while let Some(first) = t.entries.first_entry() {
+            if first.key().0 > now {
+                break;
             }
-            let next = t.entries.first_key_value().map(|(&(dl, _), _)| dl);
-            match next {
-                Some(dl) => {
-                    let wait = dl.saturating_duration_since(std::time::Instant::now());
-                    let (g2, _) = TIMER_CV.wait_timeout(guard, wait).unwrap();
-                    guard = g2;
-                }
-                None => {
-                    guard = TIMER_CV.wait(guard).unwrap();
-                }
+            let ((_, ref_id), e) = first.remove_entry();
+            t.deadlines.remove(&ref_id);
+            let pid = e.dest_pid.or_else(|| {
+                e.dest_name.and_then(|name| {
+                    NAME_REGISTRY
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&name).copied())
+                })
+            });
+            if let Some(pid) = pid {
+                notifier.deliver(pid, e.msg);
+            }
+        }
+        let next = t.entries.first_key_value().map(|(&(dl, _), _)| dl);
+        match next {
+            Some(dl) => {
+                let wait = dl.saturating_duration_since(std::time::Instant::now());
+                let (g2, _) = TIMER_CV.wait_timeout(guard, wait).unwrap();
+                guard = g2;
+            }
+            None => {
+                guard = TIMER_CV.wait(guard).unwrap();
             }
         }
     }

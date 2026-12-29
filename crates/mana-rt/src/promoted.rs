@@ -169,7 +169,7 @@ fn eternal_copy(t: u64) -> u64 {
             let header = unsafe { *p };
             if header & 0xff == KIND_SUBBIN {
                 let bytes = unsafe { bin_bytes_unguarded(t) };
-                let bwords = 1 + (bytes.len() + 7) / 8;
+                let bwords = 1 + bytes.len().div_ceil(8);
                 let bp = alloc_space(bwords);
                 unsafe {
                     *bp = ((bytes.len() as u64) << 8) | KIND_BIN;

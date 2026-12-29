@@ -19,10 +19,7 @@ pub(crate) fn coalesce_bit_runs(
         Expr::Call {
             module: "erlang".to_string(),
             name: "band".to_string(),
-            args: vec![
-                v.clone(),
-                Expr::Lit(Literal::Int(((1i64 << bits) - 1) as i64)),
-            ],
+            args: vec![v.clone(), Expr::Lit(Literal::Int((1i64 << bits) - 1))],
         }
     };
     let mut out: Vec<mana_syntax::BinSegment<Box<Expr>>> = Vec::with_capacity(segs.len());
@@ -34,7 +31,7 @@ pub(crate) fn coalesce_bit_runs(
             return Ok(());
         }
         let total: u64 = run.iter().map(|(_, b)| b).sum();
-        if total % 8 != 0 {
+        if !total.is_multiple_of(8) {
             return Err(format!(
                 "TODO(bitstring): sub-byte segments do not group to a whole byte ({} bits)",
                 total

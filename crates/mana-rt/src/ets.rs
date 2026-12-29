@@ -850,8 +850,8 @@ fn parse_match_body(roots: &mut Roots, t: u64, vars: &[i64]) -> Result<MatchBody
         });
     }
     if let Some(elems) = tuple_elems(t) {
-        return match elems {
-            &[inner] => {
+        return match *elems {
+            [inner] => {
                 let elems = tuple_elems(inner).ok_or(())?;
                 let parts: Result<_, _> = elems
                     .iter()
@@ -859,7 +859,7 @@ fn parse_match_body(roots: &mut Roots, t: u64, vars: &[i64]) -> Result<MatchBody
                     .collect();
                 Ok(MatchBody::Tuple(parts?))
             }
-            &[tag, value] if tag & TAG_MASK == TAG_ATOM && atom_bytes(tag) == b"const" => {
+            [tag, value] if tag & TAG_MASK == TAG_ATOM && atom_bytes(tag) == b"const" => {
                 Ok(MatchBody::Lit(roots.push(value)))
             }
             _ => Err(()),

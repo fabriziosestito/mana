@@ -347,7 +347,7 @@ pub(crate) fn inject_native_conds(
     for (_, deps) in conds.values() {
         for (m, f) in deps {
             if is_native_module(m) {
-                let v = native_fn(m, &f.name, f.arity).map_or(true, |nf| {
+                let v = native_fn(m, &f.name, f.arity).is_none_or(|nf| {
                     if gc {
                         nf.may_gc
                     } else {
@@ -623,7 +623,7 @@ pub(crate) fn expr_may_raise(
         }
         Expr::Call { module, name, args } => {
             if is_native_module(module) {
-                let nr = native_fn(module, name, args.len()).map_or(true, |nf| nf.may_raise);
+                let nr = native_fn(module, name, args.len()).is_none_or(|nf| nf.may_raise);
                 return nr
                     || args
                         .iter()
@@ -655,7 +655,7 @@ pub(crate) fn expr_may_raise(
             .iter()
             .any(|a| expr_may_raise(a, cur_mod, raise_set, letrec_bound)),
         Expr::Case { arg, clauses } => {
-            let refutable = clauses.last().map_or(true, |c| !clause_irrefutable(c));
+            let refutable = clauses.last().is_none_or(|c| !clause_irrefutable(c));
             refutable
                 || expr_may_raise(arg, cur_mod, raise_set, letrec_bound)
                 || clauses.iter().any(|c| {
@@ -720,7 +720,7 @@ pub(crate) fn expr_may_gc(
                     .any(|a| raise_arg_may_gc(a, cur_mod, gc_set, letrec_bound));
             }
             if is_native_module(module) {
-                let ng = native_fn(module, name, args.len()).map_or(true, |nf| nf.may_gc);
+                let ng = native_fn(module, name, args.len()).is_none_or(|nf| nf.may_gc);
                 return ng
                     || args
                         .iter()
@@ -880,7 +880,7 @@ pub(crate) fn cond_may_raise(
             .iter()
             .for_each(|a| cond_may_raise(a, cur_mod, letrec_bound, base, deps)),
         Expr::Case { arg, clauses } => {
-            if clauses.last().map_or(true, |c| !clause_irrefutable(c)) {
+            if clauses.last().is_none_or(|c| !clause_irrefutable(c)) {
                 *base = true;
             }
             cond_may_raise(arg, cur_mod, letrec_bound, base, deps);

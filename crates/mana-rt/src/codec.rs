@@ -637,7 +637,7 @@ pub extern "C" fn mana_rt_zlib_reset(ctx: *mut ProcCtx, z: u64) -> u64 {
             pending.clear();
         }
         ZStream::Deflate { comp, flags } => {
-            *comp = Box::new(miniz_oxide::deflate::core::CompressorOxide::new(*flags));
+            **comp = miniz_oxide::deflate::core::CompressorOxide::new(*flags);
         }
         ZStream::Idle => {}
     }

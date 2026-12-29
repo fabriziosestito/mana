@@ -762,6 +762,10 @@ pub(crate) fn monitor_port(ctx: &mut ProcCtx, port: u64) -> u64 {
     monitor
 }
 
+pub(crate) fn port_count() -> usize {
+    PORTS.lock().iter().count()
+}
+
 /// Returns whether the monitor was active.
 pub(crate) fn demonitor_port(monitor: u64) -> bool {
     let mut active = false;

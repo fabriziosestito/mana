@@ -46,8 +46,11 @@ extern "C" {
 
 /// Raise `badarg`. Return the result of this call to unwind out of the
 /// native fn.
+///
+/// # Safety
+/// `ctx` is the pointer that the native fn got from its caller.
 #[inline]
-pub fn raise_badarg(ctx: *mut ProcCtx) -> u64 {
+pub unsafe fn raise_badarg(ctx: *mut ProcCtx) -> u64 {
     unsafe { mana_rt_native_raise_badarg(ctx) }
 }
 

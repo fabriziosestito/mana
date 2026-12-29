@@ -36,7 +36,7 @@ pub(crate) fn make_int_mag(ctx: &mut ProcCtx, negative: bool, mag: &[u64]) -> u6
     }
     if mag.len() == 1 {
         let v = mag[0];
-        if (!negative && v <= (1u64 << 60) - 1) || (negative && v <= 1u64 << 60) {
+        if (!negative && v < (1u64 << 60)) || (negative && v <= 1u64 << 60) {
             let sv = if negative { -(v as i64) } else { v as i64 };
             return ((sv << 3) as u64) | TAG_SMALL;
         }

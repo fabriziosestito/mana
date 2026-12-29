@@ -334,7 +334,7 @@ pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
                 unsafe {
                     *t = (2 << 8) | KIND_TUPLE;
                     *t.add(1) = f;
-                    *t.add(2) = ((a << 3) as u64) | TAG_SMALL;
+                    *t.add(2) = (a << 3) | TAG_SMALL;
                 }
                 fr[3] = t as u64;
                 let cell = alloc_nursery(ctx, 2);

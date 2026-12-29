@@ -19,10 +19,10 @@ impl ObjCache {
     pub(crate) fn get(&self, key: &blake3::Hash) -> Option<PathBuf> {
         let p = self.path_for(key);
         let meta = std::fs::metadata(&p).ok()?;
-        if let Ok(age) = meta.modified().and_then(|m| {
-            m.elapsed()
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-        }) {
+        if let Ok(age) = meta
+            .modified()
+            .and_then(|m| m.elapsed().map_err(std::io::Error::other))
+        {
             if age.as_secs() > 3600 {
                 let _ = filetime_touch(&p);
                 let _ = filetime_touch(&p.with_extension("warn"));
@@ -63,10 +63,10 @@ impl ObjCache {
     pub fn trim(&self) {
         let stamp = self.root.join("obj").join("trim.stamp");
         if let Ok(meta) = std::fs::metadata(&stamp) {
-            if let Ok(age) = meta.modified().and_then(|m| {
-                m.elapsed()
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-            }) {
+            if let Ok(age) = meta
+                .modified()
+                .and_then(|m| m.elapsed().map_err(std::io::Error::other))
+            {
                 if age.as_secs() < 24 * 3600 {
                     return;
                 }

@@ -238,7 +238,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             })
             .sum();
         let at_least = rest || !all_const;
-        if !at_least && const_total_bits % 8 != 0 {
+        if !at_least && !const_total_bits.is_multiple_of(8) {
             self.builder.build_unconditional_branch(fail).map_err(be)?;
             let dead = self.ctx.append_basic_block(f, "bm.dead");
             self.builder.position_at_end(dead);
@@ -290,7 +290,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let mut static_bits: u64 = 0;
         for (spec, seg) in specs.iter().zip(segs) {
             if prefix_static
-                && static_bits % 8 != 0
+                && !static_bits.is_multiple_of(8)
                 && !matches!(
                     spec.kind,
                     SegKind::Int {
@@ -365,7 +365,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         let v = self.retag_int(masked)?;
                         self.match_pattern(f, v, &seg.value, scope, fail)?;
                         static_bits += s;
-                        if static_bits % 8 == 0 {
+                        if static_bits.is_multiple_of(8) {
                             off = self.i64t.const_int(static_bits / 8, false);
                         }
                         continue;

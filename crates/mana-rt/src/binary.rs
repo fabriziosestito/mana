@@ -46,11 +46,11 @@ pub(crate) unsafe fn bin_bytes_unguarded<'a>(t: u64) -> &'a [u8] {
 }
 
 pub(crate) fn alloc_bin(ctx: &mut ProcCtx, bytes: usize) -> *mut u64 {
-    let words = 1 + (bytes + 7) / 8;
+    let words = 1 + bytes.div_ceil(8);
     let p = alloc_nursery(ctx, words);
     unsafe {
         *p = ((bytes as u64) << 8) | KIND_BIN;
-        if bytes % 8 != 0 {
+        if !bytes.is_multiple_of(8) {
             *p.add(words - 1) = 0;
         }
     }
@@ -66,7 +66,7 @@ pub extern "C" fn mana_rt_bin_alloc(ctx: *mut ProcCtx, nbytes: u64) -> u64 {
 pub extern "C" fn mana_rt_bin_alloc_eternal(ctx: *mut ProcCtx, nbytes: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let bytes = nbytes as usize;
-    let words = 1 + (bytes + 7) / 8;
+    let words = 1 + bytes.div_ceil(8);
     let p = alloc_space(words);
     ctx.global.eternal.lock().push((p as usize, false));
     unsafe {

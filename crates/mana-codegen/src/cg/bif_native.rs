@@ -875,7 +875,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        return match (name, argv.len()) {
+        match (name, argv.len()) {
             ("start", 0) | ("start_link", 0) => self.atom_term("ok"),
             ("seconds", 1) | ("minutes", 1) | ("hours", 1) => {
                 let factor: u64 = match name {
@@ -916,7 +916,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             _ => Err(format!("unsupported BIF timer:{}/{}", name, argv.len())),
-        };
+        }
     }
 
     pub(crate) fn compile_file_bif(

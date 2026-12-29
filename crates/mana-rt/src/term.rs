@@ -56,7 +56,7 @@ pub(crate) fn payload_words(header: u64) -> usize {
         KIND_FLOAT => 1,
         KIND_FUN => 1 + fun_captures(header),
         KIND_MAP => 2 * (header >> 8) as usize,
-        KIND_BIN => ((header >> 8) as usize + 7) / 8,
+        KIND_BIN => ((header >> 8) as usize).div_ceil(8),
         KIND_SUBBIN => 2,
         KIND_BIGNUM => (header >> 9) as usize,
         _ => 0,
@@ -396,11 +396,11 @@ pub(crate) fn atom_intern(bytes: &[u8]) -> u64 {
     if let Some(&a) = map.get(bytes) {
         return a;
     }
-    let words = 1 + (bytes.len() + 7) / 8;
+    let words = 1 + bytes.len().div_ceil(8);
     let p = alloc_space(words);
     unsafe {
         *p = bytes.len() as u64;
-        if bytes.len() % 8 != 0 {
+        if !bytes.len().is_multiple_of(8) {
             *p.add(words - 1) = 0;
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(1) as *mut u8, bytes.len());
