@@ -360,11 +360,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             if !is_true_atom(&clause.guard) {
                 let g = self.compile_value(f, &clause.guard, &mut cscope)?;
-                let t = self.atom_term("true")?;
-                let ok = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, g, t, "guard.ok")
-                    .map_err(be)?;
+                let (ok, _) = self.bool_operand(g)?;
                 let body_bb = self.ctx.append_basic_block(f, &format!("body{}", i));
                 self.builder
                     .build_conditional_branch(ok, body_bb, next)

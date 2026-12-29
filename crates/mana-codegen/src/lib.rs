@@ -72,7 +72,7 @@ use inkwell::types::{BasicMetadataTypeEnum, FunctionType, IntType, PointerType};
 use inkwell::values::LLVMTailCallKind;
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, CallSiteValue, FunctionValue, GlobalValue,
-    InstructionValue, IntValue, PointerValue, ValueKind,
+    InstructionOpcode, InstructionValue, IntValue, PointerValue, ValueKind,
 };
 use inkwell::AddressSpace;
 use inkwell::IntPredicate;

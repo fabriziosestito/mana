@@ -92,12 +92,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .builder
                     .build_int_compare(pred, a, b, "cmp.i")
                     .map_err(be)?;
-                let vf = self.bool_term(cf)?;
                 let fast_end = self.builder.get_insert_block().unwrap();
                 self.builder.build_unconditional_branch(merge).map_err(be)?;
 
                 self.builder.position_at_end(slow);
-                let vs = match name {
+                let cs = match name {
                     "=:=" | "=/=" => {
                         let call = self
                             .builder
@@ -109,16 +108,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             .map_err(be)?;
                         let r = call_result(call)?.into_int_value();
                         let want = if name == "=:=" { 1 } else { 0 };
-                        let c = self
-                            .builder
-                            .build_int_compare(
-                                IntPredicate::EQ,
-                                r,
-                                self.i64t.const_int(want, false),
-                                "eqx.c",
-                            )
-                            .map_err(be)?;
-                        self.bool_term(c)?
+                        self.builder.build_int_compare(
+                            IntPredicate::EQ,
+                            r,
+                            self.i64t.const_int(want, false),
+                            "eqx.c",
+                        )
                     }
                     _ => {
                         let call = self
@@ -130,20 +125,21 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             )
                             .map_err(be)?;
                         let r = call_result(call)?.into_int_value();
-                        let c = self
-                            .builder
+                        self.builder
                             .build_int_compare(pred, r, self.i64t.const_zero(), "ord.c")
-                            .map_err(be)?;
-                        self.bool_term(c)?
                     }
-                };
+                }
+                .map_err(be)?;
                 let slow_end = self.builder.get_insert_block().unwrap();
                 self.builder.build_unconditional_branch(merge).map_err(be)?;
 
                 self.builder.position_at_end(merge);
-                let phi = self.builder.build_phi(self.i64t, "cmp.v").map_err(be)?;
-                phi.add_incoming(&[(&vf, fast_end), (&vs, slow_end)]);
-                Ok(phi.as_basic_value().into_int_value())
+                let phi = self
+                    .builder
+                    .build_phi(self.ctx.bool_type(), "cmp.c")
+                    .map_err(be)?;
+                phi.add_incoming(&[(&cf, fast_end), (&cs, slow_end)]);
+                self.bool_term(phi.as_basic_value().into_int_value())
             }
             ("/", 2) => {
                 let call = self
@@ -305,6 +301,45 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         v.map(Some)
     }
 
+    /// Returns whether `v` is `true`, and whether it is a boolean. LLVM does not
+    /// fold a comparison of two atoms, so the result of `bool_term` is matched
+    /// here.
+    pub(crate) fn bool_operand(
+        &self,
+        v: IntValue<'ctx>,
+    ) -> CgResult<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let (t, fa) = (self.atom_term("true")?, self.atom_term("false")?);
+        let bool = self.ctx.bool_type();
+        if v == t || v == fa {
+            return Ok((
+                bool.const_int((v == t) as u64, false),
+                bool.const_all_ones(),
+            ));
+        }
+        if let Some(i) = v.as_instruction_value() {
+            let operand = |n| i.get_operand(n).and_then(|o| o.value());
+            if i.get_opcode() == InstructionOpcode::Select
+                && operand(1) == Some(t.into())
+                && operand(2) == Some(fa.into())
+            {
+                if let Some(cond) = operand(0) {
+                    return Ok((cond.into_int_value(), bool.const_all_ones()));
+                }
+            }
+        }
+        let is = |atom, name| {
+            self.builder
+                .build_int_compare(IntPredicate::EQ, v, atom, name)
+                .map_err(be)
+        };
+        let is_true = is(t, "is.true")?;
+        let ok = self
+            .builder
+            .build_or(is_true, is(fa, "is.false")?, "isbool")
+            .map_err(be)?;
+        Ok((is_true, ok))
+    }
+
     pub(crate) fn bif_type_tests(
         &self,
         f: FunctionValue<'ctx>,
@@ -313,40 +348,23 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<Option<IntValue<'ctx>>> {
         let v: CgResult<IntValue<'ctx>> = match (name, argv.len()) {
             ("and", 2) | ("or", 2) | ("xor", 2) => {
-                let t = self.atom_term("true")?;
-                let a = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[0], t, "a")
-                    .map_err(be)?;
-                let b = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[1], t, "b")
-                    .map_err(be)?;
+                let (a, a_ok) = self.bool_operand(argv[0])?;
+                let (b, b_ok) = self.bool_operand(argv[1])?;
+                let ok = self.builder.build_and(a_ok, b_ok, "bools").map_err(be)?;
+                self.guard_badarg(f, ok)?;
                 let r = match name {
                     "and" => self.builder.build_and(a, b, "and"),
                     "or" => self.builder.build_or(a, b, "or"),
                     _ => self.builder.build_xor(a, b, "xor"),
                 }
                 .map_err(be)?;
-                let fa = self.atom_term("false")?;
-                Ok(self
-                    .builder
-                    .build_select(r, t, fa, "bool")
-                    .map_err(be)?
-                    .into_int_value())
+                self.bool_term(r)
             }
             ("not", 1) => {
-                let t = self.atom_term("true")?;
-                let fa = self.atom_term("false")?;
-                let a = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[0], t, "a")
-                    .map_err(be)?;
-                Ok(self
-                    .builder
-                    .build_select(a, fa, t, "not")
-                    .map_err(be)?
-                    .into_int_value())
+                let (a, ok) = self.bool_operand(argv[0])?;
+                self.guard_badarg(f, ok)?;
+                let r = self.builder.build_not(a, "not").map_err(be)?;
+                self.bool_term(r)
             }
             ("is_integer", 1) => {
                 let tag = self.tag_of(argv[0])?;
@@ -421,17 +439,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bool_term(c)
             }
             ("is_boolean", 1) => {
-                let t = self.atom_term("true")?;
-                let fa = self.atom_term("false")?;
-                let a = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[0], t, "ib.t")
-                    .map_err(be)?;
-                let b = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[0], fa, "ib.f")
-                    .map_err(be)?;
-                let c = self.builder.build_or(a, b, "ib").map_err(be)?;
+                let (_, c) = self.bool_operand(argv[0])?;
                 self.bool_term(c)
             }
             ("is_tuple", 1) | ("is_float", 1) | ("is_function", 1) => {

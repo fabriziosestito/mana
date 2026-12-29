@@ -45,14 +45,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     pub(crate) fn atom_term(&self, name: &str) -> CgResult<IntValue<'ctx>> {
-        let global = self.atom_global(name);
-        let as_int = self
-            .builder
-            .build_ptr_to_int(global.as_pointer_value(), self.i64t, "atom.addr")
-            .map_err(be)?;
-        self.builder
-            .build_or(as_int, self.i64t.const_int(TAG_ATOM, false), "atom")
-            .map_err(be)
+        Ok(self
+            .atom_global(name)
+            .as_pointer_value()
+            .const_to_int(self.i64t)
+            .const_add(self.i64t.const_int(TAG_ATOM, false)))
     }
 
     pub(crate) fn static_binary(&self, bytes: &[u8]) -> CgResult<IntValue<'ctx>> {
