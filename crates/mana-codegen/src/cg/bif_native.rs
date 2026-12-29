@@ -237,176 +237,42 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let quad = |helper: &str| {
-            self.rt_fn(helper, || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            })
-        };
-        let quint = |helper: &str| {
-            self.rt_fn(helper, || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            })
-        };
-        let call = match (name, argv.len()) {
-            ("new", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_new"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("info", 1) => self
-                .builder
-                .build_call(
-                    self.rt_pt_i64("mana_rt_ets_info"),
-                    &[self.ctx_val().into(), argv[0].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("select", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_select"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("match_delete", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_match_delete"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("insert", 2) | ("insert_new", 2) => self
-                .builder
-                .build_call(
-                    quad("mana_rt_ets_insert"),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        self.i64t
-                            .const_int((name == "insert_new") as u64, false)
-                            .into(),
-                    ],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("lookup", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_lookup"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("match", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_match"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("lookup_element", 3) => self
-                .builder
-                .build_call(
-                    quad("mana_rt_ets_lookup_element"),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        argv[2].into(),
-                    ],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("lookup_element", 4) => self
-                .builder
-                .build_call(
-                    quint("mana_rt_ets_lookup_element4"),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        argv[2].into(),
-                        argv[3].into(),
-                    ],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("delete", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_delete"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("take", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_take"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("member", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_member"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("delete_object", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_delete_object"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("select_count", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_select_count"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("select_delete", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_select_delete"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
+        // Some helpers take a last word that is not a term.
+        let (helper, flag) = match (name, argv.len()) {
+            ("new", 2) => ("mana_rt_ets_new", None),
+            ("info", 1) => ("mana_rt_ets_info", None),
+            ("insert", 2) => ("mana_rt_ets_insert", Some(0)),
+            ("insert_new", 2) => ("mana_rt_ets_insert", Some(1)),
+            ("lookup", 2) => ("mana_rt_ets_lookup", None),
+            ("lookup_element", 3) => ("mana_rt_ets_lookup_element", None),
+            ("lookup_element", 4) => ("mana_rt_ets_lookup_element4", None),
+            ("member", 2) => ("mana_rt_ets_member", None),
+            ("take", 2) => ("mana_rt_ets_take", None),
+            ("delete", 2) => ("mana_rt_ets_delete", None),
+            ("delete_object", 2) => ("mana_rt_ets_delete_object", None),
+            ("match", 2) => ("mana_rt_ets_match", None),
+            ("match_delete", 2) => ("mana_rt_ets_match_delete", None),
+            ("select", 2) => ("mana_rt_ets_select", None),
+            ("select_count", 2) => ("mana_rt_ets_select_count", None),
+            ("select_delete", 2) => ("mana_rt_ets_select_delete", None),
             // TODO(ets): whole-table delete returns true and does nothing.
             ("delete", 1) => return self.atom_term("true"),
             _ => return Err(format!("unsupported BIF ets:{}/{}", name, argv.len())),
         };
+        let mut call_args: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+        call_args.extend(argv.iter().map(|a| BasicMetadataValueEnum::from(*a)));
+        if let Some(v) = flag {
+            call_args.push(self.i64t.const_int(v, false).into());
+        }
+        let callee = self.rt_fn(helper, || {
+            let mut params = vec![BasicMetadataTypeEnum::IntType(self.i64t); call_args.len()];
+            params[0] = BasicMetadataTypeEnum::PointerType(self.ptrt);
+            self.i64t.fn_type(&params, false)
+        });
+        let call = self
+            .builder
+            .build_call(callee, &call_args, "ets")
+            .map_err(be)?;
         let v = call_result(call)?.into_int_value();
         self.check_exc(f, v)
     }
