@@ -192,8 +192,11 @@ pub extern "C" fn mana_rt_unique_integer(_ctx: *mut ProcCtx) -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_is_record(t: u64, tag: u64, size: u64) -> u64 {
-    if size & TAG_MASK != TAG_SMALL || t & TAG_MASK != TAG_BOXED || t == 0 {
+pub extern "C" fn mana_rt_is_record(ctx: *mut ProcCtx, t: u64, tag: u64, size: u64) -> u64 {
+    if size & TAG_MASK != TAG_SMALL || tag & TAG_MASK != TAG_ATOM {
+        return raise_badarg(unsafe { &mut *ctx });
+    }
+    if t & TAG_MASK != TAG_BOXED || t == 0 {
         return known().false_a;
     }
     let want = (size as i64 >> 3) as usize;

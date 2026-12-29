@@ -76,6 +76,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.builder.build_return(Some(&v)).map_err(be)?;
                 Ok(())
             }
+            Expr::PrimOp { name, args } if name == "raw_raise" => {
+                let v = self.compile_raw_raise(f, args, scope)?;
+                self.pop_frame()?;
+                self.builder.build_return(Some(&v)).map_err(be)?;
+                Ok(())
+            }
             Expr::PrimOp { name, args } if is_raise(name) => {
                 self.compile_raise(f, name, args, scope)?;
                 self.builder.build_unreachable().map_err(be)?;
@@ -391,6 +397,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         Ok(v)
                     }
                 }
+            }
+            Expr::PrimOp { name, args } if name == "raw_raise" => {
+                self.compile_raw_raise(f, args, scope)
             }
             Expr::PrimOp { name, args } if is_raise(name) => {
                 self.compile_raise(f, name, args, scope)?;

@@ -147,6 +147,34 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
+    /// The class is an atom, so a collection in the reason does not move it.
+    /// TODO(stacktraces): the slot does not hold a real stacktrace.
+    fn raise_args(
+        &self,
+        f: FunctionValue<'ctx>,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let class = self.compile_value(f, &args[0], scope)?;
+        let reason = self.compile_value(f, &args[1], scope)?;
+        Ok((class, reason))
+    }
+
+    /// erlc turns `erlang:raise/3` in a catch clause into 'raw_raise'. As in
+    /// the BIF, a class that is not valid makes the result the atom badarg.
+    pub(crate) fn compile_raw_raise(
+        &self,
+        f: FunctionValue<'ctx>,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        let was = self.eternal_alloc.replace(true);
+        let values = self.raise_args(f, args, scope);
+        self.eternal_alloc.set(was);
+        let (class, reason) = values?;
+        self.call_runtime(f, "mana_rt_raise", &[class, reason, self.nil()])
+    }
+
     pub(crate) fn compile_raise(
         &self,
         f: FunctionValue<'ctx>,
@@ -157,14 +185,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let was = self.eternal_alloc.replace(true);
         let result: CgResult<(IntValue<'ctx>, IntValue<'ctx>)> = (|| {
             let (class, reason) = match name {
-                // TODO(stacktraces): the slot does not hold a real stacktrace.
-                // The class is an atom, so a collection in the reason does not
-                // move it.
-                "raise" | "raw_raise" if args.len() >= 2 => {
-                    let class = self.compile_value(f, &args[0], scope)?;
-                    let reason = self.compile_value(f, &args[1], scope)?;
-                    (class, reason)
-                }
+                "raise" | "raw_raise" if args.len() >= 2 => self.raise_args(f, args, scope)?,
                 "exit" => {
                     let reason = match args.first() {
                         Some(a) => self.compile_value(f, a, scope)?,

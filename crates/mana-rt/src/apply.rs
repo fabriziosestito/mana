@@ -398,6 +398,55 @@ pub(crate) fn fun_arity(fun: u64) -> Option<usize> {
     (header & 0xff == KIND_FUN).then_some((header >> 8) as usize & 0xff)
 }
 
+/// The result of `is_function/2` for an arity that no compiled fun has.
+#[no_mangle]
+pub extern "C" fn mana_rt_unused_arity(ctx: *mut ProcCtx, arity: u64) -> u64 {
+    match int_mag(arity) {
+        Some((false, _)) => known().false_a,
+        _ => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+/// `erlang:raise/3`. An invalid argument is not an exception: the result is
+/// the atom badarg.
+#[no_mangle]
+pub extern "C" fn mana_rt_raise(ctx: *mut ProcCtx, class: u64, reason: u64, trace: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let valid_class =
+        class & TAG_MASK == TAG_ATOM && matches!(atom_bytes(class), b"error" | b"exit" | b"throw");
+    if !valid_class || !is_stacktrace(trace) {
+        return known().badarg;
+    }
+    ctx.exc_class = class;
+    ctx.exc_reason = reason;
+    EXC_SENTINEL
+}
+
+/// The same test as `raise_3` in the BEAM runtime. It does not look at the
+/// arity or the arguments of an entry.
+fn is_stacktrace(mut trace: u64) -> bool {
+    let is_atom = |t: u64| t & TAG_MASK == TAG_ATOM;
+    while trace & TAG_MASK == TAG_CONS {
+        let cell = (trace & !TAG_MASK) as *const u64;
+        let (entry, next) = unsafe { (*cell, *cell.add(1)) };
+        let Some(entry) = tuple_elems(entry) else {
+            return false;
+        };
+        let location = match *entry {
+            [fun, _] if fun_arity(fun).is_some() => NIL,
+            [fun, _, location] if fun_arity(fun).is_some() => location,
+            [m, f, _] if is_atom(m) && is_atom(f) => NIL,
+            [m, f, _, location] if is_atom(m) && is_atom(f) => location,
+            _ => return false,
+        };
+        if location != NIL && location & TAG_MASK != TAG_CONS {
+            return false;
+        }
+        trace = next;
+    }
+    trace == NIL
+}
+
 pub(crate) fn apply_fun(ctx: &mut ProcCtx, fun: u64, args: &[u64]) -> u64 {
     if fun_arity(fun) != Some(args.len()) {
         return raise_bad_fun(ctx, fun, args);

@@ -16,9 +16,21 @@ pub(crate) fn valid_timeout(args: &[Expr]) -> bool {
     }
 }
 
-pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
+pub(crate) fn erlang_may_raise(name: &str, args: &[Expr]) -> bool {
+    match (name, args) {
+        ("is_function", [_, arity]) => {
+            return !matches!(arity, Expr::Lit(Literal::Int(n)) if *n >= 0);
+        }
+        ("is_record", [_, tag, size]) => {
+            return !matches!(
+                (tag, size),
+                (Expr::Lit(Literal::Atom(_)), Expr::Lit(Literal::Int(_)))
+            );
+        }
+        _ => {}
+    }
     matches!(
-        (name, arity),
+        (name, args.len()),
         ("error", 1)
             | ("error", 2)
             | ("error", 3)
@@ -633,7 +645,7 @@ pub(crate) fn expr_may_raise(
                 return true;
             }
             let callee = if module == "erlang" {
-                erlang_may_raise(name, args.len())
+                erlang_may_raise(name, args)
             } else {
                 raise_set.contains(&(
                     module.clone(),
@@ -854,7 +866,7 @@ pub(crate) fn cond_may_raise(
                 return;
             }
             if module == "erlang" {
-                if erlang_may_raise(name, args.len()) {
+                if erlang_may_raise(name, args) {
                     *base = true;
                 }
             } else {

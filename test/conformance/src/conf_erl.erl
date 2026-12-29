@@ -1,7 +1,7 @@
 %% The Erlang part of Conf.Erl.
 -module(conf_erl).
 -export([booleans/0, map_generators/0, comprehensions/0, zip_generators/0, value_lists/0]).
--export([shifts/0, map_arguments/0]).
+-export([invalid_raises/0, invalid_tests/0, shifts/0, map_arguments/0]).
 
 %% 'not', 'and', 'or', and 'xor' take only booleans. In a guard, another operand
 %% makes the clause fail.
@@ -136,6 +136,34 @@ shifts() ->
     show([catcher(fun() -> id(X) bsr id(N) end) || X <- [0, 1, -1, Big, -Big, a], N <- Far]),
     show(catcher(fun() -> (id(1) bsl id(4194239)) bsr 4194230 end)),
     show(catcher(fun() -> id(1) bsl id(4194240) end)).
+
+invalid_tests() ->
+    F = fun(_, _) -> ok end,
+    Big = 1 bsl 70,
+    Arities = [2, 0, 255, 256, 258, (1 bsl 56) + 2, Big, -1, -Big, a, 2.0, []],
+    show([{catcher(fun() -> is_function(id(X), id(A)) end), has_arity(X, A), has_other_arity(X, A)}
+          || X <- [F, a], A <- Arities]),
+    show([catcher(fun() -> is_record(id(X), id(Tag), id(N)) end)
+          || X <- [{r, 1}, {}, a], Tag <- [r, q, 1], N <- [2, 0, -1, a, 2.0, Big]]),
+    show([catcher(fun() -> abs(id(X)) end) || X <- [-1, -1.5, -Big, a, [], {}]]).
+
+has_arity(F, A) when is_function(F, A) -> yes;
+has_arity(_, _) -> no.
+
+has_other_arity(F, A) when not is_function(F, A) -> yes;
+has_other_arity(_, _) -> no.
+
+%% A result of badarg means that the call did not raise.
+invalid_raises() ->
+    F = fun(_, _) -> ok end,
+    Traces = [[], [{a, b, 1}], [{a, b, [1], [{line, 1}]}, {F, [1, 2]}, {F, 2, []}], [{a, b, x, [x]}],
+              foo, [foo], [{a, b}], [{a, b, 1} | x], [{a, b, 1, x}], [{1, b, 1}], [{F, 2, x}]],
+    show([catcher(fun() -> erlang:raise(id(error), why, id(T)) end) || T <- Traces]),
+    show([catcher(fun() -> erlang:raise(id(C), why, []) end) || C <- [exit, throw, foo, 1]]),
+    show([catcher(fun() -> reraise(id(C)) end) || C <- [exit, throw, foo, 1]]).
+
+reraise(Class) ->
+    try hd(id([])) catch _:R:Trace -> erlang:raise(Class, R, Trace) end.
 
 catcher(F) ->
     try F() catch Class:Reason -> {Class, Reason} end.

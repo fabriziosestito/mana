@@ -465,7 +465,33 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bool_term(c)
             }
             ("is_function", 2) => {
+                // Every fun has an arity below 256. The runtime tests the rest.
                 let arity = argv[1];
+                let small = self.small_test(arity, None)?;
+                let limit = self.i64t.const_int(255, false);
+                let in_range = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULE, self.untag_int(arity)?, limit, "ar.rng")
+                    .map_err(be)?;
+                let usual = self
+                    .builder
+                    .build_and(small, in_range, "ar.ok")
+                    .map_err(be)?;
+                let test_bb = self.ctx.append_basic_block(f, "isf2.test");
+                let odd_bb = self.ctx.append_basic_block(f, "isf2.odd");
+                let done_bb = self.ctx.append_basic_block(f, "isf2.done");
+                self.builder
+                    .build_conditional_branch(usual, test_bb, odd_bb)
+                    .map_err(be)?;
+
+                self.builder.position_at_end(odd_bb);
+                let odd = self.call_runtime(f, "mana_rt_unused_arity", &[arity])?;
+                let odd_end = self.builder.get_insert_block().unwrap();
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .map_err(be)?;
+
+                self.builder.position_at_end(test_bb);
                 let c = self.kind_test(f, argv[0], |s, header| {
                     let ka = s
                         .builder
@@ -487,7 +513,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .build_int_compare(IntPredicate::EQ, ka, want, "isf2")
                         .map_err(be)
                 })?;
-                self.bool_term(c)
+                let tested = self.bool_term(c)?;
+                let test_end = self.builder.get_insert_block().unwrap();
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .map_err(be)?;
+
+                self.builder.position_at_end(done_bb);
+                let phi = self.builder.build_phi(self.i64t, "isf2.v").map_err(be)?;
+                phi.add_incoming(&[(&tested, test_end), (&odd, odd_end)]);
+                Ok(phi.as_basic_value().into_int_value())
             }
             ("is_number", 1) => {
                 let tag = self.tag_of(argv[0])?;

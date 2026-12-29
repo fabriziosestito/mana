@@ -8,19 +8,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         argv: &[IntValue<'ctx>],
     ) -> CgResult<Option<IntValue<'ctx>>> {
         let v: CgResult<IntValue<'ctx>> = match (name, argv.len()) {
-            ("raise", 3) => {
-                // TODO(stacktraces): the code ignores the stacktrace argument.
-                let ctx = self.ctx_val();
-                self.mem_store(ctx, CTX_EXC_CLASS, argv[0], MemKind::Ctx)?;
-                self.mem_store(ctx, CTX_EXC_REASON, argv[1], MemKind::Ctx)?;
-                let target = self.unwind_target(f)?;
-                self.builder
-                    .build_unconditional_branch(target)
-                    .map_err(be)?;
-                let dead = self.ctx.append_basic_block(f, "raise3.dead");
-                self.builder.position_at_end(dead);
-                Ok(self.i64t.get_undef())
-            }
+            // TODO(stacktraces): the exception does not keep the stacktrace.
+            ("raise", 3) => self.call_runtime(f, "mana_rt_raise", argv),
             ("halt", 0..=2) => {
                 let status = argv.first().copied();
                 let status = status.unwrap_or(self.i64t.const_int(TAG_SMALL, false));
@@ -655,26 +644,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("is_record", 3) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_fn("mana_rt_is_record", || {
-                            self.i64t.fn_type(
-                                &[
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                ],
-                                false,
-                            )
-                        }),
-                        &[argv[0].into(), argv[1].into(), argv[2].into()],
-                        "isrec",
-                    )
-                    .map_err(be)?;
-                Ok(call_result(call)?.into_int_value())
-            }
+            ("is_record", 3) => self.call_runtime(f, "mana_rt_is_record", argv),
             ("fun_info", 1) => {
                 let call = self
                     .builder

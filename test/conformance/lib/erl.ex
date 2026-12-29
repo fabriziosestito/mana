@@ -10,6 +10,8 @@ defmodule Conf.Erl do
     :conf_erl.comprehensions()
     :conf_erl.zip_generators()
     :conf_erl.value_lists()
+    :conf_erl.invalid_raises()
+    :conf_erl.invalid_tests()
     :conf_erl.shifts()
     :conf_erl.map_arguments()
     :ok
