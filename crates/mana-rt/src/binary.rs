@@ -93,7 +93,13 @@ pub extern "C" fn mana_rt_bin_len_check(t: u64, n: u64, at_least: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_bin_read_int(bin: u64, off: u64, nbytes: u64, flags: u64) -> u64 {
+pub extern "C" fn mana_rt_bin_read_int(
+    ctx: *mut ProcCtx,
+    bin: u64,
+    off: u64,
+    nbytes: u64,
+    flags: u64,
+) -> u64 {
     let Some((p, len)) = bin_parts(bin) else {
         return EXC_SENTINEL;
     };
@@ -101,13 +107,14 @@ pub extern "C" fn mana_rt_bin_read_int(bin: u64, off: u64, nbytes: u64, flags: u
     if off + nbytes > len {
         return EXC_SENTINEL;
     }
+    let (little, signed) = (flags & 1 != 0, flags & 2 != 0);
     if nbytes > 8 {
-        // TODO(bignum-segments): BEAM succeeds here.
-        return EXC_SENTINEL;
+        let bytes = unsafe { std::slice::from_raw_parts(p.add(off), nbytes) };
+        return read_wide_int(unsafe { &mut *ctx }, bytes, little, signed);
     }
     let mut v: u64 = 0;
     unsafe {
-        if flags & 1 != 0 {
+        if little {
             for i in (0..nbytes).rev() {
                 v = (v << 8) | *p.add(off + i) as u64;
             }
@@ -117,23 +124,39 @@ pub extern "C" fn mana_rt_bin_read_int(bin: u64, off: u64, nbytes: u64, flags: u
             }
         }
     }
-    let sv = if flags & 2 != 0 && nbytes > 0 {
-        let shift = 64 - 8 * nbytes.min(8) as u32;
-        if shift > 0 {
-            ((v << shift) as i64) >> shift
-        } else {
-            v as i64
-        }
-    } else {
-        v as i64
-    };
-    if nbytes >= 8 && (sv >> 60 != 0 && sv >> 60 != -1) {
-        eprintln!(
-            "mana: TODO(bignum-segments): 64-bit binary segment value out of small-int range"
-        );
-        std::process::abort();
+    let mut negative = false;
+    if signed && nbytes > 0 {
+        let shift = 64 - 8 * nbytes as u32;
+        let sv = ((v << shift) as i64) >> shift;
+        negative = sv < 0;
+        v = sv as u64;
     }
-    ((sv << 3) as u64) | TAG_SMALL
+    // The bits that a small integer drops are copies of its sign.
+    if v >> 60 == if negative { 0xf } else { 0 } {
+        return (v << 3) | TAG_SMALL;
+    }
+    let mag = if negative { v.wrapping_neg() } else { v };
+    make_int_mag(unsafe { &mut *ctx }, negative, &[mag])
+}
+
+fn read_wide_int(ctx: &mut ProcCtx, bytes: &[u8], little: bool, signed: bool) -> u64 {
+    let mut le = bytes.to_vec();
+    if !little {
+        le.reverse();
+    }
+    let negative = signed && le.last().is_some_and(|&b| b >= 0x80);
+    if negative {
+        negate_le(&mut le);
+    }
+    make_int_mag(ctx, negative, &bigint::mag_from_bytes_le(&le))
+}
+
+/// Negates a little-endian two's complement number.
+fn negate_le(le: &mut [u8]) {
+    let mut carry = true;
+    for b in le {
+        (*b, carry) = (!*b).overflowing_add(carry as u8);
+    }
 }
 
 #[no_mangle]
@@ -274,26 +297,28 @@ pub extern "C" fn mana_rt_bin_write_int(
     little: u64,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let v: u64 = if val & TAG_MASK == TAG_SMALL {
-        (val as i64 >> 3) as u64
-    } else if let Some((neg, mag)) = bignum_parts(val) {
-        let lo = mag[0];
-        if neg {
-            lo.wrapping_neg()
-        } else {
-            lo
+    let (p, _) = bin_parts(bin).unwrap();
+    let (off, nbytes) = (off as usize, nbytes as usize);
+    let out = unsafe { std::slice::from_raw_parts_mut((p as *mut u8).add(off), nbytes) };
+    if val & TAG_MASK == TAG_SMALL {
+        let v = val as i64 >> 3;
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = (v >> (8 * i).min(63)) as u8;
+        }
+    } else if let Some((negative, mag)) = bignum_parts(val) {
+        for (i, b) in out.iter_mut().enumerate() {
+            *b = mag
+                .get(i / 8)
+                .map_or(0, |limb| (limb >> (8 * (i % 8))) as u8);
+        }
+        if negative {
+            negate_le(out);
         }
     } else {
         return raise_badarg(ctx);
-    };
-    let (p, _) = bin_parts(bin).unwrap();
-    let (off, nbytes) = (off as usize, nbytes as usize);
-    unsafe {
-        let p = p as *mut u8;
-        for i in 0..nbytes {
-            let byte = (v >> (8 * if little != 0 { i } else { nbytes - 1 - i })) as u8;
-            *p.add(off + i) = byte;
-        }
+    }
+    if little == 0 {
+        out.reverse();
     }
     0
 }

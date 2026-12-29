@@ -480,11 +480,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             continue;
                         }
                     }
-                    if matches!(size, SegSize::Bytes(n) if *n > 8) {
-                        return Err(
-                            "TODO(bignum-segments): binding integer segments over 64 bits".into(),
-                        );
-                    }
                     if prefix_static && matches!(size, SegSize::Bytes(1)) && !spec.signed {
                         let base = self.bin_base_addr(f, subject)?;
                         let bp = self
@@ -521,6 +516,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             self.rt_fn("mana_rt_bin_read_int", || {
                                 self.i64t.fn_type(
                                     &[
+                                        BasicMetadataTypeEnum::PointerType(self.ptrt),
                                         BasicMetadataTypeEnum::IntType(self.i64t),
                                         BasicMetadataTypeEnum::IntType(self.i64t),
                                         BasicMetadataTypeEnum::IntType(self.i64t),
@@ -530,6 +526,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                                 )
                             }),
                             &[
+                                self.ctx_val().into(),
                                 subject.into(),
                                 off.into(),
                                 nbytes.into(),

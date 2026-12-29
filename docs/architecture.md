@@ -183,7 +183,6 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - A regex match does not yield. The match limit is that of BEAM and ends most runaway matches.
 - Compressed bytes differ, and deflate always uses a 32K window.
 - Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
-- Integer segments in binaries are limited to 64 bits, and a 64-bit value that does not fit a small aborts (`TODO(bignum-segments)`).
 - Stacktraces are not built (`TODO(stacktraces)`).
 - ETS supports part of the match spec language and part of the functions of `ets` (`TODO(ets)`).
 - Process stacks have a fixed size (`TODO(stacks)`).

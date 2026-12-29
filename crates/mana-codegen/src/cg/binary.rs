@@ -160,8 +160,12 @@ pub(crate) fn parse_seg_spec(spec: &mana_syntax::BinSpec) -> Result<SegSpec, Str
 }
 
 pub(crate) fn big_to_bytes(dec: &str, nbytes: usize, little: bool) -> Result<Vec<u8>, String> {
+    let (negative, magnitude) = match dec.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, dec),
+    };
     let mut digits: Vec<u8> = Vec::with_capacity(dec.len());
-    for c in dec.bytes() {
+    for c in magnitude.bytes() {
         if !c.is_ascii_digit() {
             return Err(format!("bad big-integer literal '{}'", dec));
         }
@@ -184,6 +188,12 @@ pub(crate) fn big_to_bytes(dec: &str, nbytes: usize, little: bool) -> Result<Vec
     }
     le.resize(nbytes, 0);
     le.truncate(nbytes);
+    if negative {
+        let mut carry = true;
+        for b in &mut le {
+            (*b, carry) = (!*b).overflowing_add(carry as u8);
+        }
+    }
     if !little {
         le.reverse();
     }
