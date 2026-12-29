@@ -224,6 +224,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         nargs: usize,
         tail: bool,
     ) -> CgResult<CallSiteValue<'ctx>> {
+        let mut full_args = argv.to_vec();
+        full_args.push(fun_val.into());
+
         let bad = self.ctx.append_basic_block(f, "badfun");
         let check_hdr = self.ctx.append_basic_block(f, "fun.hdr");
         let good = self.ctx.append_basic_block(f, "fun.call");
@@ -258,11 +261,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
         self.builder.position_at_end(bad);
         {
-            let reason = self.eternal_pair("badfun", fun_val)?;
-            let class = self.atom_term("error")?;
-            let ctx = self.ctx_val();
-            self.mem_store(ctx, CTX_EXC_CLASS, class, MemKind::Ctx)?;
-            self.mem_store(ctx, CTX_EXC_REASON, reason, MemKind::Ctx)?;
+            let mut packed = self.pack_args(&full_args)?;
+            packed.push(self.i64t.const_int(nargs as u64, false).into());
+            self.builder
+                .build_call(
+                    self.rt_fn("mana_rt_bad_fun", || self.c_fn_type(NREG + 1)),
+                    &packed,
+                    "",
+                )
+                .map_err(be)?;
             let target = self.unwind_target(f)?;
             self.builder
                 .build_unconditional_branch(target)
@@ -275,8 +282,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .builder
             .build_int_to_ptr(code, self.ptrt, "code.ptr")
             .map_err(be)?;
-        let mut full_args = argv.to_vec();
-        full_args.push(fun_val.into());
         let packed = self.pack_args(&full_args)?;
         let call = self
             .builder

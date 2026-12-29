@@ -356,17 +356,77 @@ pub extern "C" fn mana_rt_apply_fun(ctx: *mut ProcCtx, fun: u64, args: u64) -> u
     let Ok((argv, n)) = unpack_args(args) else {
         return raise_badarg(ctx);
     };
+    apply_fun(ctx, fun, &argv[..n])
+}
+
+/// The arity of `fun`, or `None` if it is not a fun.
+pub(crate) fn fun_arity(fun: u64) -> Option<usize> {
     if fun & TAG_MASK != TAG_BOXED || fun == 0 {
-        return raise_badarg(ctx);
+        return None;
     }
     let header = unsafe { *(fun as *const u64) };
-    if header & 0xff != KIND_FUN || (header >> 8) & 0xff != n as u64 {
-        // A wrong kind or arity raises a bare badarg. A badarity tuple
-        // carries a stacktrace-shaped payload that the runtime does not
-        // build. TODO(stacktraces) tracks this.
-        return raise_badarg(ctx);
+    (header & 0xff == KIND_FUN).then_some((header >> 8) as usize & 0xff)
+}
+
+pub(crate) fn apply_fun(ctx: &mut ProcCtx, fun: u64, args: &[u64]) -> u64 {
+    if fun_arity(fun) != Some(args.len()) {
+        return raise_bad_fun(ctx, fun, args);
     }
-    unsafe { call_fun_code(ctx, FunCode::of_fun(fun), &argv[..n], fun) }
+    unsafe { call_fun_code(ctx, FunCode::of_fun(fun), args, fun) }
+}
+
+/// Raises `{badfun, Fun}` or `{badarity, {Fun, Args}}`.
+fn raise_bad_fun(ctx: &mut ProcCtx, fun: u64, args: &[u64]) -> u64 {
+    if fun_arity(fun).is_none() {
+        return raise_pair(ctx, atom_intern(b"badfun"), fun);
+    }
+    let mut roots = Roots::new(ctx);
+    let fun = roots.push(fun);
+    for &a in args {
+        roots.push(a);
+    }
+    let list = roots.push(NIL);
+    for i in (0..args.len()).rev() {
+        let cell = roots.cons(fun + 1 + i, list);
+        roots.set(list, cell);
+    }
+    let p = alloc_nursery(roots.ctx, 6);
+    unsafe {
+        *p = (2 << 8) | KIND_TUPLE;
+        *p.add(1) = atom_intern(b"badarity");
+        *p.add(2) = p.add(3) as u64;
+        *p.add(3) = (2 << 8) | KIND_TUPLE;
+        *p.add(4) = roots.get(fun);
+        *p.add(5) = roots.get(list);
+    }
+    roots.ctx.exc_class = atom_error();
+    roots.ctx.exc_reason = p as u64;
+    EXC_SENTINEL
+}
+
+/// Raises the error of a call that found no code for `nargs` arguments. The
+/// arguments and the fun arrive as for the call itself.
+#[no_mangle]
+pub extern "C" fn mana_rt_bad_fun(
+    ctx: *mut ProcCtx,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    x4: u64,
+    nargs: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let regs: [u64; NREG] = [x0, x1, x2, x3, x4];
+    let n = nargs as usize + 1;
+    let mut argv = if n <= NREG {
+        regs[..n].to_vec()
+    } else {
+        let spilled = unsafe { std::slice::from_raw_parts(ctx.argv_spill, n - (NREG - 1)) };
+        [&regs[..NREG - 1], spilled].concat()
+    };
+    let fun = argv.pop().unwrap();
+    raise_bad_fun(ctx, fun, &argv)
 }
 
 pub(crate) fn module_is_compiled(m: u64) -> bool {

@@ -390,6 +390,9 @@ pub extern "C" fn mana_rt_maps_update_with(ctx: *mut ProcCtx, key: u64, fun: u64
     let Some((p, n)) = map_parts(m) else {
         return raise_map_err(ctxr, true, m);
     };
+    if fun_arity(fun) != Some(1) {
+        return raise_badarg(ctxr);
+    }
     if map_index(p, n, key).is_err() {
         return raise_map_err(ctxr, false, key);
     }
@@ -426,6 +429,9 @@ pub extern "C" fn mana_rt_maps_update_with4(
     let Some((p, n)) = map_parts(m) else {
         return raise_map_err(ctxr, true, m);
     };
+    if fun_arity(fun) != Some(1) {
+        return raise_badarg(ctxr);
+    }
     if map_index(p, n, key).is_err() {
         return mana_rt_map_put(ctx, key, init, m);
     }
@@ -482,6 +488,9 @@ pub extern "C" fn mana_rt_maps_merge_with(ctx: *mut ProcCtx, fun: u64, m1: u64, 
     }
     if map_parts(m2).is_none() {
         return raise_map_err(ctx, true, m2);
+    }
+    if fun_arity(fun) != Some(3) {
+        return raise_badarg(ctx);
     }
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, fun, m1, m2];

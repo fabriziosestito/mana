@@ -369,7 +369,7 @@ pub(crate) fn make_coroutine(global: &'static Global, home: usize) -> ProcCoro {
             let (m, f, a) = unsafe { (*tp.add(1), *tp.add(2), *tp.add(3)) };
             mana_rt_apply3(ctx, m, f, a)
         } else {
-            unsafe { call_fun_code(ctx, FunCode::of_fun(cl), &[], cl) }
+            apply_fun(ctx_ref, cl, &[])
         }
     })
 }

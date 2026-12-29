@@ -7,6 +7,10 @@ pub extern "C" fn mana_rt_spawn_link(ctx: *mut ProcCtx, closure: u64) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn mana_rt_spawn_monitor(ctx: *mut ProcCtx, closure: u64) -> u64 {
+    // Unlike the other spawn functions, this one checks the arity.
+    if fun_arity(closure) != Some(0) {
+        return 0;
+    }
     spawn_fun(
         unsafe { &mut *ctx },
         closure,
@@ -16,15 +20,10 @@ pub extern "C" fn mana_rt_spawn_monitor(ctx: *mut ProcCtx, closure: u64) -> u64 
     .unwrap_or(0)
 }
 
-/// Returns `None` if `fun` is not a fun of arity 0.
+/// Returns `None` if `fun` is not a fun. A wrong arity is an error of the new
+/// process.
 fn spawn_fun(ctx: &mut ProcCtx, fun: u64, link: bool, monitor: Option<MonitorOpts>) -> Option<u64> {
-    if fun & TAG_MASK != TAG_BOXED || fun == 0 {
-        return None;
-    }
-    let header = unsafe { *(fun as *const u64) };
-    if header & 0xff != KIND_FUN || (header >> 8) & 0xff != 0 {
-        return None;
-    }
+    fun_arity(fun)?;
     let closure = promote_term(ctx, fun);
     Some(spawn_process(ctx, closure, link, monitor))
 }
@@ -42,7 +41,7 @@ pub(crate) fn spawn_mfa_inner(
     spawn_process(ctx, pending, link, monitor)
 }
 
-/// `closure` is a fun of arity 0 or an `{M, F, Args}` tuple. Returns the pid,
+/// `closure` is a fun or an `{M, F, Args}` tuple. Returns the pid,
 /// or `{Pid, Ref}` with `monitor`.
 fn spawn_process(
     ctx: &mut ProcCtx,

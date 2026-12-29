@@ -27,6 +27,8 @@ defmodule Conf.Exc do
     :erlang.display(catcher(fn -> case 7 do 1 -> :one end end))
     :erlang.display(catcher(fn -> not_a_fun() end))
 
+    bad_calls(&:lists.reverse/1)
+
     # after runs on both paths.
     :erlang.display(with_after(fn -> :fine end))
     :erlang.display(with_after(fn -> :erlang.throw(:oops) end))
@@ -36,6 +38,47 @@ defmodule Conf.Exc do
     :erlang.display(churn(3000, 0))
     :erlang.display(caught)
   end
+
+  # The reason of a bad fun call holds the fun and the arguments.
+  defp bad_calls(f1) do
+    list = build(3)
+
+    for call <- [
+          fn -> f1.() end,
+          fn -> f1.(1, list) end,
+          fn -> f1.(1, 2, 3, list, 5) end,
+          fn -> f1.(1, 2, 3, 4, 5, 6, list) end,
+          fn -> :erlang.apply(f1, []) end,
+          fn -> :erlang.apply(f1, [1, list]) end,
+          fn -> :erlang.apply(f1, [1 | 2]) end,
+          fn -> :erlang.apply(:nope, [1, 2]) end,
+          fn -> :erlang.apply(:nope, [1 | 2]) end,
+          fn -> :erlang.apply(list, []) end,
+          fn -> not_a_fun(list) end,
+          fn -> :timer.tc(f1, []) end,
+          fn -> :timer.tc(:nope, :second) end,
+          fn -> :maps.update_with(:a, f1, %{a: 1}) end,
+          fn -> :maps.update_with(:a, fn -> 1 end, %{a: 1}) end,
+          fn -> :maps.update_with(:b, :nope, 0, %{a: 1}) end,
+          fn -> :maps.merge_with(f1, %{a: 1}, %{a: 2}) end
+        ] do
+      :erlang.display(catcher(call))
+    end
+
+    {pid, ref} = :erlang.spawn_opt(f1, [:monitor])
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, reason} -> :erlang.display(without_stack(reason))
+    end
+
+    :erlang.display(catcher(fn -> :erlang.spawn(:nope) end))
+    :erlang.display(catcher(fn -> :erlang.spawn_monitor(f1) end))
+  end
+
+  defp without_stack({reason, stack}) when is_list(stack), do: reason
+  defp without_stack(reason), do: reason
+
+  defp not_a_fun(f), do: f.(1)
 
   defp build(0), do: []
   defp build(n), do: [n | build(n - 1)]
