@@ -836,6 +836,11 @@ pub(crate) fn port_message(ctx: &mut ProcCtx, port: u64, message: u64) {
 
 /// `exit(Port, Reason)`
 pub(crate) fn exit_port(ctx: &mut ProcCtx, port: u64, reason: Promoted) {
+    let reason = if reason.term() == known().kill {
+        Promoted::immediate(known().killed)
+    } else {
+        reason
+    };
     if let Some(id) = port_id(port) {
         close_port(ctx, id, reason);
     }
