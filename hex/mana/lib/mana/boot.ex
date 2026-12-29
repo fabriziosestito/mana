@@ -183,7 +183,7 @@ defmodule Mana.Boot do
     core = :cerl.c_module(:cerl.c_atom(module), [main], [{main, :cerl.c_fun([], body)}])
 
     path = Path.join(out_dir, "#{module}.core")
-    File.write!(path, :unicode.characters_to_binary(:core_pp.format(core)))
+    File.write!(path, :unicode.characters_to_binary(Mana.CoreText.format(core)))
     {module, path}
   end
 

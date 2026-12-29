@@ -17,7 +17,7 @@ A function that contains a construct manac cannot compile gets the same treatmen
 `mix mana.compile` runs these stages:
 
 1. Mix compiles the project to `.beam` files.
-2. The task reads the `debug_info` chunk of each beam file and prints Core Erlang with `:core_pp`. It does not need the source, so hex dependencies work unchanged. For a protocol it reads the consolidated beam file, because only that one names the implementations. Every beam file must have `debug_info`.
+2. The task reads the `debug_info` chunk of each beam file and prints Core Erlang in the grammar of `erlc +to_core`. It does not need the source, so hex dependencies work unchanged. For a protocol it reads the consolidated beam file, because only that one names the implementations. Every beam file must have `debug_info`.
 3. `manac` parses each `.core` file, finds the functions that the entry point can reach, and compiles one object file per module.
 4. `cc` links the objects with the runtime library.
 

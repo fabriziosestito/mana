@@ -4,16 +4,15 @@ defmodule Mana.CoreDump do
 
   It reads the `debug_info` chunk. The project must be compiled with
   `debug_info: true`. This is the Mix default outside `:prod`. The module asks
-  the compiler backend for the Core Erlang form and pretty-prints it with
-  `:core_pp`. The result is the same textual format that `erlc +to_core`
-  emits. `manac` parses this format.
+  the compiler backend for the Core Erlang form and prints it with
+  `Mana.CoreText`. `manac` parses this format.
   """
 
   @doc """
   The version of the text that `dump!/2` writes. Caches of core files are stale
   when it changes.
   """
-  def format_version, do: 2
+  def format_version, do: 3
 
   def dump!(beam_path, out_path) do
     case :beam_lib.chunks(String.to_charlist(beam_path), [:debug_info]) do
@@ -22,7 +21,7 @@ defmodule Mana.CoreDump do
           {:ok, core} ->
             # The cache is shared between builds. A rename never shows a part of a file.
             tmp = "#{out_path}.#{System.pid()}.#{System.unique_integer([:positive])}"
-            File.write!(tmp, :unicode.characters_to_binary(:core_pp.format(core)))
+            File.write!(tmp, :unicode.characters_to_binary(Mana.CoreText.format(core)))
             File.rename!(tmp, out_path)
 
           {:error, reason} ->
