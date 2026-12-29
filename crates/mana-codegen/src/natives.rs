@@ -53,6 +53,7 @@ pub(crate) fn nif(module: &str, name: &str, arity: usize) -> Option<&'static str
         ("os", "getenv", 1) => "mana_rt_os_getenv",
         ("os", "getpid", 0) => "mana_rt_os_getpid",
         ("os", "putenv", 2) => "mana_rt_os_putenv",
+        ("string", "list_to_float", 1) => "mana_rt_scan_float",
         _ => return None,
     })
 }
@@ -63,6 +64,7 @@ pub(crate) fn module_bif(module: &str, name: &str, arity: usize) -> Option<&'sta
     Some(match (module, name, arity) {
         ("erts_internal", "map_next", 3) => "mana_rt_map_next",
         ("erts_internal", "cmp_term", 2) => "mana_rt_cmp_term",
+        ("erts_internal", "list_to_integer", 2) => "mana_rt_scan_integer",
         ("erts_internal", "atomics_new", 2) => "mana_rt_atomics_new",
         ("erts_internal", "counters_new", 1) => "mana_rt_counters_new",
         ("erts_internal", "counters_get", 2) => "mana_rt_atomics_get",
@@ -711,6 +713,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
         &[
             ("map_next", &[3]),
             ("cmp_term", &[2]),
+            ("list_to_integer", &[2]),
             ("atomics_new", &[2]),
             ("counters_new", &[1]),
             ("counters_get", &[2]),

@@ -314,3 +314,96 @@ pub extern "C" fn mana_rt_binary_to_atom(
         None => raise_badarg(ctx),
     }
 }
+
+/// The bytes at the start of a list, up to the first element that is not one,
+/// and the lists that start at each of them and after the last.
+fn list_prefix(list: u64) -> (Vec<u8>, Vec<u64>) {
+    let mut bytes = Vec::new();
+    let mut tails = vec![list];
+    let mut cur = list;
+    while cur & TAG_MASK == TAG_CONS {
+        let p = (cur & !TAG_MASK) as *const u64;
+        let Some(b) = small_int(unsafe { *p }).and_then(|c| u8::try_from(c).ok()) else {
+            break;
+        };
+        bytes.push(b);
+        cur = unsafe { *p.add(1) };
+        tails.push(cur);
+    }
+    (bytes, tails)
+}
+
+fn digits_len(bytes: &[u8], base: u32) -> usize {
+    let is_digit = |b: &&u8| (**b as char).is_digit(base);
+    bytes.iter().take_while(is_digit).count()
+}
+
+fn sign_len(bytes: &[u8]) -> usize {
+    matches!(bytes.first(), Some(b'+' | b'-')) as usize
+}
+
+/// `erts_internal:list_to_integer/2`: `{Integer, Rest}`, or an atom.
+#[no_mangle]
+pub extern "C" fn mana_rt_scan_integer(ctx: *mut ProcCtx, list: u64, base: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(base) = small_int(base).filter(|b| (2..=36).contains(b)) else {
+        return known().badarg;
+    };
+    if list != NIL && list & TAG_MASK != TAG_CONS {
+        return atom_intern(b"not_a_list");
+    }
+    let (bytes, tails) = list_prefix(list);
+    let sign = sign_len(&bytes);
+    let digits = digits_len(&bytes[sign..], base as u32);
+    if digits == 0 {
+        return atom_intern(b"no_integer");
+    }
+    let end = sign + digits;
+    let Some(int) = parse_int_term(ctx, &bytes[..end], base as u32) else {
+        return atom_intern(b"no_integer");
+    };
+    tuple_term(ctx, &[int, tails[end]])
+}
+
+/// The length of the float at the start of `bytes`, or 0.
+fn float_len(bytes: &[u8]) -> usize {
+    let digits = |from: usize| digits_len(&bytes[from..], 10);
+    let sign = sign_len(bytes);
+    let whole = digits(sign);
+    let point = sign + whole;
+    if whole == 0 || !matches!(bytes.get(point), Some(b'.' | b',')) {
+        return 0;
+    }
+    let fraction = digits(point + 1);
+    if fraction == 0 {
+        return 0;
+    }
+    let end = point + 1 + fraction;
+    if !matches!(bytes.get(end), Some(b'e' | b'E')) {
+        return end;
+    }
+    let exponent = end + 1 + sign_len(&bytes[end + 1..]);
+    match digits(exponent) {
+        0 => end,
+        n => exponent + n,
+    }
+}
+
+/// `string:list_to_float/1`: `{Float, Rest}` or `{error, Reason}`.
+#[no_mangle]
+pub extern "C" fn mana_rt_scan_float(ctx: *mut ProcCtx, list: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if list != NIL && list & TAG_MASK != TAG_CONS {
+        return pair_term(ctx, b"error", atom_intern(b"not_a_list"));
+    }
+    let (bytes, tails) = list_prefix(list);
+    let end = float_len(&bytes);
+    let text = String::from_utf8_lossy(&bytes[..end]).replace(',', ".");
+    match text.parse::<f64>() {
+        Ok(f) if f.is_finite() => {
+            let f = box_float(ctx, f);
+            tuple_term(ctx, &[f, tails[end]])
+        }
+        _ => pair_term(ctx, b"error", atom_intern(b"no_float")),
+    }
+}
