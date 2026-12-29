@@ -119,9 +119,9 @@ Compiled code tests the kind and the bounds before each indexed access. The runt
 
 The runtime implements some OTP modules in Rust, and manac never compiles them from beam files. `BIF_MODULES` in `crates/mana-abi/src/lib.rs` is the only list. `manac --print-bif-modules` prints it for the mix task. A module is on the list for one of these reasons:
 
-- It is a set of BIFs or NIFs on BEAM, like `erlang`, `ets`, and `crypto`.
+- It is a set of BIFs or NIFs on BEAM, like `erlang` and `crypto`.
 - It must follow the scheduler rules, like `gen_tcp`.
-- It manages something that the closed world does not have, like `code` and `net_kernel`.
+- It manages something that the closed world does not have, like `code`, `application`, and `net_kernel`.
 
 Some functions of compiled modules are native too, such as `binary:split`, `os:getenv`, and the NIFs of `prim_file`. `emit_native_override` lists them. The task reads `prim_file` and `prim_buffer` from the beam files of ERTS, because BEAM preloads both.
 
@@ -129,7 +129,7 @@ Library code that is Erlang or Elixir on BEAM is compiled from its beam file. `i
 
 A hex package can ship native functions through `Mana.Native` and the `mana-native` crate. The generated native manifest treats each of them as a function that may collect and may raise.
 
-`maps`, `io`, `erts_internal`, and `file` are native only in part. `natives.rs` lists their native functions, and the others are compiled. The functions that take a device, such as `io:put_chars/2` and `file:write/2`, are both: the native one writes to standard output and standard error, and calls the compiled one, which speaks the I/O protocol, for any other device.
+`maps`, `io`, `erts_internal`, `file`, `ets`, and `timer` are native only in part. `natives.rs` lists their native functions, and the others are compiled. The functions that take a device, such as `io:put_chars/2` and `file:write/2`, are both: the native one writes to standard output and standard error, and calls the compiled one, which speaks the I/O protocol, for any other device.
 
 A native function has no compiled body to put into the export table, so a
 dynamic call (`apply(io, format, Args)`, `M:keys(Map)`) needs a wrapper.
@@ -138,11 +138,15 @@ the object of the entry module holds their wrappers.
 
 ## Servers and the end of a program
 
-Some library code needs a server that the boot of BEAM starts, such as `file_server_2`. `SERVERS` in `natives.rs` lists them. When a function that calls the server is reachable, the main process starts the server before the entry function.
+Some library code needs a server that the boot of BEAM starts, such as `file_server_2` and `timer_server`. `SERVERS` in `natives.rs` lists them. When a function that calls the server is reachable, the main process starts the server before the entry function.
 
 `erl_signal_server` is one of them. The handler of a signal writes the number of the signal to a pipe, a thread reads the pipe, and the runtime sends `{notify, Signal}` to the server. The handlers of the server are compiled code, such as `erl_signal_handler` and `System.SignalHandler`. In a program without the server, the runtime does what `erl_signal_handler` would do: SIGTERM and SIGQUIT end the program with status 0, and SIGUSR1 ends it with status 1.
 
 `erlang:halt` ends the program at once, and `init:stop` ends it when a process next yields. Both flush stdout. The program ends with the exit status that `elixir -e` gives, after the hooks of `System.at_exit/1`.
+
+## ETS
+
+A table is an ordered map from a key to its rows. A row is a tuple that never moves, so a lookup returns it without a copy. A match spec can allocate, and a thread must not collect while it holds the lock of a table. So a scan first takes the rows that match the pattern, releases the lock, and then runs the guards and the bodies. `select_delete` and `select_replace` then change a row only if no other process replaced it. `update_counter` and `update_element` compute the new row outside the lock and try again if the row changed.
 
 ## Input and output
 
@@ -159,6 +163,8 @@ File operations and stdout break the rule against blocking calls (`TODO(io-pool)
 ## Application boot
 
 An `--entry` build starts in a generated `Mana.EntryBoot` module. It sets the default environment of the applications that a plain `elixir -e` loads, and calls the entry function. It does not apply the configuration of the project.
+
+Both kinds of build embed the data of the `.app` files, as one binary in the external term format. The names of the modules would otherwise keep every module of each application in the program. The runtime reads the data when the program first asks for an application. A process of the runtime calls the callback module of an application that the program starts, and holds the link to its top supervisor.
 
 `mix mana.compile --app` generates a `Mana.AppBoot` module that replaces the boot script of a release:
 
@@ -206,6 +212,9 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - `Logger` and `logger` calls do nothing (`TODO(logger)`).
 - `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`).
 - A stacktrace has at most one frame: the function that raised, with its arguments (`TODO(stacktraces)`). Elixir reads the map of a `KeyError` from it. Most errors have no frame.
-- ETS supports part of the match spec language and part of the functions of `ets` (`TODO(ets)`).
+- ETS does not free the rows that a program replaces or deletes (`TODO(ets)`). `select_delete` and `select_replace` are atomic for each row, not for the table. `ets:info/2` does not support `stats`.
+- `process_info` gives `undefined` for the current function. It does not support `backtrace` and `garbage_collection_info`. It raises an error that names the item, and so do `statistics` and `system_info` for the items that have no meaning here.
+- `term_to_binary` does not support a local fun and raises an error that names it.
+- An `--entry` build knows the applications of `elixir -e`, the project with its dependencies, and the common ones of OTP. The callback module of an application of OTP never runs. The end of a permanent application does not end the program (`TODO(app-types)`).
 - Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
 - There is no distribution.
