@@ -282,18 +282,16 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             };
             fr.push(tail);
             fr[1] += 1;
-            let mut list = fr[2 + n];
             for i in (0..n).rev() {
                 let cell = alloc_nursery(ctx, 2);
                 unsafe {
                     *cell = fr[2 + i];
-                    *cell.add(1) = list;
+                    *cell.add(1) = fr[2 + n];
                 }
-                list = cell as u64 | TAG_CONS;
-                fr[2 + n] = list;
+                fr[2 + n] = cell as u64 | TAG_CONS;
             }
             ctx.roots_head = saved;
-            Ok(list)
+            Ok(fr[2 + n])
         }
         SMALL_TUPLE_EXT | LARGE_TUPLE_EXT => {
             let n = if tag == SMALL_TUPLE_EXT {

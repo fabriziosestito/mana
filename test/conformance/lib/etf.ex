@@ -25,6 +25,10 @@ defmodule Conf.Etf do
     pids = for _ <- 1..200, do: spawn(fn -> :ok end)
     IO.inspect(round_trip(pids) == pids)
 
+    # A collection runs while the runtime builds the list.
+    rows = for i <- 1..50_000, do: {i, [i, "row"], [:a | i]}
+    IO.inspect(round_trip(rows) == rows)
+
     # The tags and the sizes of BEAM.
     <<131, tag, _::binary>> = pid_bytes = :erlang.term_to_binary(me)
     IO.inspect({tag, byte_size(pid_bytes)})
