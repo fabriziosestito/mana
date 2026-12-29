@@ -85,7 +85,7 @@ A blocking system call must not run on a scheduler thread. A blocked scheduler c
 
 ## Calls
 
-Every compiled function has the same `tailcc` prototype with the context and five register arguments. Further arguments go through a spill area in the context. No function takes a stack parameter, so every tail call can be a `musttail` call and a process loop runs in constant stack.
+Every compiled function has the same `tailcc` prototype with the context and five register arguments. Further arguments go through a spill area in the context. No function takes a stack parameter, so every tail call can be a `musttail` call and a process loop runs in constant stack. A tail call of a function known only at run time takes the code from the export table or from the fun.
 
 A function that raises stores the class and the reason in the context and returns the exception sentinel. The caller checks the result only if the callee may raise.
 

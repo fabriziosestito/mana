@@ -258,7 +258,7 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
         exc_class: 0,
         exc_reason: 0,
         reductions: REDUCTIONS_PER_SLICE,
-        argv_spill: Box::into_raw(Box::new([0u64; ARGV_SPILL_WORDS])) as *mut u64,
+        argv_spill: Box::into_raw(Box::new([0u64; ARGV_SPILL_WORDS + NREG])) as *mut u64,
         nursery_start: nursery,
         nursery_words: nwords,
         global,

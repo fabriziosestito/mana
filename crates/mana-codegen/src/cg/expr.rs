@@ -81,11 +81,135 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.builder.build_unreachable().map_err(be)?;
                 Ok(())
             }
+            Expr::CallDyn { module, name, args } => {
+                let rooted = self.eval_dyn_call(f, module, name, args, scope)?;
+                let arity = self.i64t.const_int(args.len() as u64, false);
+                let code = self
+                    .builder
+                    .build_call(
+                        self.rt_fn("mana_rt_export_code", || {
+                            let int = BasicMetadataTypeEnum::IntType(self.i64t);
+                            self.i64t.fn_type(&[int, int, int], false)
+                        }),
+                        &[
+                            self.rooted_get(&rooted[0])?.into(),
+                            self.rooted_get(&rooted[1])?.into(),
+                            arity.into(),
+                        ],
+                        "export.code",
+                    )
+                    .map_err(be)?;
+                let miss = self.branch_to_code(f, call_result(code)?.into_int_value(), || {
+                    let mut argv = vec![self.ctx_val().into()];
+                    for r in &rooted[2..] {
+                        argv.push(self.rooted_get(r)?.into());
+                    }
+                    argv.push(self.nil().into());
+                    self.pack_args(&argv)
+                })?;
+                self.builder.position_at_end(miss);
+                let v = self.call_apply3(&rooted)?;
+                self.emit_ret(v)
+            }
+            Expr::Call { module, name, args }
+                if module == "erlang" && name == "apply" && matches!(args.len(), 2 | 3) =>
+            {
+                let (find, slow) = match args.len() {
+                    2 => ("mana_rt_apply_fun_code", "mana_rt_apply_fun"),
+                    _ => ("mana_rt_apply3_code", "mana_rt_apply3"),
+                };
+                let argv = self.eval_args(f, args, scope)?;
+                let call = |name: &str| -> CgResult<IntValue<'ctx>> {
+                    let callee = self.rt_fn(name, || self.c_fn_type(args.len()));
+                    let call = self.builder.build_call(callee, &argv, name).map_err(be)?;
+                    Ok(call_result(call)?.into_int_value())
+                };
+                let miss = self.branch_to_code(f, call(find)?, || {
+                    let ctx = self.ctx_val();
+                    let spill = self.mem_load(ctx, CTX_ARGV_SPILL, MemKind::Ctx)?;
+                    let spill = self
+                        .builder
+                        .build_int_to_ptr(spill, self.ptrt, "spill")
+                        .map_err(be)?;
+                    let mut argv = vec![ctx.into()];
+                    for i in 0..NREG as u64 {
+                        argv.push(self.load_word(spill, ARGV_REGS + i)?.into());
+                    }
+                    Ok(argv)
+                })?;
+                self.builder.position_at_end(miss);
+                let v = call(slow)?;
+                self.emit_ret(v)
+            }
             _ => {
                 let v = self.compile_value(f, e, scope)?;
                 self.emit_ret(v)
             }
         }
+    }
+
+    /// Emits a tail call of `code` with the packed arguments that `args` builds.
+    /// Returns the block to run if `code` is 0.
+    fn branch_to_code(
+        &self,
+        f: FunctionValue<'ctx>,
+        code: IntValue<'ctx>,
+        args: impl FnOnce() -> CgResult<Vec<BasicMetadataValueEnum<'ctx>>>,
+    ) -> CgResult<BasicBlock<'ctx>> {
+        let hit = self.ctx.append_basic_block(f, "dyn.hit");
+        let miss = self.ctx.append_basic_block(f, "dyn.miss");
+        let found = self
+            .builder
+            .build_int_compare(IntPredicate::NE, code, self.i64t.const_zero(), "found")
+            .map_err(be)?;
+        self.builder
+            .build_conditional_branch(found, hit, miss)
+            .map_err(be)?;
+        self.builder.position_at_end(hit);
+        let packed = args()?;
+        let code = self
+            .builder
+            .build_int_to_ptr(code, self.ptrt, "code.ptr")
+            .map_err(be)?;
+        self.pop_frame()?;
+        let call = self
+            .builder
+            .build_indirect_call(self.term_fn_type(0), code, &packed, "dyn.tail")
+            .map_err(be)?;
+        call.set_call_convention(Self::TAILCC);
+        self.mark_tail(call);
+        let v = call_result(call)?;
+        self.builder.build_return(Some(&v)).map_err(be)?;
+        Ok(miss)
+    }
+
+    fn eval_dyn_call(
+        &self,
+        f: FunctionValue<'ctx>,
+        module: &Expr,
+        name: &Expr,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<Vec<Rooted<'ctx>>> {
+        let children: Vec<&Expr> = [module, name].into_iter().chain(args).collect();
+        self.eval_all_rooted(f, &children, scope)
+    }
+
+    /// `rooted` holds the module, the function, and the arguments. The caller
+    /// checks the result.
+    fn call_apply3(&self, rooted: &[Rooted<'ctx>]) -> CgResult<IntValue<'ctx>> {
+        let list = self.build_list_from_rooted(&rooted[2..])?;
+        let m = self.rooted_get(&rooted[0])?;
+        let fa = self.rooted_get(&rooted[1])?;
+        let call = self
+            .builder
+            .build_call(
+                self.rt_fn("mana_rt_apply3", || self.c_fn_type(3)),
+                &[self.ctx_val().into(), m.into(), fa.into(), list.into()],
+                "dyncall",
+            )
+            .map_err(be)?;
+        Ok(call_result(call)?.into_int_value())
     }
 
     pub(crate) fn compile_value(
@@ -326,31 +450,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .into_int_value())
             }
             Expr::CallDyn { module, name, args } => {
-                let mut children: Vec<&Expr> = vec![module.as_ref(), name.as_ref()];
-                children.extend(args.iter());
-                let rooted = self.eval_all_rooted(f, &children, scope)?;
-                let list = self.build_list_from_rooted(&rooted[2..])?;
-                let m = self.rooted_get(&rooted[0])?;
-                let fa = self.rooted_get(&rooted[1])?;
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_fn("mana_rt_apply3", || {
-                            self.i64t.fn_type(
-                                &[
-                                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                ],
-                                false,
-                            )
-                        }),
-                        &[self.ctx_val().into(), m.into(), fa.into(), list.into()],
-                        "dyncall",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
+                let rooted = self.eval_dyn_call(f, module, name, args, scope)?;
+                let v = self.call_apply3(&rooted)?;
                 self.check_exc(f, v)
             }
             // TODO(stacktraces): stacktraces are not built.

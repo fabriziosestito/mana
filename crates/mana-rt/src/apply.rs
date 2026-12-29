@@ -429,6 +429,72 @@ pub extern "C" fn mana_rt_bad_fun(
     raise_bad_fun(ctx, fun, &argv)
 }
 
+/// The length of a proper list of at most `max` elements.
+fn short_list_len(list: u64, max: usize) -> Option<usize> {
+    let mut n = 0;
+    let mut cur = list;
+    while cur & TAG_MASK == TAG_CONS && n < max {
+        cur = unsafe { *((cur & !TAG_MASK) as *const u64).add(1) };
+        n += 1;
+    }
+    (cur == NIL).then_some(n)
+}
+
+/// Leaves the elements of `list` and then `fun` where a tail call of a fun with
+/// these arguments finds them. Returns the number of elements, or `None` if the
+/// list is improper or too long. Nothing collects before the call, so the
+/// terms need no roots.
+fn stage_args(ctx: &ProcCtx, list: u64, fun: u64) -> Option<usize> {
+    let n = short_list_len(list, ARGV_SPILL_WORDS)?;
+    let regs = if n < NREG { n + 1 } else { NREG - 1 };
+    let mut cur = list;
+    for i in 0..=n {
+        let mut v = fun;
+        if i < n {
+            let p = (cur & !TAG_MASK) as *const u64;
+            unsafe {
+                v = *p;
+                cur = *p.add(1);
+            }
+        }
+        let word = if i < regs {
+            ARGV_REGS as usize + i
+        } else {
+            i - regs
+        };
+        unsafe { *ctx.argv_spill.add(word) = v };
+    }
+    Some(n)
+}
+
+/// The code for a tail call of `m:f`, or 0. It takes the arguments and an
+/// unused closure.
+#[no_mangle]
+pub extern "C" fn mana_rt_export_code(m: u64, f: u64, nargs: u64) -> u64 {
+    exports()
+        .get(&(m, f, nargs))
+        .map_or(0, |e| e.fun_code.0 as u64)
+}
+
+/// Stages the arguments for a tail call of `m:f` and returns its code. After a
+/// 0, `mana_rt_apply3` makes the call or raises.
+#[no_mangle]
+pub extern "C" fn mana_rt_apply3_code(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -> u64 {
+    match stage_args(unsafe { &*ctx }, args, NIL) {
+        Some(n) => mana_rt_export_code(m, f, n as u64),
+        None => 0,
+    }
+}
+
+/// As `mana_rt_apply3_code`, for a fun and `mana_rt_apply_fun`.
+#[no_mangle]
+pub extern "C" fn mana_rt_apply_fun_code(ctx: *mut ProcCtx, fun: u64, args: u64) -> u64 {
+    match stage_args(unsafe { &*ctx }, args, fun) {
+        Some(n) if fun_arity(fun) == Some(n) => unsafe { FunCode::of_fun(fun) }.0 as u64,
+        _ => 0,
+    }
+}
+
 pub(crate) fn module_is_compiled(m: u64) -> bool {
     if m & TAG_MASK == TAG_ATOM && is_bif_module(atom_bytes(m)) {
         return true;

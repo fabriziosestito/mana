@@ -76,6 +76,9 @@ pub const CTX_ARGV_SPILL: u64 = 6;
 /// function never has a stack parameter.
 pub const NREG: usize = 5;
 pub const ARGV_SPILL_WORDS: usize = 64;
+/// The word after the argument spill where `mana_rt_apply3_code` and
+/// `mana_rt_apply_fun_code` leave the register arguments of a tail call.
+pub const ARGV_REGS: u64 = ARGV_SPILL_WORDS as u64;
 
 /// `mana_rt_arith(ctx, op, a, b)`.
 pub const AR_ADD: u64 = 0;
