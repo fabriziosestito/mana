@@ -187,6 +187,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 
 - `phash2` returns different values.
 - The keys of a map are always in term order. BEAM uses another order for atom keys and for maps of more than 32 keys.
+- If several keys of a `:=` update are missing, `{badkey, K}` names the first one in the source. The key that BEAM names depends on its atom table.
 - `is_port/1` returns false for a socket handle.
 - `open_port/2` does not support `{fd, In, Out}`, `{packet, N}`, and `nouse_stdio`. It raises an error that names the option.
 - `file:open/2` does not support the mode `compressed`, and `zlib:inflateInit/2` does not support gzip data.
