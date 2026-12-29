@@ -60,6 +60,7 @@ pub(crate) fn reachable_funs(
     entry: &FunName,
     poisoned: &HashMap<String, String>,
     seed_exports: &[String],
+    project_modules: &[String],
     missing_report: Option<&Path>,
 ) -> CgResult<Reach> {
     let defs: HashMap<(&str, &FunName), &summary::FunSummary> = units
@@ -109,6 +110,9 @@ pub(crate) fn reachable_funs(
         .map(|u| (u.summary.name.as_str(), &u.summary))
         .collect();
     let seed_set: HashSet<&str> = seed_exports.iter().map(|s| s.as_str()).collect();
+    let project_set: HashSet<&str> = project_modules.iter().map(|s| s.as_str()).collect();
+    let names_module =
+        |a: &str| a.starts_with("Elixir.") || (project_set.contains(a) && !is_native_module(a));
     // Behaviour callback dispatch needs a finer rule.
     // TODO(behaviour-seeding): write that rule.
     let mut mentioned: BTreeSet<String> = BTreeSet::new();
@@ -136,6 +140,7 @@ pub(crate) fn reachable_funs(
         .map(|(m, ex)| (m.clone(), ex.clone()))
         .collect();
     let mut atoms_seen: HashSet<&str> = HashSet::new();
+    let mut project_atoms: BTreeSet<&str> = BTreeSet::new();
     let mut any_fun_dyn = false;
     let mut dyn_called: HashSet<(String, String)> = HashSet::new();
     let mut dyn_natives: BTreeSet<(String, FunName)> = BTreeSet::new();
@@ -158,8 +163,12 @@ pub(crate) fn reachable_funs(
             }
             let fun = defs[&(module.as_str(), &fname)];
             any_fun_dyn |= fun.fun_dyn;
+            let in_project = project_set.contains(module.as_str());
             for a in &fun.atoms {
                 atoms_seen.insert(a);
+                if in_project {
+                    project_atoms.insert(a);
+                }
                 if module_names.contains(a.as_str()) {
                     if mentioned.insert(a.clone()) {
                         new_mentioned.push(a.clone());
@@ -168,7 +177,7 @@ pub(crate) fn reachable_funs(
                         .entry(module.clone())
                         .or_default()
                         .insert(a.clone());
-                } else if a.starts_with("Elixir.") {
+                } else if names_module(a) {
                     missing_dyn.insert(a.clone());
                 }
             }
@@ -219,7 +228,7 @@ pub(crate) fn reachable_funs(
                 && new_any_names.is_empty())
             {
                 for a in std::mem::take(&mut new_mentioned) {
-                    let full = (mentioned_dyn.contains(&a) && a.starts_with("Elixir."))
+                    let full = (mentioned_dyn.contains(&a) && names_module(&a))
                         || seed_set.contains(a.as_str());
                     let m = mod_by_name[a.as_str()];
                     for ex in &m.exports {
@@ -240,7 +249,7 @@ pub(crate) fn reachable_funs(
                     }
                 }
                 for a in std::mem::take(&mut new_dyn) {
-                    if !(a.starts_with("Elixir.") && mentioned.contains(&a)) {
+                    if !(names_module(&a) && mentioned.contains(&a)) {
                         continue;
                     }
                     let m = mod_by_name[a.as_str()];
@@ -419,6 +428,15 @@ pub(crate) fn reachable_funs(
             }
             for m in &missing_dyn {
                 report += &format!("dynamic\t{}\n", m);
+            }
+            for a in &project_atoms {
+                if !module_names.contains(a) && !a.contains(['\t', '\n']) {
+                    report += &format!("atom\t{}\n", a);
+                }
+            }
+            let calls: BTreeSet<&(String, usize)> = dyn_pairs.iter().collect();
+            for (name, arity) in calls {
+                report += &format!("call\t{}\t{}\n", name, arity);
             }
             std::fs::write(path, report)
                 .map_err(|e| format!("writing {}: {}", path.display(), e))?;

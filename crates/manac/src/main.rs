@@ -13,8 +13,9 @@
 //! skip becomes an error only if the program needs that module.
 //!
 //! `--missing-report FILE` writes the modules that the program names but the
-//! inputs do not hold to FILE instead of stderr. `compile_program` documents
-//! the format.
+//! inputs do not hold to FILE instead of stderr. `--project-module MODULE`
+//! names a module of the project or of a dependency. `compile_program`
+//! documents both.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,6 +41,7 @@ fn run() -> Result<(), String> {
     let mut entry_spec: Option<String> = None;
     let mut emit_ir = false;
     let mut seed_exports: Vec<String> = Vec::new();
+    let mut project_modules: Vec<String> = Vec::new();
     let mut native_manifest: Option<PathBuf> = None;
     let mut native_objs: Vec<PathBuf> = Vec::new();
     let mut missing_report: Option<PathBuf> = None;
@@ -74,6 +76,10 @@ fn run() -> Result<(), String> {
             "--seed-exports" => {
                 seed_exports.push(args.next().ok_or("--seed-exports requires a module name")?)
             }
+            "--project-module" => project_modules.push(
+                args.next()
+                    .ok_or("--project-module requires a module name")?,
+            ),
             "-h" | "--help" => {
                 println!("usage: manac [-o OUT] [--entry [MODULE:]FUN/ARITY] [--emit-ir] FILES...");
                 return Ok(());
@@ -188,6 +194,7 @@ fn run() -> Result<(), String> {
         &poisoned,
         cache.as_ref(),
         &seed_exports,
+        &project_modules,
         missing_report.as_deref(),
     )?;
 

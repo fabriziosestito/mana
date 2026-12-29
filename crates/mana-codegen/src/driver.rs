@@ -122,7 +122,12 @@ pub struct CompileStats {
 /// Modules that the program names but `units` does not hold go to stderr, or
 /// to the file `missing_report`, one tab-separated line per module:
 /// `called MODULE CALLER` for a direct call, `dynamic MODULE` for a module
-/// that only an atom names.
+/// that only an atom names. An atom names a module if it is the name of an
+/// Elixir module or one of `project_modules`. The report also has a line
+/// `atom NAME` for every other atom in the code of `project_modules`, and a
+/// line `call FUNCTION ARITY` for every call that names its function and not
+/// its module, so that the reader can look for a module of OTP that such a call
+/// can reach.
 pub fn compile_program(
     units: &[ModuleUnit],
     entry_mod: &str,
@@ -132,6 +137,7 @@ pub fn compile_program(
     poisoned: &HashMap<String, String>,
     cache: Option<&ObjCache>,
     seed_exports: &[String],
+    project_modules: &[String],
     missing_report: Option<&Path>,
 ) -> CgResult<(Vec<PathBuf>, CompileStats)> {
     if entry.arity != 0 {
@@ -163,6 +169,7 @@ pub fn compile_program(
         entry,
         poisoned,
         seed_exports,
+        project_modules,
         missing_report,
     )?;
     let reach_s = t.elapsed().as_secs_f64();

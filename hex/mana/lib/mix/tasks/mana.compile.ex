@@ -119,6 +119,8 @@ defmodule Mix.Tasks.Mana.Compile do
       |> Enum.reject(&String.contains?(&1, "Elixir.Mix."))
       |> Enum.flat_map(&["--seed-exports", &1])
 
+    project_args = Enum.flat_map(project_modules(), &["--project-module", &1])
+
     manac = Mana.compiler_path(bin: opts[:bin])
     app = Path.join(out, "app")
 
@@ -150,7 +152,15 @@ defmodule Mix.Tasks.Mana.Compile do
         end
       end)
 
-    compile_loop(manac, mod, fun, arity, app, cores, out, MapSet.new(), 400, seed_args, cut, have, native_args)
+    flags = native_args ++ seed_args ++ project_args
+    compile_loop(manac, mod, fun, arity, app, cores, out, MapSet.new(), 400, flags, cut, have)
+  end
+
+  # The modules of the project and of its dependencies.
+  defp project_modules do
+    for beam <- Path.wildcard(Path.join(Mix.Project.build_path(), "lib/*/ebin/*.beam")),
+        uniq: true,
+        do: Path.basename(beam, ".beam")
   end
 
   defp build_native_deps!(out) do
@@ -243,7 +253,7 @@ defmodule Mix.Tasks.Mana.Compile do
     end)
   end
 
-  defp compile_loop(manac, mod, fun, arity, app, cores, out, tried, fuel, seed_args, cut, have, native_args) do
+  defp compile_loop(manac, mod, fun, arity, app, cores, out, tried, fuel, flags, cut, have) do
     report = Path.join(out, "missing")
     # A manac run that fails early writes no report.
     File.rm(report)
@@ -252,11 +262,11 @@ defmodule Mix.Tasks.Mana.Compile do
 
     args =
       ["--entry", "#{mod}:#{fun}/#{arity}", "-o", app, "--missing-report", report] ++
-        native_args ++ seed_args ++ cores
+        flags ++ cores
 
     t0 = System.monotonic_time(:millisecond)
     {output, status} = System.cmd(manac, args, stderr_to_stdout: true)
-    {called, dynamic} = read_missing_report(report)
+    {called, dynamic, atoms, calls} = read_missing_report(report)
     known? = &(MapSet.member?(tried, &1) or MapSet.member?(have, &1))
     missing = called |> Enum.map(&elem(&1, 0)) |> Enum.reject(known?)
 
@@ -272,7 +282,9 @@ defmodule Mix.Tasks.Mana.Compile do
 
     cond do
       status == 0 ->
-        candidates = Enum.uniq(Enum.reject(dynamic, known?) ++ missing)
+        skip? = &(known?.(&1) or MapSet.member?(cut, &1))
+        reached = Enum.filter(atoms, &(not skip?.(&1) and otp_target?(&1, calls)))
+        candidates = Enum.uniq(Enum.reject(dynamic, known?) ++ missing ++ reached)
 
         {pulled, tried, have} = pull_all(candidates, out, cut, tried, have, " (dynamic)")
 
@@ -308,10 +320,9 @@ defmodule Mix.Tasks.Mana.Compile do
             out,
             tried,
             fuel - 1,
-            seed_args,
+            flags,
             cut,
-            have,
-            native_args
+            have
           )
         end
 
@@ -337,10 +348,9 @@ defmodule Mix.Tasks.Mana.Compile do
           out,
           tried,
           fuel - 1,
-          seed_args,
+          flags,
           cut,
-          have,
-          native_args
+          have
         )
 
       true ->
@@ -404,7 +414,43 @@ defmodule Mix.Tasks.Mana.Compile do
         {:error, :enoent} -> []
       end
 
-    {for(["called", m, caller] <- lines, do: {m, caller}), for(["dynamic", m] <- lines, do: m)}
+    {
+      for(["called", m, caller] <- lines, do: {m, caller}),
+      for(["dynamic", m] <- lines, do: m),
+      for(["atom", a] <- lines, do: a),
+      for(["call", f, a] <- lines, into: MapSet.new(), do: {f, String.to_integer(a)})
+    }
+  end
+
+  # Whether an atom names a module of OTP that exports a function of `calls`.
+  # Many atoms name one by chance, such as `array` or `user`.
+  defp otp_target?(atom, calls) do
+    with {:ok, beam} <- Map.fetch(otp_beams(), atom),
+         {:ok, {_, [exports: exports]}} <-
+           :beam_lib.chunks(String.to_charlist(beam), [:exports]) do
+      Enum.any?(exports, fn {f, a} -> MapSet.member?(calls, {Atom.to_string(f), a}) end)
+    else
+      _ -> false
+    end
+  end
+
+  defp otp_beams do
+    with nil <- Process.get(:mana_otp_beams) do
+      lib = List.to_string(:code.lib_dir())
+
+      beams =
+        for dir <- :code.get_path(),
+            dir = List.to_string(dir),
+            String.starts_with?(dir, lib),
+            beam <- Path.wildcard(Path.join(dir, "*.beam")),
+            module = Path.basename(beam, ".beam"),
+            not String.starts_with?(module, "Elixir."),
+            into: %{},
+            do: {module, beam}
+
+      Process.put(:mana_otp_beams, beams)
+      beams
+    end
   end
 
   defp locate_and_dump(module, out, cut) do

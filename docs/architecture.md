@@ -21,7 +21,9 @@ A function that contains a construct manac cannot compile gets the same treatmen
 3. `manac` parses each `.core` file, finds the functions that the entry point can reach, and compiles one object file per module.
 4. `cc` links the objects with the runtime library.
 
-The first run of manac sees only the modules of the project. manac writes the modules that it misses to the file given with `--missing-report`. The task pulls those modules together with everything their import tables name, and runs manac again. This loop ends when a run reports nothing that the task can find. The report has two kinds of entry. A `called` module is the target of a direct call. A `dynamic` module is named only by an atom, such as a protocol implementation or a child spec, which import tables do not show.
+The first run of manac sees only the modules of the project. manac writes the modules that it misses to the file given with `--missing-report`. The task pulls those modules together with everything their import tables name, and runs manac again. This loop ends when a run reports nothing that the task can find. A `called` module in the report is the target of a direct call. A `dynamic` module is named only by an atom, such as a protocol implementation or a child spec, which import tables do not show.
+
+The task gives manac the names of the modules of the project and of its dependencies with `--project-module`. An atom that is one of them, or that starts with `Elixir.`, names a module. Another atom, such as `user` or `array`, can be the name of an OTP module by chance. The task pulls the OTP module only if the atom is in the reachable code of the project or of a dependency, and the module exports a function that a reachable call with an unknown module names. So `M = queue, M:new()` finds `queue`, and `apply(M, F, Args)` finds an OTP module only from a literal `{Module, Function, Args}`.
 
 A manifest records the final module list, so the next build starts with all modules and runs manac once.
 
@@ -30,7 +32,7 @@ A manifest records the final module list, so the next build starts with all modu
 manac compiles only the functions that the entry point can reach. Calls through atoms are invisible to a plain call graph, so the analysis adds roots:
 
 - When a reachable function calls a function whose name is a literal on a module known only at run time, every module that reachable code names keeps its export with that name and arity.
-- When a reachable function calls a function whose name is also unknown, every Elixir module that the calling module names keeps all its exports.
+- When a reachable function calls a function whose name is also unknown, every module of Elixir, of the project, and of its dependencies that the calling module names keeps all its exports.
 - A literal `{Module, Function, Args}` tuple keeps that function at every arity, because callers extend the argument list before they apply it.
 - A module given with `--seed-exports` keeps every export once reachable code touches it. The task passes the modules of the project and of its path dependencies, because configuration and templates call them through atoms.
 
