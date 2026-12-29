@@ -263,7 +263,7 @@ impl Table {
                     same.get_mut().push(Block::copy(obj));
                     *size += 1;
                 }
-                Entry::Occupied(same) => self.replace(same, Block::copy(obj)),
+                Entry::Occupied(same) => self.replace(same, 0, Block::copy(obj)),
                 Entry::Vacant(place) => {
                     self.fill(place, Block::copy(obj));
                     *size += 1;
@@ -284,10 +284,11 @@ impl Table {
         place.insert(vec![row]);
     }
 
-    /// Replaces the only row of a key.
-    fn replace(&self, mut place: OccupiedEntry<Key, Vec<Block>>, row: Block) {
-        self.move_key(place.key(), &row);
-        place.get_mut()[0] = row;
+    fn replace(&self, mut place: OccupiedEntry<Key, Vec<Block>>, i: usize, row: Block) {
+        if i == 0 {
+            self.move_key(place.key(), &row);
+        }
+        place.get_mut()[i] = row;
     }
 
     /// Removes the rows of `key` for which `gone` holds. Returns their number.
@@ -1435,7 +1436,7 @@ fn select_replace(roots: &mut Roots, tab: u64, spec: u64) -> Option<usize> {
     let keypos = {
         let tables = TABLES.read();
         let table = tables.open(roots.ctx, tab, Access::Write)?;
-        (!table.is_bag()).then_some(table.keypos)?
+        (table.kind != BAG).then_some(table.keypos)?
     };
     if !keeps_key(spec, keypos)? {
         return None;
@@ -1464,8 +1465,13 @@ fn select_replace(roots: &mut Roots, tab: u64, spec: u64) -> Option<usize> {
         if let Entry::Occupied(place) = rows.map.entry(table.key(hit.at.key)) {
             let new_key = table.key_of(new.term());
             let same_key = new_key.is_some_and(|k| table.key(k) == *place.key());
-            if same_key && place.get()[0].term() == hit.row {
-                table.replace(place, new);
+            let is_hit = |row: &Block| row.term() == hit.row;
+            // Another process can have deleted a row before this one.
+            let i = Some(hit.at.taken - 1)
+                .filter(|&i| place.get().get(i).is_some_and(is_hit))
+                .or_else(|| place.get().iter().position(is_hit));
+            if let (true, Some(i)) = (same_key, i) {
+                table.replace(place, i, new);
                 replaced += 1;
             }
         }
@@ -1533,7 +1539,7 @@ fn update_row<T>(
         }
         let row = Block::copy(row.as_ptr() as u64);
         match place {
-            Entry::Occupied(same) => table.replace(same, row),
+            Entry::Occupied(same) => table.replace(same, 0, row),
             Entry::Vacant(place) => {
                 table.fill(place, row);
                 *size += 1;

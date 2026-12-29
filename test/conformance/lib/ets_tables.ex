@@ -305,6 +305,13 @@ defmodule Conf.EtsTables do
     show(:setopts, fn -> :ets.setopts(t, protection: :open) end)
     show(:setopts, fn -> :ets.setopts(t, []) end)
 
+    bag = :ets.new(:conf_tables, [:duplicate_bag])
+    :ets.insert(bag, [{1, :a}, {1, :b}, {1, :a}, {2, :b}, {1, :c}, {3, :a}])
+    show(:replace, fn -> :ets.select_replace(bag, [{{:"$1", :a}, [], [{{:"$1", :z}}]}]) end)
+    show(:replace, fn -> Enum.map(1..3, &:ets.lookup(bag, &1)) end)
+    show(:replace, fn -> :ets.select_replace(bag, [{{:"$1", :_}, [], [{{:"$1", "same"}}]}]) end)
+    show(:replace, fn -> {:ets.info(bag, :size), :ets.lookup(bag, 1)} end)
+
     show(:delete_all, fn -> {:ets.delete_all_objects(t), :ets.tab2list(t)} end)
     show(:delete_all, fn -> :ets.delete_all_objects(:conf_unknown) end)
     show(:init, fn -> :ets.init_table(t, fn :read -> {[{1, 1}, {2, 2}], fn _ -> :end_of_input end} end) end)
