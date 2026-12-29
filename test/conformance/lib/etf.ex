@@ -1,0 +1,60 @@
+defmodule Conf.Etf do
+  @moduledoc """
+  Conformance program for pids, references and external funs in the external
+  term format. They must come back as the same term in the same program.
+  """
+
+  def go do
+    me = self()
+    ref = make_ref()
+
+    for t <- [me, ref, {me, [ref, me], %{me => ref}}, &Enum.map/2, [&String.length/1, &:lists.map/2]] do
+      IO.inspect(round_trip(t) === t)
+      IO.inspect(round_trip(t, [:safe]) === t)
+    end
+
+    # The terms still work.
+    send(round_trip(me), {:to_me, round_trip(ref)})
+    IO.inspect(receive(do: ({:to_me, ^ref} -> :got)))
+    fun = round_trip(&String.upcase/1)
+    IO.inspect({fun, fun.("ab")})
+
+    {pid, monitor} = spawn_monitor(fn -> receive(do: (:stop -> :ok)) end)
+    send(round_trip(pid), :stop)
+    IO.inspect(receive(do: ({:DOWN, ^monitor, _, ^pid, reason} -> reason)))
+    pids = for _ <- 1..200, do: spawn(fn -> :ok end)
+    IO.inspect(round_trip(pids) == pids)
+
+    # The tags and the sizes of BEAM.
+    <<131, tag, _::binary>> = pid_bytes = :erlang.term_to_binary(me)
+    IO.inspect({tag, byte_size(pid_bytes)})
+    <<131, tag, _::binary>> = ref_bytes = :erlang.term_to_binary(ref)
+    IO.inspect({tag, byte_size(ref_bytes)})
+    IO.inspect(:erlang.term_to_binary(&Enum.map/2), limit: :infinity)
+
+    # A function that no module has.
+    unknown = <<131, 113, 119, 5, "nomod", 119, 4, "none", 97, 1>>
+    IO.inspect(badarg(fn -> :erlang.binary_to_term(unknown, [:safe]) end))
+    fun = :erlang.binary_to_term(unknown)
+    IO.inspect(is_function(fun, 1))
+    IO.inspect(try(do: fun.(1), rescue: (e -> e.__struct__)))
+
+    for bytes <- [
+          <<131, 88>>,
+          <<131, 88, 97, 1, 0::96>>,
+          <<131, 90, 0, 9, 119, 13, "nonode@nohost", 0::32>>,
+          <<131, 113, 97, 1, 119, 1, "a", 97, 1>>,
+          <<131, 113, 119, 1, "a", 119, 1, "a", 98, 1::32>>
+        ] do
+      IO.inspect(badarg(fn -> :erlang.binary_to_term(bytes) end))
+    end
+  end
+
+  defp round_trip(t, opts \\ []), do: :erlang.binary_to_term(:erlang.term_to_binary(t), opts)
+
+  defp badarg(fun) do
+    fun.()
+  rescue
+    ArgumentError -> :badarg
+  end
+end

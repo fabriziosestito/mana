@@ -1,10 +1,14 @@
-//! Pids, refs, and funs raise badarg (TODO(etf)).
+//! The external term format. A pid or a reference is valid only in the program
+//! that encoded it, and a fun with an environment has no encoding: the program
+//! cannot find its code by name.
 
 use super::*;
 
 // Names from the "External Term Format" chapter of the ERTS manual.
 const VERSION_MAGIC: u8 = 131;
 const NEW_FLOAT_EXT: u8 = 70;
+const NEW_PID_EXT: u8 = 88;
+const NEWER_REFERENCE_EXT: u8 = 90;
 const SMALL_INTEGER_EXT: u8 = 97;
 const INTEGER_EXT: u8 = 98;
 const ATOM_EXT: u8 = 100;
@@ -16,12 +20,17 @@ const LIST_EXT: u8 = 108;
 const BINARY_EXT: u8 = 109;
 const SMALL_BIG_EXT: u8 = 110;
 const LARGE_BIG_EXT: u8 = 111;
+const EXPORT_EXT: u8 = 113;
 const SMALL_ATOM_EXT: u8 = 115;
 const MAP_EXT: u8 = 116;
 const ATOM_UTF8_EXT: u8 = 118;
 const SMALL_ATOM_UTF8_EXT: u8 = 119;
 
-pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
+/// The creation of a node without distribution.
+const CREATION: u32 = 0;
+
+/// The error is the local fun that has no encoding.
+pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(), u64> {
     match t & TAG_MASK {
         TAG_SMALL => {
             let v = t as i64 >> 3;
@@ -140,10 +149,34 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                     out.extend_from_slice(bytes);
                 }
-                _ => return Err(()),
+                KIND_FUN => {
+                    let (module, name) = external_fun(t).ok_or(t)?;
+                    out.push(EXPORT_EXT);
+                    etf_encode(ctx, module, out)?;
+                    etf_encode(ctx, name, out)?;
+                    out.push(SMALL_INTEGER_EXT);
+                    out.push((*p >> 8) as u8);
+                }
+                kind => unreachable!("heap object of kind {kind}"),
             }
         },
-        _ => return Err(()), // TODO(etf): pids and refs
+        _ => {
+            let (id, high) = ((t >> 4) as u32, (t >> 36) as u32);
+            if t & 0xF == PID_TAG4 {
+                out.push(NEW_PID_EXT);
+                etf_encode(ctx, node_name(), out)?;
+                for word in [id, high, CREATION] {
+                    out.extend_from_slice(&word.to_be_bytes());
+                }
+            } else {
+                out.push(NEWER_REFERENCE_EXT);
+                out.extend_from_slice(&3u16.to_be_bytes());
+                etf_encode(ctx, node_name(), out)?;
+                for word in [CREATION, id, high, 0] {
+                    out.extend_from_slice(&word.to_be_bytes());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -336,16 +369,63 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             let bytes = d.take(n)?.to_vec();
             Ok(bytes_to_new_bin(ctx, &bytes))
         }
+        NEW_PID_EXT => {
+            local_node(ctx, d)?;
+            let (id, high) = (d.u32()?, d.u32()?);
+            identifier(id, high, d.u32()?, PID_TAG4)
+        }
+        NEWER_REFERENCE_EXT => {
+            let words = d.u16()? as usize;
+            local_node(ctx, d)?;
+            let creation = d.u32()?;
+            let mut ids = [0; 5];
+            for id in ids.get_mut(..words).ok_or(())? {
+                *id = d.u32()?;
+            }
+            if ids[2..] != [0; 3] {
+                return Err(());
+            }
+            identifier(ids[0], ids[1], creation, REF_TAG4)
+        }
+        EXPORT_EXT => {
+            // Three immediate terms if they are valid. None needs a root.
+            let module = etf_decode(ctx, d, safe)?;
+            let name = etf_decode(ctx, d, safe)?;
+            let arity = etf_decode(ctx, d, safe)?;
+            let valid = [module, name].iter().all(|t| t & TAG_MASK == TAG_ATOM)
+                && arity & TAG_MASK == TAG_SMALL
+                && (0..=MAX_ARITY as i64).contains(&(arity as i64 >> 3));
+            if !valid || safe && !exports().contains_key(&(module, name, arity >> 3)) {
+                return Err(());
+            }
+            Ok(mana_rt_make_fun(ctx, module, name, arity))
+        }
         _ => Err(()),
     }
+}
+
+/// There is no distribution, so a pid of another node has no meaning here.
+fn local_node(ctx: &mut ProcCtx, d: &mut EtfDec) -> Result<(), ()> {
+    if etf_decode(ctx, d, false)? == node_name() {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn identifier(low: u32, high: u32, creation: u32, tag: u64) -> Result<u64, ()> {
+    if creation != CREATION || high >> 28 != 0 {
+        return Err(());
+    }
+    Ok(((high as u64) << 36) | ((low as u64) << 4) | tag)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_term_to_binary(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let mut out = vec![VERSION_MAGIC];
-    if etf_encode(ctx, t, &mut out).is_err() {
-        return raise_badarg(ctx);
+    if let Err(fun) = etf_encode(ctx, t, &mut out) {
+        return raise_pair(ctx, atom_intern(b"unsupported_local_fun"), fun);
     }
     bytes_to_new_bin(ctx, &out)
 }
