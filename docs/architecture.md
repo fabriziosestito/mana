@@ -129,7 +129,7 @@ Library code that is Erlang or Elixir on BEAM is compiled from its beam file. `i
 
 A hex package can ship native functions through `Mana.Native` and the `mana-native` crate. The generated native manifest treats each of them as a function that may collect and may raise.
 
-`maps` and `io` are native only in part. `natives.rs` lists their native functions, and the others are compiled. The functions of `io` that take a device are both: the native one writes to standard output and standard error, and calls the compiled one, which speaks the I/O protocol, for any other device.
+`maps`, `io`, and `erts_internal` are native only in part. `natives.rs` lists their native functions, and the others are compiled. The functions of `io` that take a device are both: the native one writes to standard output and standard error, and calls the compiled one, which speaks the I/O protocol, for any other device.
 
 A native function has no compiled body to put into the export table, so a
 dynamic call (`apply(io, format, Args)`, `M:keys(Map)`) needs a wrapper.

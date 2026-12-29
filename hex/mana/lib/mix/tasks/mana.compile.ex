@@ -362,7 +362,7 @@ defmodule Mix.Tasks.Mana.Compile do
     expanded =
       mods
       |> Enum.flat_map(fn m ->
-        case locate_beam(m) do
+        case locate_beam(m, cut) do
           {:ok, beam} -> [m | MapSet.to_list(Mana.Closure.modules([beam], cut))]
           :error -> [m]
         end
@@ -371,7 +371,7 @@ defmodule Mix.Tasks.Mana.Compile do
       |> Enum.reject(&(MapSet.member?(have, &1) or (&1 not in mods and MapSet.member?(tried, &1))))
 
     pulled =
-      for m <- expanded, {:ok, core} <- [locate_and_dump(m, out)] do
+      for m <- expanded, {:ok, core} <- [locate_and_dump(m, out, cut)] do
         Mix.shell().info("mana: pulling in #{m}#{tag}")
         {m, core}
       end
@@ -391,8 +391,8 @@ defmodule Mix.Tasks.Mana.Compile do
     {for(["called", m, caller] <- lines, do: {m, caller}), for(["dynamic", m] <- lines, do: m)}
   end
 
-  defp locate_and_dump(module, out) do
-    case locate_beam(module) do
+  defp locate_and_dump(module, out, cut) do
+    case locate_beam(module, cut) do
       {:ok, beam} ->
         cache =
           if String.starts_with?(beam, Mix.Project.build_path()) do
@@ -411,7 +411,7 @@ defmodule Mix.Tasks.Mana.Compile do
     end
   end
 
-  defp locate_beam(module) do
+  defp locate_beam(module, cut) do
     case :code.which(String.to_atom(module)) do
       # An in-memory module has an empty path.
       [_ | _] = beam_path ->
@@ -422,6 +422,12 @@ defmodule Mix.Tasks.Mana.Compile do
         else
           {:ok, beam}
         end
+
+      # manac asks for a module on its cut list only if it compiles a part of it.
+      # The other preloaded modules are NIF stubs.
+      :preloaded ->
+        beam = Path.join([:code.lib_dir(:erts), "ebin", module <> ".beam"])
+        if MapSet.member?(cut, module) and File.exists?(beam), do: {:ok, beam}, else: :error
 
       _ ->
         :error

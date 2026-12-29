@@ -1,6 +1,6 @@
 %% The Erlang part of Conf.Erl.
 -module(conf_erl).
--export([booleans/0]).
+-export([booleans/0, map_generators/0]).
 
 %% 'not', 'and', 'or', and 'xor' take only booleans. In a guard, another operand
 %% makes the clause fail.
@@ -33,6 +33,22 @@ guard_xor(_, _) -> no.
 
 guard_mixed(X, Y) when not (is_integer(X) and (X > Y)), is_atom(X) or Y; X -> yes;
 guard_mixed(_, _) -> no.
+
+%% A map generator iterates with functions of erts_internal.
+map_generators() ->
+    Small = #{1 => 1, 2 => 2, 3 => 3},
+    Big = maps:from_list([{N, N * N} || N <- lists:seq(1, 100)]),
+    show(#{K => V * 2 || K := V <- Small}),
+    show([{K, V} || K := V <- Small, V > 1]),
+    show(<< <<V>> || _ := V <- Small >>),
+    show(lists:sum([V || _ := V <- Big])),
+    show(map_size(#{V => K || K := V <- Big, V rem 2 =:= 0})),
+    show([K || K := _ <- #{}]),
+    show(lists:sort([K || K := _ <- maps:iterator(Small)])),
+    show([K || K := _ <- maps:iterator(Small, reversed)]),
+    {_, _, Rest} = maps:next(maps:iterator(#{x => 1})),
+    show([K || K := _ <- Rest]),
+    show([catcher(fun() -> [K || K := _ <- X] end) || X <- [[], none, 1, [0 | b], {a, b, c}]]).
 
 catcher(F) ->
     try F() catch Class:Reason -> {Class, Reason} end.

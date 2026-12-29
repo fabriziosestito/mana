@@ -2,7 +2,7 @@ use crate::*;
 
 /// BIF modules where only the functions in `NATIVE_FUNS` are native. The rest
 /// is compiled from the beam.
-pub(crate) const PARTIAL_MODULES: &[&str] = &["maps", "io"];
+pub(crate) const PARTIAL_MODULES: &[&str] = &["maps", "io", "erts_internal"];
 
 pub(crate) fn is_bif(module: &str, name: &str, arity: usize) -> bool {
     if is_partial_module(module) {

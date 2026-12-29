@@ -1,5 +1,10 @@
 use crate::*;
 
+/// BEAM replaces the body of such a function.
+fn is_nif_stub(body: &Expr) -> bool {
+    matches!(body, Expr::Call { module, name, .. } if module == "erlang" && name == "nif_error")
+}
+
 impl<'ctx, 'p> Cg<'ctx, 'p> {
     pub(crate) fn compile(
         &self,
@@ -40,6 +45,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             if self.emit_native_override(fname)? {
                 continue;
+            }
+            if is_partial_module(&self.module_name) && is_nif_stub(&fun.body) {
+                eprintln!(
+                    "manac: warning: {}:{}/{} raises undefined (unsupported BIF)",
+                    self.module_name, fname.name, fname.arity
+                );
             }
             if let Err(e) = self.compile_fn(fname, fun) {
                 self.warn(format!(

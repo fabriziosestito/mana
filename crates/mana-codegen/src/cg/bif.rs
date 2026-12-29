@@ -168,8 +168,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.emit_call_abort(f, &format!("unsupported BIF {bif}"))
             }
             // The caller can catch this error.
-            "erts_internal" | "elixir_erl" | "erl_eval" | "beam_lib" | "global"
-            | "global_group" | "net_kernel" | "zlib" => {
+            "elixir_erl" | "erl_eval" | "beam_lib" | "global" | "global_group" | "net_kernel"
+            | "zlib" => {
+                eprintln!(
+                    "manac: warning: {}: call of {bif} stubbed (unsupported BIF)",
+                    self.module_name
+                );
                 self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
                 let reason = self.eternal_pair("unsupported", self.atom_term(module)?)?;
                 self.emit_raise(f, self.atom_term("error")?, reason)?;
