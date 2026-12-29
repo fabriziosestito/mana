@@ -86,9 +86,10 @@
 //! * `port.rs` holds the ports, which run external programs.
 //! * `system.rs` holds time and timers. `stats.rs` holds `statistics/1` and
 //!   `system_info/1`. `ets.rs` holds ets, persistent_term, and the application
-//!   env. `atomics.rs` holds atomics and counters. `apply.rs` holds the export
-//!   table, apply, and the code BIFs. `entry.rs` holds the start and the end of
-//!   the program. `os_signal.rs` holds the signals of the operating system.
+//!   env. `match_spec.rs` holds the match specs of ets. `atomics.rs` holds
+//!   atomics and counters. `apply.rs` holds the export table, apply, and the
+//!   code BIFs. `entry.rs` holds the start and the end of the program.
+//!   `os_signal.rs` holds the signals of the operating system.
 //!   `stacktrace.rs` holds the function that raised an error. `native.rs` holds
 //!   the ABI for
 //!   `Mana.Native` packages.
@@ -128,6 +129,7 @@ mod group_leader;
 mod handles;
 mod io;
 mod maps;
+mod match_spec;
 mod native;
 mod os_signal;
 mod overflow;
@@ -162,6 +164,7 @@ pub(crate) use group_leader::*;
 pub(crate) use handles::*;
 pub(crate) use io::*;
 pub(crate) use maps::*;
+pub(crate) use match_spec::*;
 pub(crate) use os_signal::*;
 pub(crate) use overflow::*;
 pub(crate) use port::*;

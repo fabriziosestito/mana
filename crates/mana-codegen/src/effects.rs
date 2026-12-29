@@ -108,6 +108,7 @@ pub(crate) fn erlang_may_raise(name: &str, args: &[Expr]) -> bool {
             | ("start_timer", 4)
             | ("cancel_timer", 1)
             | ("cancel_timer", 2)
+            | ("match_spec_test", 3)
             | ("monotonic_time", 0)
             | ("monotonic_time", 1)
             | ("system_time", 0)
@@ -219,7 +220,11 @@ pub(crate) fn bif_may_gc(module: &str, name: &str, arity: usize) -> bool {
                 | ("insert_new", 2)
                 | ("delete", 1 | 2)
                 | ("delete_object", 2)
-                | ("match_delete", 2)
+                | (
+                    "internal_delete_all" | "safe_fixtable" | "rename" | "setopts",
+                    2
+                )
+                | ("update_element", 3 | 4)
                 | ("member", 2)
                 | ("whereis" | "first" | "last", 1)
                 | ("next" | "prev", 2)

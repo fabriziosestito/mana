@@ -136,6 +136,9 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         unsafe { coro.force_reset() };
     }
     ets_owner_died(ctx, pid);
+    if p.fixes_tables.load(Ordering::Acquire) {
+        unfix_tables(pid);
+    }
     if p.owns_sockets.load(Ordering::Acquire) {
         socket_owner_died(ctx, pid);
     }

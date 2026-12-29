@@ -70,6 +70,9 @@ pub(crate) struct Process {
     pub(crate) has_aliases: bool,
     /// Set once. `process_death` then closes the sockets of the process.
     pub(crate) owns_sockets: AtomicBool,
+    /// Set once. `process_death` then releases the ets tables that the process
+    /// fixed.
+    pub(crate) fixes_tables: AtomicBool,
     /// Set once. `process_death` then looks for the ports of the process.
     pub(crate) has_ports: AtomicBool,
     /// Set once. `process_death` then closes the files of the process.
@@ -137,6 +140,7 @@ impl Process {
             recv_deadline: None,
             has_aliases: false,
             owns_sockets: AtomicBool::new(false),
+            fixes_tables: AtomicBool::new(false),
             owns_files: AtomicBool::new(false),
             has_ports: AtomicBool::new(false),
             origin,
