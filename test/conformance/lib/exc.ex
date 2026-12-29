@@ -37,6 +37,53 @@ defmodule Conf.Exc do
     caught = catcher(fn -> :erlang.map_get({:k, build(20)}, %{a: 1}) end)
     :erlang.display(churn(3000, 0))
     :erlang.display(caught)
+
+    reraises()
+  end
+
+  # :erlang.raise/3 keeps the class and the reason.
+  defp reraises do
+    for {class, reason} <- [error: {:young, build(3)}, throw: :ball, exit: {:shutdown, 1}] do
+      f = fn -> :erlang.raise(class, reason, []) end
+      :erlang.display(catcher(f))
+      :erlang.display(catcher(fn -> reraise(f) end))
+      :erlang.display(catcher(fn -> reraise_new(f, class) end))
+    end
+
+    IO.inspect(catcher(fn -> reraise(fn -> raise "boom" end) end))
+    IO.inspect(catcher(fn -> reraise(fn -> :erlang.binary_to_atom(1) end) end))
+    IO.inspect(catcher(fn -> rescue_reraise() end))
+
+    after_fun = fn _ -> IO.puts("after") end
+
+    for f <- [fn _ -> raise "in" end, fn _ -> throw(:ball) end, fn _ -> exit(:bye) end] do
+      resource = Stream.resource(fn -> 1 end, &{[&1], &1 + 1}, after_fun)
+      IO.inspect(catcher(fn -> Enum.each(resource, f) end))
+      transform = Stream.transform(1..3, fn -> 0 end, &{[&1], &2}, after_fun)
+      IO.inspect(catcher(fn -> Enum.each(transform, f) end))
+      failing = Stream.resource(fn -> 1 end, f, after_fun)
+      IO.inspect(catcher(fn -> Enum.to_list(failing) end))
+      chunks = File.stream!(__ENV__.file, 64)
+      IO.inspect(catcher(fn -> Enum.each(chunks, f) end))
+    end
+  end
+
+  defp reraise(f) do
+    f.()
+  catch
+    class, reason -> :erlang.raise(class, reason, __STACKTRACE__)
+  end
+
+  defp reraise_new(f, class) do
+    f.()
+  catch
+    _, reason -> :erlang.raise(class, {:new, build(2), reason}, __STACKTRACE__)
+  end
+
+  defp rescue_reraise do
+    raise ArgumentError, "first"
+  rescue
+    e -> reraise RuntimeError, [message: "again: " <> e.message], __STACKTRACE__
   end
 
   # The reason of a bad fun call holds the fun and the arguments.

@@ -456,19 +456,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             // TODO(stacktraces): stacktraces are not built.
             Expr::PrimOp { name, .. } if name == "build_stacktrace" => Ok(self.nil()),
-            Expr::PrimOp { name, args } if name == "raw_raise" && args.len() == 3 => {
-                let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-                let ctx = self.ctx_val();
-                self.mem_store(ctx, CTX_EXC_CLASS, argv[0], MemKind::Ctx)?;
-                self.mem_store(ctx, CTX_EXC_REASON, argv[1], MemKind::Ctx)?;
-                let target = self.unwind_target(f)?;
-                self.builder
-                    .build_unconditional_branch(target)
-                    .map_err(be)?;
-                let dead = self.ctx.append_basic_block(f, "rawraise.dead");
-                self.builder.position_at_end(dead);
-                Ok(self.i64t.get_undef())
-            }
             // The writable-binary accumulator seed for <<acc/binary, ...>>
             // append loops (for example Base.decode64). The argument is only a
             // capacity hint.

@@ -158,7 +158,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let result: CgResult<(IntValue<'ctx>, IntValue<'ctx>)> = (|| {
             let (class, reason) = match name {
                 // TODO(stacktraces): the slot does not hold a real stacktrace.
-                "raise" if args.len() == 2 => {
+                // The class is an atom, so a collection in the reason does not
+                // move it.
+                "raise" | "raw_raise" if args.len() >= 2 => {
                     let class = self.compile_value(f, &args[0], scope)?;
                     let reason = self.compile_value(f, &args[1], scope)?;
                     (class, reason)
