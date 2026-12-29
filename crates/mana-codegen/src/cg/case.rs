@@ -172,6 +172,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
+    /// Jumps to the first clause that can match. Returns the block that each
+    /// clause goes to when it does not match, and whether the jump alone proves
+    /// the first pattern of the clauses that it can reach.
+    ///
+    /// A clause must not go to the next one if the jump already excludes it. Such
+    /// an edge per clause makes the passes of LLVM quadratic.
     pub(crate) fn emit_case_dispatch(
         &self,
         f: FunctionValue<'ctx>,
@@ -179,7 +185,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         clauses: &[Clause],
         blocks: &[BasicBlock<'ctx>],
         fail_bb: BasicBlock<'ctx>,
-    ) -> CgResult<()> {
+    ) -> CgResult<(Vec<BasicBlock<'ctx>>, usize)> {
+        let mut next: Vec<BasicBlock<'ctx>> = blocks[1..].to_vec();
+        next.push(fail_bb);
         let mut keys: Vec<DiscKey> = Vec::new();
         for c in clauses {
             match c.patterns.first().and_then(Self::clause_disc) {
@@ -193,7 +201,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.builder
                 .build_unconditional_branch(blocks[0])
                 .map_err(be)?;
-            return Ok(());
+            return Ok((next, 0));
         }
         let default_bb = if keys.len() < clauses.len() {
             blocks[keys.len()]
@@ -204,10 +212,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             CaseVals::Ssa(vs) => vs[0],
             CaseVals::Slots(slots) => self.reload(slots[0])?,
         };
-        let mut seen: HashSet<DiscKey> = HashSet::new();
+        let mut first: HashMap<DiscKey, usize> = HashMap::new();
+        for (i, k) in keys.iter().enumerate().rev() {
+            next[i] = first.insert(*k, i).map_or(default_bb, |j| blocks[j]);
+        }
         let mut arms: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
-            if seen.insert(*k) {
+            if first[k] == i {
                 let c = match k {
                     DiscKey::Word(w) => self.i64t.const_int(*w, false),
                     DiscKey::Byte0(b) => self.i64t.const_int(*b as u64, false),
@@ -282,7 +293,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.builder
             .build_switch(disc, default_bb, &arms)
             .map_err(be)?;
-        Ok(())
+        Ok((next, if all_word { keys.len() } else { 0 }))
     }
 
     pub(crate) fn clause_disc(p: &Pattern) -> Option<DiscKey> {
@@ -328,17 +339,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let blocks: Vec<BasicBlock<'ctx>> = (0..clauses.len())
             .map(|i| self.ctx.append_basic_block(f, &format!("clause{}", i)))
             .collect();
-        self.emit_case_dispatch(f, vals, clauses, &blocks, fail_bb)?;
+        let (next, proven) = self.emit_case_dispatch(f, vals, clauses, &blocks, fail_bb)?;
 
         let wm = self.next_slot.get();
         for (i, clause) in clauses.iter().enumerate() {
             self.next_slot.set(wm);
             self.builder.position_at_end(blocks[i]);
-            let next = if i + 1 < clauses.len() {
-                blocks[i + 1]
-            } else {
-                fail_bb
-            };
+            let next = next[i];
             let nvals = match vals {
                 CaseVals::Ssa(vs) => vs.len(),
                 CaseVals::Slots(slots) => slots.len(),
@@ -351,7 +358,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ));
             }
             let mut cscope = scope.clone();
-            for (i, p) in clause.patterns.iter().enumerate() {
+            let skip = usize::from(i < proven);
+            for (i, p) in clause.patterns.iter().enumerate().skip(skip) {
                 let v = match vals {
                     CaseVals::Ssa(vs) => vs[i],
                     CaseVals::Slots(slots) => self.reload(slots[i])?,
