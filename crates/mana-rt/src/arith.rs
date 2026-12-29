@@ -319,6 +319,16 @@ pub extern "C" fn mana_rt_arith(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u
     }
 }
 
+// The C library, as on BEAM. The standard library has other algorithms for the
+// first three, and does not have the last two.
+extern "C" {
+    fn asinh(x: f64) -> f64;
+    fn acosh(x: f64) -> f64;
+    fn atanh(x: f64) -> f64;
+    fn erf(x: f64) -> f64;
+    fn erfc(x: f64) -> f64;
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_math(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -345,8 +355,17 @@ pub extern "C" fn mana_rt_math(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u6
         M_ATAN2 => x.atan2(y),
         M_FMOD => x % y,
         M_PI => std::f64::consts::PI,
+        M_TAU => std::f64::consts::TAU,
         M_FLOOR => x.floor(),
         M_CEIL => x.ceil(),
+        M_SINH => x.sinh(),
+        M_COSH => x.cosh(),
+        M_TANH => x.tanh(),
+        M_ASINH => unsafe { asinh(x) },
+        M_ACOSH => unsafe { acosh(x) },
+        M_ATANH => unsafe { atanh(x) },
+        M_ERF => unsafe { erf(x) },
+        M_ERFC => unsafe { erfc(x) },
         _ => return raise_badarith(ctx),
     };
     float_result(ctx, r)

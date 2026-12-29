@@ -112,8 +112,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("atan2", 2) => M_ATAN2,
             ("fmod", 2) => M_FMOD,
             ("pi", 0) => M_PI,
+            ("tau", 0) => M_TAU,
             ("floor", 1) => M_FLOOR,
             ("ceil", 1) => M_CEIL,
+            ("sinh", 1) => M_SINH,
+            ("cosh", 1) => M_COSH,
+            ("tanh", 1) => M_TANH,
+            ("asinh", 1) => M_ASINH,
+            ("acosh", 1) => M_ACOSH,
+            ("atanh", 1) => M_ATANH,
+            ("erf", 1) => M_ERF,
+            ("erfc", 1) => M_ERFC,
             _ => return Err(format!("unsupported BIF math:{}/{}", name, argv.len())),
         };
         let dummy = self.i64t.const_int(1, false);

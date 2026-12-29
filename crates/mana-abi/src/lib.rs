@@ -123,6 +123,15 @@ pub const M_FMOD: u64 = 13;
 pub const M_PI: u64 = 14;
 pub const M_FLOOR: u64 = 15;
 pub const M_CEIL: u64 = 16;
+pub const M_SINH: u64 = 17;
+pub const M_COSH: u64 = 18;
+pub const M_TANH: u64 = 19;
+pub const M_ASINH: u64 = 20;
+pub const M_ACOSH: u64 = 21;
+pub const M_ATANH: u64 = 22;
+pub const M_ERF: u64 = 23;
+pub const M_ERFC: u64 = 24;
+pub const M_TAU: u64 = 25;
 
 /// `mana_rt_float_prec(ctx, x, places, mode)`.
 pub const FLOAT_PREC_ROUND: u64 = 0;
