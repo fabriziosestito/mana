@@ -2,40 +2,50 @@ use super::*;
 
 #[no_mangle]
 pub extern "C" fn mana_rt_spawn_link(ctx: *mut ProcCtx, closure: u64) -> u64 {
-    let pid = mana_rt_spawn(ctx, closure);
-    if pid == 0 {
-        return 0;
-    }
-    mana_rt_link(ctx, pid);
-    pid
+    spawn_fun(unsafe { &mut *ctx }, closure, true, false).unwrap_or(0)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_spawn_monitor(ctx: *mut ProcCtx, closure: u64) -> u64 {
-    let pid = mana_rt_spawn(ctx, closure);
-    if pid == 0 {
-        return 0;
-    }
-    let ctxr = unsafe { &mut *ctx };
-    let r = mana_rt_monitor(ctx, pid);
-    shared_tuple(ctxr, &[pid, r].map(Promoted::immediate)).term()
+    spawn_fun(unsafe { &mut *ctx }, closure, false, true).unwrap_or(0)
 }
 
-pub(crate) fn spawn_mfa_inner(ctx: &mut ProcCtx, m: u64, f: u64, args: u64) -> u64 {
+/// Returns `None` if `fun` is not a fun of arity 0.
+fn spawn_fun(ctx: &mut ProcCtx, fun: u64, link: bool, monitor: bool) -> Option<u64> {
+    if fun & TAG_MASK != TAG_BOXED || fun == 0 {
+        return None;
+    }
+    let header = unsafe { *(fun as *const u64) };
+    if header & 0xff != KIND_FUN || (header >> 8) & 0xff != 0 {
+        return None;
+    }
+    let closure = promote_term(ctx, fun);
+    Some(spawn_process(ctx, closure, link, monitor))
+}
+
+pub(crate) fn spawn_mfa_inner(
+    ctx: &mut ProcCtx,
+    m: u64,
+    f: u64,
+    args: u64,
+    link: bool,
+    monitor: bool,
+) -> u64 {
     let mfa = [m, f, args].map(|t| promote_term(ctx, t));
     let pending = shared_tuple(ctx, &mfa);
-    spawn_process(ctx, pending)
+    spawn_process(ctx, pending, link, monitor)
 }
 
-/// `closure` is a fun of arity 0 or an `{M, F, Args}` tuple.
-fn spawn_process(ctx: &mut ProcCtx, closure: Promoted) -> u64 {
+/// `closure` is a fun of arity 0 or an `{M, F, Args}` tuple. Returns the pid,
+/// or `{Pid, Ref}` with `monitor`.
+fn spawn_process(ctx: &mut ProcCtx, closure: Promoted, link: bool, monitor: bool) -> u64 {
     let global = ctx.global;
     let home = if global.n_scheds == 1 {
         0
     } else {
         global.spawn_rr.fetch_add(1, Ordering::Relaxed) % global.n_scheds
     };
-    let pid = register_process(
+    let id = register_process(
         global,
         Process {
             home,
@@ -54,13 +64,22 @@ fn spawn_process(ctx: &mut ProcCtx, closure: Promoted) -> u64 {
             dirty: std::sync::atomic::AtomicBool::new(true),
         },
     );
+    let pid = make_pid(id);
+    // Before the process is in a queue: it can exit as soon as it runs.
+    if link {
+        mana_rt_link(ctx, pid);
+    }
+    let monitor_ref = monitor.then(|| mana_rt_monitor(ctx, pid));
     if home == ctx.sched_id {
-        ctx.run_q.push_back(pid);
+        ctx.run_q.push_back(id);
     } else {
-        global.scheds[home].inject.push(pid);
+        global.scheds[home].inject.push(id);
         wake_sched(global, home);
     }
-    make_pid(pid)
+    match monitor_ref {
+        Some(r) => shared_tuple(ctx, &[pid, r].map(Promoted::immediate)).term(),
+        None => pid,
+    }
 }
 
 #[no_mangle]
@@ -101,16 +120,7 @@ pub extern "C" fn mana_rt_spawn_opt_mfa(
         }
         cur = unsafe { *p.add(1) };
     }
-    let pid = spawn_mfa_inner(ctxr, m, f, args);
-    if link {
-        mana_rt_link(ctx, pid);
-    }
-    if monitor {
-        let r = mana_rt_monitor(ctx, pid);
-        let pair = [pid, r].map(Promoted::immediate);
-        return shared_tuple(unsafe { &mut *ctx }, &pair).term();
-    }
-    pid
+    spawn_mfa_inner(ctxr, m, f, args, link, monitor)
 }
 
 #[no_mangle]
@@ -395,19 +405,7 @@ pub extern "C" fn mana_rt_spawn_opt_fun(ctx: *mut ProcCtx, fun: u64, opts: u64) 
         }
         cur = unsafe { *p.add(1) };
     }
-    let pid = mana_rt_spawn(ctx, fun);
-    if pid == 0 {
-        return raise_badarg(unsafe { &mut *ctx });
-    }
-    if link {
-        mana_rt_link(ctx, pid);
-    }
-    if monitor {
-        let r = mana_rt_monitor(ctx, pid);
-        let pair = [pid, r].map(Promoted::immediate);
-        return shared_tuple(unsafe { &mut *ctx }, &pair).term();
-    }
-    pid
+    spawn_fun(ctxr, fun, link, monitor).unwrap_or_else(|| raise_badarg(ctxr))
 }
 
 #[no_mangle]
@@ -424,16 +422,7 @@ pub extern "C" fn mana_rt_self(ctx: *mut ProcCtx) -> u64 {
 
 #[no_mangle]
 pub extern "C" fn mana_rt_spawn(ctx: *mut ProcCtx, closure: u64) -> u64 {
-    if closure & TAG_MASK != TAG_BOXED || closure == 0 {
-        return 0;
-    }
-    let header = unsafe { *(closure as *const u64) };
-    if header & 0xff != KIND_FUN || (header >> 8) & 0xff != 0 {
-        return 0;
-    }
-    let ctx = unsafe { &mut *ctx };
-    let closure = promote_term(ctx, closure);
-    spawn_process(ctx, closure)
+    spawn_fun(unsafe { &mut *ctx }, closure, false, false).unwrap_or(0)
 }
 
 #[no_mangle]
