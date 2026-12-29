@@ -341,6 +341,8 @@ pub(crate) fn dynamic_edges(module: &str, fun: &FunName) -> Vec<Edge> {
             ("raw_file_io_delayed", "opened", 3),
             ("raw_file_io_delayed", "terminate", 3),
         ],
+        // The device calls the function that the request names.
+        ("io", "fread", 2 | 3) => &[("io_lib", "fread", 3)],
         _ => &[],
     };
     let edge = |&(module, name, arity): &(&str, &str, usize)| {
