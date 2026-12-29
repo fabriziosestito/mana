@@ -65,6 +65,8 @@ pub(crate) struct LinkState {
     pub(crate) monitoring: Vec<(u64, usize)>,
     pub(crate) trap_exit: bool,
     pub(crate) pending_kill: Option<Promoted>,
+    /// `process_death` took the links and monitors. A later one gets `noproc`.
+    pub(crate) dead: bool,
 }
 
 pub(crate) struct ProcessCell(pub(crate) UnsafeCell<Process>);

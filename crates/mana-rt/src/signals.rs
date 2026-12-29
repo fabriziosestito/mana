@@ -69,7 +69,11 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     }
     let ls = {
         let p = unsafe { proc_mut(cell) };
-        std::mem::take(&mut *p.lstate.lock())
+        let dead = LinkState {
+            dead: true,
+            ..LinkState::default()
+        };
+        std::mem::replace(&mut *p.lstate.lock(), dead)
     };
     g.procs.write()[pid] = None;
     ets_owner_died(ctx, pid);
@@ -107,24 +111,24 @@ pub extern "C" fn mana_rt_link(ctx: *mut ProcCtx, pid: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let Some(id) = pid_id(pid) else { return 0 };
     let me = ctx.current;
-    match proc_ref(ctx.global, id) {
-        Some(cell) => {
-            let p = unsafe { proc_mut(cell) };
-            let mut ls = p.lstate.lock();
-            if !ls.links.contains(&me) {
-                ls.links.push(me);
-            }
-            drop(ls);
-            let mecell = proc_ref(ctx.global, me).unwrap();
-            let m = unsafe { proc_mut(mecell) };
-            let mut mls = m.lstate.lock();
-            if !mls.links.contains(&id) {
-                mls.links.push(id);
-            }
+    // This side first. If the other process dies after its side is set, its
+    // death removes this entry.
+    {
+        let mut mine = cur_proc(ctx).lstate.lock();
+        if !mine.links.contains(&id) {
+            mine.links.push(id);
         }
-        None => {
-            exit_signal(ctx, id, me, Promoted::immediate(known().noproc), false);
+    }
+    let linked = proc_ref(ctx.global, id).is_some_and(|cell| {
+        let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
+        if !ls.dead && !ls.links.contains(&me) {
+            ls.links.push(me);
         }
+        !ls.dead
+    });
+    if !linked {
+        cur_proc(ctx).lstate.lock().links.retain(|&x| x != id);
+        exit_signal(ctx, id, me, Promoted::immediate(known().noproc), false);
     }
     1
 }
@@ -158,28 +162,21 @@ pub extern "C" fn mana_rt_monitor(ctx: *mut ProcCtx, pid: u64) -> u64 {
     let ref_id = r >> 4;
     let me = ctx.current;
     let Some(id) = pid_id(pid) else { return r };
-    match proc_ref(ctx.global, id) {
-        Some(cell) => {
-            unsafe { proc_mut(cell) }
-                .lstate
-                .lock()
-                .monitors_on_me
-                .push((ref_id, me));
-            let mecell = proc_ref(ctx.global, me).unwrap();
-            unsafe { proc_mut(mecell) }
-                .lstate
-                .lock()
-                .monitoring
-                .push((ref_id, id));
+    let monitored = proc_ref(ctx.global, id).is_some_and(|cell| {
+        let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
+        if !ls.dead {
+            ls.monitors_on_me.push((ref_id, me));
         }
-        None => {
-            let msg = shared_tuple(
-                ctx,
-                &[known().down_up, r, known().process, pid, known().noproc]
-                    .map(Promoted::immediate),
-            );
-            push_and_wake(ctx, me, msg);
-        }
+        !ls.dead
+    });
+    if monitored {
+        cur_proc(ctx).lstate.lock().monitoring.push((ref_id, id));
+    } else {
+        let msg = shared_tuple(
+            ctx,
+            &[known().down_up, r, known().process, pid, known().noproc].map(Promoted::immediate),
+        );
+        push_and_wake(ctx, me, msg);
     }
     r
 }
