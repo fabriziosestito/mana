@@ -252,6 +252,16 @@ pub(crate) fn raise_badarg(ctx: &mut ProcCtx) -> u64 {
     EXC_SENTINEL
 }
 
+/// Raises an error whose reason is the atom `reason`.
+pub(crate) fn raise_atom(ctx: &mut ProcCtx, reason: &[u8]) -> u64 {
+    if reason == b"badarg" {
+        return raise_badarg(ctx);
+    }
+    ctx.exc_class = atom_error();
+    ctx.exc_reason = atom_intern(reason);
+    EXC_SENTINEL
+}
+
 pub(crate) fn atom_error() -> u64 {
     known().error_a
 }

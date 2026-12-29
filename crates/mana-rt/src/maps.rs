@@ -444,6 +444,16 @@ pub extern "C" fn mana_rt_maps_with(ctx: *mut ProcCtx, keys: u64, m: u64, keep: 
     let Some((_, _)) = map_parts(m) else {
         return raise_map_err(ctxr, true, m);
     };
+    if keys != NIL && keys & TAG_MASK != TAG_CONS {
+        return raise_badarg(ctxr);
+    }
+    let mut end = keys;
+    while end & TAG_MASK == TAG_CONS {
+        end = unsafe { *((end & !TAG_MASK) as *const u64).add(1) };
+    }
+    if end != NIL {
+        return raise_atom(ctxr, b"function_clause");
+    }
     let saved = ctxr.roots_head;
     let mut fr = [0u64, 3, m, NIL, keys];
     fr[0] = saved;
@@ -483,14 +493,14 @@ pub extern "C" fn mana_rt_maps_with(ctx: *mut ProcCtx, keys: u64, m: u64, keep: 
 #[no_mangle]
 pub extern "C" fn mana_rt_maps_merge_with(ctx: *mut ProcCtx, fun: u64, m1: u64, m2: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    if fun_arity(fun) != Some(3) {
+        return raise_badarg(ctx);
+    }
     if map_parts(m1).is_none() {
         return raise_map_err(ctx, true, m1);
     }
     if map_parts(m2).is_none() {
         return raise_map_err(ctx, true, m2);
-    }
-    if fun_arity(fun) != Some(3) {
-        return raise_badarg(ctx);
     }
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, fun, m1, m2];

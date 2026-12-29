@@ -1,6 +1,7 @@
 %% The Erlang part of Conf.Erl.
 -module(conf_erl).
 -export([booleans/0, map_generators/0, comprehensions/0, zip_generators/0, value_lists/0]).
+-export([map_arguments/0]).
 
 %% 'not', 'and', 'or', and 'xor' take only booleans. In a guard, another operand
 %% makes the clause fail.
@@ -115,6 +116,18 @@ build(Type, N) ->
         text -> {integer_to_list(N), [N, {N, N}]}
     end,
     [A | B].
+
+map_arguments() ->
+    M = #{1 => 1, 2 => 2},
+    show([{catcher(fun() -> maps:with(id(K), id(X)) end), catcher(fun() -> maps:without(id(K), id(X)) end)}
+          || K <- [[1, 3], [], a, {}, [1 | b], [3, 1 | x]], X <- [M, #{}, foo]]),
+    Funs = [fun(_, V, W) -> V + W end, fun(_, V) -> V end, foo],
+    show([catcher(fun() -> maps:merge_with(id(F), id(X), id(Y)) end) || F <- Funs, X <- [M, foo], Y <- [M, bar]]).
+
+%% The compiler does not see the value.
+id(X) ->
+    persistent_term:put(?MODULE, X),
+    persistent_term:get(?MODULE).
 
 catcher(F) ->
     try F() catch Class:Reason -> {Class, Reason} end.

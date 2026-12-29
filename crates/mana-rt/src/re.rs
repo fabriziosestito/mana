@@ -699,15 +699,6 @@ impl Matcher<'_> {
     }
 }
 
-fn raise(ctx: &mut ProcCtx, reason: &[u8]) -> u64 {
-    if reason == b"badarg" {
-        return raise_badarg(ctx);
-    }
-    ctx.exc_class = atom_error();
-    ctx.exc_reason = atom_intern(reason);
-    EXC_SENTINEL
-}
-
 fn tuple(ctx: &mut ProcCtx, elems: &[u64]) -> u64 {
     let mut roots = Roots::new(ctx);
     for &e in elems {
@@ -899,7 +890,7 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
     let matches = match result {
         Ok(m) => m,
         Err(Outcome::Limit(limit)) => return tuple(ctx, &[atom_error(), atom_intern(limit)]),
-        Err(Outcome::Raise(reason)) => return raise(ctx, reason),
+        Err(Outcome::Raise(reason)) => return raise_atom(ctx, reason),
         Err(_) => unreachable!(),
     };
     if matches.is_empty() {
@@ -910,7 +901,7 @@ pub extern "C" fn mana_rt_re_run(ctx: *mut ProcCtx, subject: u64, pat: u64, opts
     }
     let ty = match ty {
         Some(ty) => ty,
-        None if o.global => return raise(ctx, b"function_clause"),
+        None if o.global => return raise_atom(ctx, b"function_clause"),
         None => CaptureType::Index,
     };
 
