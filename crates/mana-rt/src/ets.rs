@@ -329,7 +329,7 @@ fn list_of_rows(ctx: &mut ProcCtx, rows: &[u64]) -> u64 {
     roots.get(out)
 }
 
-fn bool_term(v: bool) -> u64 {
+pub(crate) fn bool_term(v: bool) -> u64 {
     if v {
         known().true_a
     } else {

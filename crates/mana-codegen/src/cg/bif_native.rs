@@ -843,30 +843,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    pub(crate) fn compile_erts_internal_bif(
-        &self,
-        f: FunctionValue<'ctx>,
-        name: &str,
-        args: &[Expr],
-        scope: &mut Scope<'ctx>,
-    ) -> CgResult<Option<IntValue<'ctx>>> {
-        let helper = match (name, args.len()) {
-            ("map_next", 3) => "mana_rt_map_next",
-            ("cmp_term", 2) => "mana_rt_cmp_term",
-            _ => return Ok(None),
-        };
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let mut cargs: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
-        cargs.extend(argv.iter().map(|v| BasicMetadataValueEnum::from(*v)));
-        let callee = self.rt_fn(helper, || self.c_fn_type(args.len()));
-        let call = self
-            .builder
-            .build_call(callee, &cargs, "erts")
-            .map_err(be)?;
-        let v = call_result(call)?.into_int_value();
-        Ok(Some(self.check_exc(f, v)?))
-    }
-
     pub(crate) fn compile_timer_bif(
         &self,
         f: FunctionValue<'ctx>,

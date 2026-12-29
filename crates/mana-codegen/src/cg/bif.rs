@@ -29,6 +29,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if module != "logger" && !native_arities(module, name).contains(&args.len()) {
             return self.compile_unsupported_bif(f, module, name, args, scope);
         }
+        if let Some(symbol) = module_bif(module, name, args.len()) {
+            let mut argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+            // The length of the MAC, for the function without one.
+            if matches!((module, name), ("crypto", "mac" | "mac_final")) {
+                argv.push(self.i64t.const_zero());
+            }
+            return self.call_runtime(f, symbol, &argv);
+        }
         if module == "maps" {
             return self.compile_maps_bif(f, name, args, scope);
         }
@@ -104,11 +112,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if module == "application" {
             return self.compile_application_bif(f, name, args, scope);
-        }
-        if module == "erts_internal" {
-            if let Some(v) = self.compile_erts_internal_bif(f, name, args, scope)? {
-                return Ok(v);
-            }
         }
         if module == "net_kernel" {
             self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;

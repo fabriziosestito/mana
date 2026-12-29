@@ -107,6 +107,7 @@ mod bigint;
 
 mod apply;
 mod arith;
+mod atomics;
 mod binary;
 mod codec;
 mod compare;

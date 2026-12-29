@@ -39,6 +39,13 @@ pub(crate) const SERVERS: &[Server] = &[
 pub(crate) fn nif(module: &str, name: &str, arity: usize) -> Option<&'static str> {
     Some(match (module, name, arity) {
         ("prim_file" | "prim_buffer", ..) => return file_nif(module, name),
+        ("atomics", "get", 2) => "mana_rt_atomics_get",
+        ("atomics", "put", 3) => "mana_rt_atomics_put",
+        ("atomics", "add", 3) => "mana_rt_atomics_add",
+        ("atomics", "add_get", 3) => "mana_rt_atomics_add_get",
+        ("atomics", "exchange", 3) => "mana_rt_atomics_exchange",
+        ("atomics", "compare_exchange", 4) => "mana_rt_atomics_compare_exchange",
+        ("atomics", "info", 1) => "mana_rt_atomics_info",
         ("binary", "compile_pattern", 1) => "mana_rt_compile_pattern",
         ("binary", "part", 2) => "mana_rt_binary_part2",
         ("binary", "part", 3) => "mana_rt_binary_part",
@@ -46,6 +53,22 @@ pub(crate) fn nif(module: &str, name: &str, arity: usize) -> Option<&'static str
         ("os", "getenv", 1) => "mana_rt_os_getenv",
         ("os", "getpid", 0) => "mana_rt_os_getpid",
         ("os", "putenv", 2) => "mana_rt_os_putenv",
+        _ => return None,
+    })
+}
+
+/// The runtime function of a BIF of a module other than `erlang` that takes the
+/// arguments as they are.
+pub(crate) fn module_bif(module: &str, name: &str, arity: usize) -> Option<&'static str> {
+    Some(match (module, name, arity) {
+        ("erts_internal", "map_next", 3) => "mana_rt_map_next",
+        ("erts_internal", "cmp_term", 2) => "mana_rt_cmp_term",
+        ("erts_internal", "atomics_new", 2) => "mana_rt_atomics_new",
+        ("erts_internal", "counters_new", 1) => "mana_rt_counters_new",
+        ("erts_internal", "counters_get", 2) => "mana_rt_atomics_get",
+        ("erts_internal", "counters_add", 3) => "mana_rt_atomics_add",
+        ("erts_internal", "counters_put", 3) => "mana_rt_atomics_put",
+        ("erts_internal", "counters_info", 1) => "mana_rt_counters_info",
         _ => return None,
     })
 }
@@ -651,14 +674,17 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("update_process_metadata", &[1]),
         ],
     ),
-    ("erts_internal", &[("map_next", &[3]), ("cmp_term", &[2])]),
     (
-        "init",
+        "erts_internal",
         &[
-            ("get_arguments", &[0]),
-            ("get_argument", &[1]),
-            ("get_plain_arguments", &[0]),
-            ("stop", &[0, 1]),
+            ("map_next", &[3]),
+            ("cmp_term", &[2]),
+            ("atomics_new", &[2]),
+            ("counters_new", &[1]),
+            ("counters_get", &[2]),
+            ("counters_add", &[3]),
+            ("counters_put", &[3]),
+            ("counters_info", &[1]),
         ],
     ),
     (

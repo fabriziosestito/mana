@@ -467,8 +467,8 @@ defmodule Mix.Tasks.Mana.Compile do
 
   defp locate_beam(module, cut) do
     case :code.which(String.to_atom(module)) do
-      # The NIFs of these two are in the runtime.
-      :preloaded when module in ["prim_file", "prim_buffer"] ->
+      # The NIFs of these modules are in the runtime.
+      :preloaded when module in ["prim_file", "prim_buffer", "atomics", "counters"] ->
         {:ok, Path.join([:code.lib_dir(:erts), "ebin", module <> ".beam"])}
 
       # An in-memory module has an empty path.
