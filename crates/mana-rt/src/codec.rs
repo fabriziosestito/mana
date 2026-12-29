@@ -173,30 +173,6 @@ pub extern "C" fn mana_rt_md5(ctx: *mut ProcCtx, data: u64) -> u64 {
     }
 }
 
-pub(crate) fn crc32(bytes: &[u8]) -> u32 {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, e) in t.iter_mut().enumerate() {
-            let mut c = i as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 {
-                    0xedb8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-            }
-            *e = c;
-        }
-        t
-    });
-    let mut c = 0xffff_ffffu32;
-    for &b in bytes {
-        c = table[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
-    }
-    !c
-}
-
 /// The gzip magic and the deflate method.
 const GZIP_DEFLATE: [u8; 3] = [0x1f, 0x8b, 8];
 const GZIP_FHCRC: u8 = 1 << 1;
@@ -217,7 +193,7 @@ pub extern "C" fn mana_rt_zlib_gzip(ctx: *mut ProcCtx, data: u64) -> u64 {
     // No flags, no mtime, no extra flags, unknown OS.
     out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0xff]);
     out.extend_from_slice(&body);
-    out.extend_from_slice(&crc32(&input).to_le_bytes());
+    out.extend_from_slice(&crc32fast::hash(&input).to_le_bytes());
     out.extend_from_slice(&(input.len() as u32).to_le_bytes());
     bytes_to_new_bin(ctx, &out)
 }
@@ -250,7 +226,7 @@ fn gunzip_bytes(input: &[u8]) -> Option<Vec<u8>> {
         rest = &rest[gzip_header_len(rest)?..];
         rest = &rest[inflate_raw(rest, &mut out)?..];
         let (trailer, next) = rest.split_at_checked(8)?;
-        let mut expected = crc32(&out[start..]).to_le_bytes().to_vec();
+        let mut expected = crc32fast::hash(&out[start..]).to_le_bytes().to_vec();
         expected.extend_from_slice(&((out.len() - start) as u32).to_le_bytes());
         if trailer != expected {
             return None;

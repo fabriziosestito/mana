@@ -937,7 +937,7 @@ const EXPORT_HEADER_LEN: usize = 14;
 fn export_term(ctx: &mut ProcCtx, code: &Code, source: &[u8], opts: u64) -> u64 {
     let encoded = code.encode();
     let mut header = EXPORT_TITLE.to_vec();
-    header.extend(crate::codec::crc32(&encoded).to_be_bytes());
+    header.extend(crc32fast::hash(&encoded).to_be_bytes());
     header.extend([EXPORT_VERSION, code.unicode as u8]);
     let mut roots = Roots::new(ctx);
     roots.push(opts);
@@ -987,7 +987,7 @@ fn import(ctx: &ProcCtx, exported: u64) -> Option<(usize, &'static Code)> {
         return Some(found);
     }
     if header[12] == EXPORT_VERSION {
-        let checksum = crate::codec::crc32(bin_bytes(ctx, encoded));
+        let checksum = crc32fast::hash(bin_bytes(ctx, encoded));
         if !is_binary(encoded) || header[8..12] != checksum.to_be_bytes() {
             return None;
         }

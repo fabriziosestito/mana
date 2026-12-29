@@ -10,6 +10,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 mana-abi = { path = "../mana-abi" }
 corosensei = "0.3"
+crc32fast = "1.5"
 crossbeam-queue = "0.3.13"
 getrandom = "0.2"
 hmac = "0.12"
