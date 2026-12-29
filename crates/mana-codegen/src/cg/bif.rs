@@ -9,6 +9,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
+        // logger is the exception: a direct call of any function does nothing.
+        if module != "logger" && !native_arities(module, name).contains(&args.len()) {
+            return self.compile_unsupported_bif(f, module, name, args, scope);
+        }
         if module == "maps" {
             return self.compile_maps_bif(f, name, args, scope);
         }
@@ -40,10 +44,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if module == "init" {
             // A native binary has no emulator flags.
-            return match (name, args.len()) {
-                ("get_arguments", 0) => Ok(self.nil()),
-                ("get_argument", 1) => self.atom_term("error"),
-                _ => self.emit_missing_call_abort(f, module, name, args.len()),
+            self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+            return match name {
+                "get_arguments" => Ok(self.nil()),
+                _ => self.atom_term("error"),
             };
         }
         if module == "io" {
@@ -78,44 +82,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 return Ok(v);
             }
         }
-        if module == "net_kernel" && (name, args.len()) == ("dflag_unicode_io", 1) {
+        if module == "net_kernel" {
             self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            return self.atom_term("true");
-        }
-        if module == "net_kernel" && name == "monitor_nodes" {
-            self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            return self.atom_term("ok");
+            return self.atom_term(match name {
+                "dflag_unicode_io" => "true",
+                _ => "ok",
+            });
         }
         if module == "zlib" {
             if let Some(v) = self.compile_zlib_bif(f, name, args, scope)? {
                 return Ok(v);
             }
-        }
-        if matches!(
-            module,
-            "erts_internal"
-                | "elixir_erl"
-                | "erl_eval"
-                | "beam_lib"
-                | "global"
-                | "global_group"
-                | "net_kernel"
-                | "zlib"
-        ) {
-            self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            let module_atom = self.atom_term(module)?;
-            let reason = self.eternal_pair("unsupported", module_atom)?;
-            let class = self.atom_term("error")?;
-            let ctx = self.ctx_val();
-            self.mem_store(ctx, CTX_EXC_CLASS, class, MemKind::Ctx)?;
-            self.mem_store(ctx, CTX_EXC_REASON, reason, MemKind::Ctx)?;
-            let target = self.unwind_target(f)?;
-            self.builder
-                .build_unconditional_branch(target)
-                .map_err(be)?;
-            let dead = self.ctx.append_basic_block(f, "unsup.dead");
-            self.builder.position_at_end(dead);
-            return Ok(self.i64t.get_undef());
         }
         if module == "file" || module == "prim_file" {
             return self.compile_file_bif(f, module, name, args, scope);
@@ -170,11 +147,35 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if let Some(v) = self.bif_lists_tuples_maps(f, name, &argv)? {
             return Ok(v);
         }
-        if name == "group_leader" && argv.is_empty() {
+        Err(format!("unsupported BIF {module}:{name}/{}", args.len()))
+    }
+
+    /// Compiles a call of a function that is not in `NATIVE_FUNS`.
+    fn compile_unsupported_bif(
+        &self,
+        f: FunctionValue<'ctx>,
+        module: &str,
+        name: &str,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        let bif = format!("{module}:{name}/{}", args.len());
+        match module {
+            "init" => self.emit_missing_call_abort(f, module, name, args.len()),
             // TODO(io): there is no group leader. The rest of io:request/3
             // must compile.
-            return self.emit_call_abort(f, "unsupported BIF erlang:group_leader/0");
+            "erlang" if name == "group_leader" => {
+                self.emit_call_abort(f, &format!("unsupported BIF {bif}"))
+            }
+            // The caller can catch this error.
+            "erts_internal" | "elixir_erl" | "erl_eval" | "beam_lib" | "global"
+            | "global_group" | "net_kernel" | "zlib" => {
+                self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+                let reason = self.eternal_pair("unsupported", self.atom_term(module)?)?;
+                self.emit_raise(f, self.atom_term("error")?, reason)?;
+                Ok(self.i64t.get_undef())
+            }
+            _ => Err(format!("unsupported BIF {bif}")),
         }
-        Err(format!("unsupported BIF erlang:{}/{}", name, argv.len()))
     }
 }

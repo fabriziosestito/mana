@@ -86,8 +86,8 @@ pub(crate) fn native_edges(module: &str, fun: &FunName) -> Vec<Edge> {
     out
 }
 
-/// What codegen supports in each BIF module. A dynamic call reaches a function
-/// only if it is here.
+/// What codegen supports in each BIF module. A call of another function is
+/// unsupported, also if codegen has a case for it.
 pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
     (
         "erlang",
@@ -472,6 +472,50 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("copy", &[2]),
             ("get_cwd", &[0]),
         ],
+    ),
+    // The functions that return `ok` on BEAM, and the two that codegen gives
+    // another result.
+    (
+        "logger",
+        &[
+            ("allow", &[2]),
+            ("get_process_metadata", &[0]),
+            ("log", &[2, 3, 4]),
+            ("macro_log", &[3, 4, 5]),
+            ("alert", &[1, 2, 3]),
+            ("critical", &[1, 2, 3]),
+            ("debug", &[1, 2, 3]),
+            ("emergency", &[1, 2, 3]),
+            ("error", &[1, 2, 3]),
+            ("info", &[1, 2, 3]),
+            ("notice", &[1, 2, 3]),
+            ("warning", &[1, 2, 3]),
+            ("add_handler", &[3]),
+            ("add_handlers", &[1]),
+            ("add_handler_filter", &[3]),
+            ("add_primary_filter", &[2]),
+            ("remove_handler", &[1]),
+            ("remove_handler_filter", &[2]),
+            ("remove_primary_filter", &[1]),
+            ("set_application_level", &[2]),
+            ("set_handler_config", &[2, 3]),
+            ("set_module_level", &[2]),
+            ("set_primary_config", &[1, 2]),
+            ("set_process_metadata", &[1]),
+            ("unset_application_level", &[1]),
+            ("unset_module_level", &[0, 1]),
+            ("unset_process_metadata", &[0]),
+            ("update_formatter_config", &[2, 3]),
+            ("update_handler_config", &[2, 3]),
+            ("update_primary_config", &[1]),
+            ("update_process_metadata", &[1]),
+        ],
+    ),
+    ("erts_internal", &[("map_next", &[3]), ("cmp_term", &[2])]),
+    ("init", &[("get_arguments", &[0]), ("get_argument", &[1])]),
+    (
+        "net_kernel",
+        &[("dflag_unicode_io", &[1]), ("monitor_nodes", &[1, 2])],
     ),
 ];
 

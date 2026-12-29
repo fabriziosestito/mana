@@ -69,6 +69,21 @@ defmodule Conf.DynBif do
     (&:io.format/2).("~w~n", [:fun_ref])
     (&:io.put_chars/2).(:standard_io, "fun ref\n")
     package()
+    system_modules()
+  end
+
+  # The runtime answers these calls without the process behind the module.
+  defp system_modules do
+    logger = id(:logger)
+    show(logger.set_process_metadata(%{a: 1}))
+    show(apply(logger, id(:unset_process_metadata), []))
+    show(apply(logger, id(:get_process_metadata), []))
+    show(apply(id(:erts_internal), id(:cmp_term), [1, 1.0]))
+    show(apply(id(:erts_internal), :map_next, [0, %{a: 1}, []]))
+    show(apply(id(:init), id(:get_argument), [:no_such_flag]))
+    show(is_list(apply(id(:init), :get_arguments, [])))
+    show(apply(id(:net_kernel), :dflag_unicode_io, [self()]))
+    show(caught(fn -> apply(id(:init), id(:nope), [1]) end))
   end
 
   # The functions of a native package. On BEAM they return an error, so each
