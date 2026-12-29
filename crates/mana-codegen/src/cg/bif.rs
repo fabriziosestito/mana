@@ -193,11 +193,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let bif = format!("{module}:{name}/{}", args.len());
         match module {
             "init" => self.emit_missing_call_abort(f, module, name, args.len()),
-            // TODO(io): there is no group leader. The rest of io:request/3
-            // must compile.
-            "erlang" if name == "group_leader" => {
-                self.emit_call_abort(f, &format!("unsupported BIF {bif}"))
-            }
             // The caller can catch this error.
             "elixir_erl" | "erl_eval" | "beam_lib" | "global" | "global_group" | "net_kernel"
             | "zlib" => {
@@ -206,11 +201,19 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     self.module_name
                 ));
                 self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-                let reason = self.eternal_pair("unsupported", self.atom_term(module)?)?;
+                let reason = self.eternal_pair("unsupported", self.atom_term(&bif)?)?;
                 self.emit_raise(f, self.atom_term("error")?, reason)?;
                 Ok(self.i64t.get_undef())
             }
-            _ => Err(format!("unsupported BIF {bif}")),
+            // The rest of the function must compile.
+            _ => {
+                self.warn(format!(
+                    "{}: call of {bif} stubbed (unsupported BIF)",
+                    self.module_name
+                ));
+                self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+                self.emit_call_abort(f, &format!("unsupported BIF {bif}"))
+            }
         }
     }
 }
