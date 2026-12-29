@@ -70,6 +70,8 @@ pub(crate) struct Process {
     pub(crate) has_aliases: bool,
     /// Set once. `process_death` then closes the sockets of the process.
     pub(crate) owns_sockets: AtomicBool,
+    /// Set once. `process_death` then looks for the ports of the process.
+    pub(crate) has_ports: AtomicBool,
     /// Set once. `process_death` then closes the files of the process.
     pub(crate) owns_files: AtomicBool,
 }
@@ -102,6 +104,7 @@ impl Process {
             has_aliases: false,
             owns_sockets: AtomicBool::new(false),
             owns_files: AtomicBool::new(false),
+            has_ports: AtomicBool::new(false),
         }
     }
 }
@@ -454,6 +457,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         reclaim_processes(ctx);
         park_if_stw(ctx);
         drain_timer_deliveries(ctx);
+        drain_port_events(ctx);
         drain_io_wakes(ctx);
         drain_io_active(ctx);
 

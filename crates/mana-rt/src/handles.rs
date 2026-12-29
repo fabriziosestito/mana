@@ -39,6 +39,10 @@ impl<T> Handles<T> {
         self.live.values_mut().rev().find(|value| wanted(value))
     }
 
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (usize, &mut T)> {
+        self.live.iter_mut().map(|(&handle, value)| (handle, value))
+    }
+
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
         self.live.iter().map(|(&handle, value)| (handle, value))
     }

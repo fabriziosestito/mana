@@ -19,6 +19,9 @@ pub extern "C" fn mana_rt_add_server(_: *mut ProcCtx, name: u64, module: u64, ar
 /// Starts the servers from the main process, before the entry.
 pub(crate) fn start_servers(ctx: &mut ProcCtx) {
     let servers = std::mem::take(&mut *SERVERS.lock());
+    // `kernel` sets this at its start, for `os:cmd`.
+    let shell = os_text_to_list(ctx, b"/bin/sh");
+    mana_rt_pt_put(ctx, atom_intern(b"kernel_os_cmd_shell"), shell);
     let mut roots = Roots::new(ctx);
     let args = roots.push(NIL);
     for [name, module, arg] in servers {

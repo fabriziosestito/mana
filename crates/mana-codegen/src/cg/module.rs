@@ -221,9 +221,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ("os", "putenv", 2) => ("mana_rt_os_putenv", 0, &[]),
                 ("os", "unsetenv", 1) => ("mana_rt_os_putenv", 0, &[0]),
                 ("os", "getpid", 0) => ("mana_rt_os_getpid", 0, &[]),
-                // TODO(port): System.cmd uses Erlang ports.
-                ("Elixir.System", "cmd", 2) => ("mana_rt_system_cmd", 0, &[NIL]),
-                ("Elixir.System", "cmd", 3) => ("mana_rt_system_cmd", 0, &[]),
                 // TODO(bitstring): Float.round/ceil/floor decompose IEEE
                 // bits with sub-byte segments.
                 ("Elixir.Float", "round", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_ROUND]),

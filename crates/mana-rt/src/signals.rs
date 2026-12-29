@@ -24,11 +24,17 @@ fn push(p: &Process, msg: Promoted) {
 }
 
 pub(crate) fn push_and_wake(ctx: &mut ProcCtx, id: usize, msg: Promoted) {
+    push_all_and_wake(ctx, id, &[msg]);
+}
+
+pub(crate) fn push_all_and_wake(ctx: &mut ProcCtx, id: usize, msgs: &[Promoted]) {
     let Some(cell) = proc_ref(ctx.global, id) else {
         return;
     };
     let p = unsafe { &*cell.0.get() };
-    push(p, msg);
+    for &msg in msgs {
+        push(p, msg);
+    }
     wake(ctx, id, p);
 }
 
@@ -88,6 +94,25 @@ pub(crate) fn exit_signal(
     wake(ctx, target, p);
 }
 
+/// The exit of a linked port. The port holds the link.
+pub(crate) fn port_exit_signal(ctx: &mut ProcCtx, port: Promoted, target: usize, reason: Promoted) {
+    let Some(cell) = proc_ref(ctx.global, target) else {
+        return;
+    };
+    let p = unsafe { proc_mut(cell) };
+    // Not under the lock, as in `exit_signal`.
+    let tag = Promoted::immediate(known().exit_up);
+    let msg = shared_tuple(ctx, &[tag, port, reason]);
+    let mut ls = p.lstate.lock();
+    if ls.trap_exit {
+        push(p, msg);
+    } else if reason.term() != known().normal {
+        ls.pending_kill.get_or_insert(reason);
+    }
+    drop(ls);
+    wake(ctx, target, p);
+}
+
 pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     let g = ctx.global;
     let Some(cell) = proc_ref(g, pid) else {
@@ -116,6 +141,9 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     }
     if p.owns_files.load(Ordering::Acquire) {
         file_owner_died(pid);
+    }
+    if p.has_ports.load(Ordering::Acquire) {
+        port_owner_died(ctx, pid, reason);
     }
     for Watcher {
         ref_id,
@@ -168,6 +196,10 @@ pub extern "C" fn mana_rt_make_ref(_ctx: *mut ProcCtx) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_link(ctx: *mut ProcCtx, pid: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    if port_id(pid).is_some() {
+        link_port(ctx, pid);
+        return known().true_a;
+    }
     let Some(id) = pid_id(pid) else {
         return raise_badarg(ctx);
     };
@@ -204,6 +236,10 @@ pub extern "C" fn mana_rt_link(ctx: *mut ProcCtx, pid: u64) -> u64 {
 #[no_mangle]
 pub extern "C" fn mana_rt_unlink(ctx: *mut ProcCtx, pid: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    if port_id(pid).is_some() {
+        unlink_port(ctx, pid);
+        return known().true_a;
+    }
     let Some(id) = pid_id(pid) else {
         return raise_badarg(ctx);
     };
@@ -324,6 +360,7 @@ pub extern "C" fn mana_rt_monitor(ctx: *mut ProcCtx, kind: u64, item: u64) -> u6
 #[no_mangle]
 pub extern "C" fn mana_rt_monitor3(ctx: *mut ProcCtx, kind: u64, item: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    let no_opts = opts == NIL;
     let Some(opts) = MonitorOpts::parse(opts) else {
         return raise_badarg(ctx);
     };
@@ -334,6 +371,8 @@ pub extern "C" fn mana_rt_monitor3(ctx: *mut ProcCtx, kind: u64, item: u64, opts
     };
     match kind {
         b"process" => {}
+        // TODO(port): an alias or a tag for the monitor of a port.
+        b"port" if port_id(item).is_some() && no_opts => return monitor_port(ctx, item),
         // The offset of the runtime never changes.
         b"time_offset" if item == atom_intern(b"clock_service") => return make_ref_term(),
         _ => return raise_badarg(ctx),
@@ -371,6 +410,8 @@ fn remove_monitor(ctx: &mut ProcCtx, r: u64) -> bool {
             .lock()
             .monitors_on_me
             .retain(|w| w.ref_id != ref_id);
+    } else if cur_proc(ctx).has_ports.load(Ordering::Acquire) {
+        return demonitor_port(r);
     }
     target.is_some()
 }
@@ -560,6 +601,11 @@ fn flush_down(p: &mut Process, r: u64) {
 #[no_mangle]
 pub extern "C" fn mana_rt_exit2(ctx: *mut ProcCtx, pid: u64, reason: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    if port_id(pid).is_some() {
+        let reason = promote_term(ctx, reason);
+        exit_port(ctx, pid, reason);
+        return known().true_a;
+    }
     let Some(id) = pid_id(pid) else {
         return raise_badarg(ctx);
     };

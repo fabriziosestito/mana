@@ -825,7 +825,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             // There is no DTrace.
             ("dt_spread_tag" | "dt_restore_tag", 1) => self.atom_term("true"),
-            ("is_port", 1) => self.atom_term("false"),
             ("node", 0) => self.atom_term("nonode@nohost"),
             ("nodes", 0) | ("nodes", 1) => Ok(self.nil()),
             ("is_alive", 0) => self.atom_term("false"),

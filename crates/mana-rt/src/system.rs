@@ -14,7 +14,7 @@ pub(crate) fn os_env() -> std::sync::MutexGuard<'static, BTreeMap<Vec<u8>, Vec<u
 }
 
 /// The bytes of a charlist that can cross the system interface.
-fn env_text(t: u64) -> Option<Vec<u8>> {
+pub(crate) fn env_text(t: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let is_list = t == NIL || t & TAG_MASK == TAG_CONS;
     (is_list && chardata_flatten(t, &mut bytes).is_ok() && !bytes.contains(&0)).then_some(bytes)
@@ -93,7 +93,7 @@ pub extern "C" fn mana_rt_plain_arguments(ctx: *mut ProcCtx) -> u64 {
 }
 
 /// Codepoints, or bytes if the text is not UTF-8.
-fn os_text_to_list(ctx: &mut ProcCtx, text: &[u8]) -> u64 {
+pub(crate) fn os_text_to_list(ctx: &mut ProcCtx, text: &[u8]) -> u64 {
     match std::str::from_utf8(text) {
         Ok(_) => utf8_to_codepoint_list(ctx, text),
         Err(_) => bytes_to_charlist(ctx, text),
@@ -575,79 +575,6 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
         }
         _ => raise_badarg(ctx),
     }
-}
-
-fn command_text(ctx: &ProcCtx, t: u64) -> Option<Vec<u8>> {
-    if bin_parts(t).is_some() {
-        return Some(bin_bytes(ctx, t).to_vec());
-    }
-    let mut out = Vec::new();
-    let mut cur = t;
-    loop {
-        if cur == NIL {
-            return Some(out);
-        }
-        if cur & TAG_MASK != TAG_CONS {
-            return None;
-        }
-        let p = (cur & !TAG_MASK) as *const u64;
-        let h = unsafe { *p };
-        if h & TAG_MASK != TAG_SMALL {
-            return None;
-        }
-        let cp = h as i64 >> 3;
-        let c = u32::try_from(cp).ok().and_then(char::from_u32)?;
-        let mut buf = [0u8; 4];
-        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-        cur = unsafe { *p.add(1) };
-    }
-}
-
-/// Real port support is TODO(port).
-#[no_mangle]
-pub extern "C" fn mana_rt_system_cmd(ctx: *mut ProcCtx, cmd: u64, args: u64, _opts: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Some(cmd_b) = command_text(ctx, cmd) else {
-        return raise_badarg(ctx);
-    };
-    let Ok(cmd_s) = String::from_utf8(cmd_b) else {
-        return raise_badarg(ctx);
-    };
-    let mut argv: Vec<String> = Vec::new();
-    let mut cur = args;
-    while cur != NIL {
-        if cur & TAG_MASK != TAG_CONS {
-            return raise_badarg(ctx);
-        }
-        let p = (cur & !TAG_MASK) as *const u64;
-        let h = unsafe { *p };
-        let Some(b) = command_text(ctx, h) else {
-            return raise_badarg(ctx);
-        };
-        let Ok(s) = String::from_utf8(b) else {
-            return raise_badarg(ctx);
-        };
-        argv.push(s);
-        cur = unsafe { *p.add(1) };
-    }
-    let out = std::process::Command::new(&cmd_s).args(&argv).output();
-    let (bytes, code): (Vec<u8>, i64) = match out {
-        Ok(o) => (o.stdout, o.status.code().unwrap_or(1) as i64),
-        Err(_) => (Vec::new(), 127),
-    };
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 1, 0];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    fr[2] = bytes_to_new_bin(ctx, &bytes);
-    let t = alloc_nursery(ctx, 3);
-    ctx.roots_head = saved;
-    unsafe {
-        *t = (2 << 8) | KIND_TUPLE;
-        *t.add(1) = fr[2];
-        *t.add(2) = ((code << 3) as u64) | TAG_SMALL;
-    }
-    t as u64
 }
 
 /// `args` is an argument list, or the time unit of a call without arguments.
