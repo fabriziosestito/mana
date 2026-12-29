@@ -618,7 +618,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("make_fun", &[3]),
             ("function_exported", &[3]),
             ("system_info", &[1]),
-            ("memory", &[0]),
+            ("memory", &[0, 1]),
             ("statistics", &[1]),
             ("garbage_collect", &[0, 1]),
             ("is_port", &[1]),

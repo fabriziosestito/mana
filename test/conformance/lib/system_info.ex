@@ -9,6 +9,7 @@ defmodule Conf.SystemInfo do
     constants()
     shapes()
     statistics()
+    memory()
     errors()
   end
 
@@ -144,6 +145,21 @@ defmodule Conf.SystemInfo do
 
     IO.inspect(Enum.sum(:erlang.statistics(:active_tasks)) >= 1)
     IO.inspect(:erlang.statistics(:scheduler_wall_time))
+  end
+
+  defp memory do
+    kinds = Keyword.keys(:erlang.memory())
+    IO.inspect(kinds)
+
+    for kind <- kinds do
+      IO.inspect({kind, :erlang.memory(kind) >= 0, Keyword.keys(:erlang.memory([kind, :total, kind]))})
+    end
+
+    IO.inspect(:erlang.memory([]))
+
+    for kind <- [:nosuch, "total", 1, [:nosuch], [:total, 1]] do
+      IO.inspect({kind, badarg(fn -> :erlang.memory(kind) end)})
+    end
   end
 
   defp errors do

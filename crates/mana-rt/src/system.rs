@@ -414,9 +414,8 @@ pub extern "C" fn mana_rt_pt_info(ctx: *mut ProcCtx) -> u64 {
     t as u64
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_memory(ctx: *mut ProcCtx) -> u64 {
-    let ctx = unsafe { &mut *ctx };
+/// The kinds of memory with the words of their small integers.
+fn memory_kinds(ctx: &ProcCtx) -> [(u64, u64); 9] {
     let g = ctx.global;
     let old_bytes = g.old_used.load(Ordering::Relaxed) as u64 * 8;
     let nursery_bytes = g.n_scheds as u64 * ctx.nursery_words as u64 * 8;
@@ -424,7 +423,7 @@ pub extern "C" fn mana_rt_memory(ctx: *mut ProcCtx) -> u64 {
     let atom = interned_atom_count() * 64;
     let system = atom + 1_048_576;
     let total = processes + system;
-    let pairs: [(&[u8], u64); 9] = [
+    let kinds: [(&[u8], u64); 9] = [
         (b"total", total),
         (b"processes", processes),
         (b"processes_used", processes),
@@ -435,28 +434,39 @@ pub extern "C" fn mana_rt_memory(ctx: *mut ProcCtx) -> u64 {
         (b"code", 0),
         (b"ets", 0),
     ];
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 2, NIL, NIL];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    for (k, v) in pairs.iter().rev() {
-        let t = alloc_nursery(ctx, 3);
-        unsafe {
-            *t = (2 << 8) | KIND_TUPLE;
-            *t.add(1) = atom_intern(k);
-            *t.add(2) = (v << 3) | TAG_SMALL;
-        }
-        fr[3] = t as u64;
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = fr[3];
-            *cell.add(1) = fr[2];
-        }
-        fr[2] = cell as u64 | TAG_CONS;
-        fr[3] = NIL;
+    kinds.map(|(kind, bytes)| (atom_intern(kind), (bytes << 3) | TAG_SMALL))
+}
+
+fn memory_list(ctx: &mut ProcCtx, kinds: &[(u64, u64)]) -> u64 {
+    let pairs: Vec<Promoted> = kinds
+        .iter()
+        .map(|&(kind, bytes)| shared_tuple(ctx, &[kind, bytes].map(Promoted::immediate)))
+        .collect();
+    shared_list(ctx, &pairs).term()
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_memory(ctx: *mut ProcCtx) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let kinds = memory_kinds(ctx);
+    memory_list(ctx, &kinds)
+}
+
+/// `erlang:memory/1`
+#[no_mangle]
+pub extern "C" fn mana_rt_memory_of(ctx: *mut ProcCtx, kinds: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let all = memory_kinds(ctx);
+    let find = |kind: u64| all.iter().copied().find(|&(k, _)| k == kind);
+    if let Some((_, bytes)) = find(kinds) {
+        return bytes;
     }
-    ctx.roots_head = saved;
-    fr[2]
+    let found = list_elems(kinds).and_then(|kinds| kinds.into_iter().map(find).collect());
+    let found: Option<Vec<(u64, u64)>> = found;
+    match found {
+        Some(found) => memory_list(ctx, &found),
+        None => raise_badarg(ctx),
+    }
 }
 
 pub(crate) fn monotonic_epoch() -> std::time::Instant {

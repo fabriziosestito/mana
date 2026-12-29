@@ -767,6 +767,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .map_err(be)?;
                 Ok(call_result(call)?.into_int_value())
             }
+            ("memory", 1) => self.call_runtime(f, "mana_rt_memory_of", &[argv[0]]),
             ("statistics", 1) => {
                 let call = self
                     .builder
