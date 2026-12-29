@@ -2,11 +2,20 @@
 
 use super::*;
 use std::sync::atomic::AtomicI64;
+use std::sync::OnceLock;
 
-/// An array of atomics is a reference with this bit, and with its address in
-/// the rest of the number. The numbers of the other references are too small to
-/// have it.
+/// An array of atomics is a reference with this bit, and with the number of the
+/// array in the rest. The numbers of the other references are too small to have
+/// it. `binary_to_term` can make any reference, so it must not hold an address.
 const ARRAY_REF: u64 = 1 << 63;
+
+/// The arrays by number, from 1. Segment `s` starts at the number `1 << s`, so an
+/// array never moves and a lookup takes no lock.
+static ARRAYS: [OnceLock<Segment>; 48] = [const { OnceLock::new() }; 48];
+
+type Segment = Box<[OnceLock<Array>]>;
+
+static ARRAY_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// TODO(resources): no collection frees an array. The handle is an immediate term,
 /// which runtime code does not root, and a collection does not look for handles in
@@ -19,13 +28,23 @@ struct Array {
 fn new_array(size: u64, signed: bool) -> Option<u64> {
     let size = small_int(size).filter(|n| (1..1 << 40).contains(n))?;
     let values = (0..size).map(|_| AtomicI64::new(0)).collect();
-    let array: &'static Array = Box::leak(Box::new(Array { signed, values }));
-    Some(ARRAY_REF | ((&raw const *array as u64) << 4) | REF_TAG4)
+    let number = ARRAY_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    let s = number.ilog2();
+    let segment =
+        ARRAYS[s as usize].get_or_init(|| (0..1u64 << s).map(|_| OnceLock::new()).collect());
+    let place = &segment[(number - (1 << s)) as usize];
+    assert!(place.set(Array { signed, values }).is_ok());
+    Some(ARRAY_REF | (number << 4) | REF_TAG4)
 }
 
 fn array(t: u64) -> Option<&'static Array> {
-    let is_array = t & 0xF == REF_TAG4 && t & ARRAY_REF != 0;
-    is_array.then(|| unsafe { &*(((t & !ARRAY_REF) >> 4) as *const Array) })
+    if t & 0xF != REF_TAG4 || t & ARRAY_REF == 0 {
+        return None;
+    }
+    let number = (t & !ARRAY_REF) >> 4;
+    let s = number.checked_ilog2()?;
+    let segment = ARRAYS.get(s as usize)?.get()?;
+    segment[(number - (1 << s)) as usize].get()
 }
 
 fn slot(array: &'static Array, index: u64) -> Option<&'static AtomicI64> {

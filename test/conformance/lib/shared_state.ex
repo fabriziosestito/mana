@@ -61,9 +61,19 @@ defmodule Conf.SharedState do
           fn -> :atomics.new(id(0), []) end,
           fn -> :atomics.new(1, id([:x])) end,
           fn -> :atomics.get(id(:a), 1) end,
-          fn -> :atomics.get(make_ref(), 1) end
+          fn -> :atomics.get(make_ref(), 1) end,
+          fn -> :atomics.get(forged_ref(0x08000000), 1) end,
+          fn -> :atomics.put(forged_ref(0x08000001), 1, 1) end,
+          fn -> :counters.add(forged_ref(0x0FFFFFFF), 1, 1) end
         ],
         do: show(catching(f))
+  end
+
+  # A reference of this node that no call made.
+  defp forged_ref(high) do
+    <<131, 88, node_and_ids::binary>> = :erlang.term_to_binary(self())
+    node = binary_part(node_and_ids, 0, byte_size(node_and_ids) - 12)
+    :erlang.binary_to_term(<<131, 90, 0, 2, node::binary, 0::32, 0x10::32, high::32>>)
   end
 
   defp processes do
