@@ -42,6 +42,8 @@ defmodule Conf.IoDevice do
     IO.puts(:stdio, "to stdio")
 
     StringIO.close(p)
+    # The monitor of the call leaves no message behind.
+    :erlang.display(:erlang.process_info(self(), :message_queue_len))
   end
 
   defp serve do
