@@ -499,7 +499,8 @@ pub extern "C" fn mana_rt_send(ctx: *mut ProcCtx, dest: u64, msg: u64) -> u64 {
     let target = if let Some(id) = pid_id(dest) {
         Some(id)
     } else if dest & 0xF == REF_TAG4 {
-        ALIASES.lock().unwrap().get(&dest).map(|a| a.pid)
+        send_to_alias(ctx, dest, msg);
+        None
     } else if port_id(dest).is_some() {
         port_message(ctx, dest, msg);
         None

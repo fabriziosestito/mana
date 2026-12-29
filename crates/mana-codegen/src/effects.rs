@@ -117,6 +117,7 @@ pub(crate) fn erlang_may_raise(name: &str, args: &[Expr]) -> bool {
             | ("whereis", 1)
             | ("unregister", 1)
             | ("process_info", 2)
+            | ("alias" | "unalias", 1)
             | ("element", 2)
             | ("setelement", 3)
             | ("tuple_size", 1)

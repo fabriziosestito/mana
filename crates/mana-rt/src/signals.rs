@@ -159,11 +159,11 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         let ref_term = (ref_id << 4) | REF_TAG4;
         let object = monitored_object(ctx, pid, name);
         let msg = down_message(ctx, tag, ref_term, object, reason);
-        drop_alias(ref_term, false);
+        end_monitor_alias(ref_term);
         {
             // As in `exit_signal`: no 'DOWN' message after `demonitor` returns.
             let mut ls = w.lstate.lock();
-            let Some(i) = ls.monitoring.iter().position(|&(r, _)| r == ref_id) else {
+            let Some(i) = ls.monitoring.iter().position(|m| m.ref_id == ref_id) else {
                 continue;
             };
             ls.monitoring.remove(i);
@@ -177,14 +177,18 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     if p.has_aliases {
         ALIASES.lock().unwrap().retain(|_, alias| alias.pid != pid);
     }
-    for (ref_id, target) in ls.monitoring {
-        if let Some(t) = proc_ref(g, target) {
-            let t = unsafe { proc_mut(t) };
-            t.lstate
-                .lock()
-                .monitors_on_me
-                .retain(|w| w.ref_id != ref_id);
-        }
+    for Monitoring { ref_id, pid } in ls.monitoring {
+        forget_watcher(g, pid, ref_id);
+    }
+}
+
+fn forget_watcher(g: &Global, target: usize, ref_id: u64) {
+    if let Some(cell) = proc_ref(g, target) {
+        unsafe { proc_mut(cell) }
+            .lstate
+            .lock()
+            .monitors_on_me
+            .retain(|w| w.ref_id != ref_id);
     }
 }
 
@@ -315,17 +319,19 @@ pub(crate) fn monitor_process(
     opts: MonitorOpts,
 ) -> u64 {
     let r = make_ref_term();
-    if let Some(explicit) = opts.alias {
-        cur_proc(ctx).has_aliases = true;
-        let pid = ctx.current;
-        ALIASES.lock().unwrap().insert(r, Alias { pid, explicit });
+    if let Some(mode) = opts.alias {
+        add_alias(ctx, r, mode);
     }
     let tag = opts.tag;
     let ref_id = r >> 4;
     let me = ctx.current;
     let monitored = id.is_some_and(|id| {
         // This side first, as in `mana_rt_link`.
-        cur_proc(ctx).lstate.lock().monitoring.push((ref_id, id));
+        cur_proc(ctx)
+            .lstate
+            .lock()
+            .monitoring
+            .push(Monitoring { ref_id, pid: id });
         proc_ref(ctx.global, id).is_some_and(|cell| {
             let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
             if !ls.dead {
@@ -341,12 +347,12 @@ pub(crate) fn monitor_process(
     });
     if !monitored {
         let mut mine = cur_proc(ctx).lstate.lock();
-        mine.monitoring.retain(|&(r, _)| r != ref_id);
+        mine.monitoring.retain(|m| m.ref_id != ref_id);
         drop(mine);
         let object = monitored_object(ctx, id.unwrap_or(0), name);
         let noproc = Promoted::immediate(known().noproc);
         let msg = down_message(ctx, tag, r, object, noproc);
-        drop_alias(r, false);
+        end_monitor_alias(r);
         push_and_wake(ctx, me, msg);
     }
     r
@@ -389,50 +395,129 @@ pub extern "C" fn mana_rt_monitor3(ctx: *mut ProcCtx, kind: u64, item: u64, opts
 /// Returns whether the monitor was active. If not, its 'DOWN' message can be in
 /// the mailbox.
 fn remove_monitor(ctx: &mut ProcCtx, r: u64) -> bool {
-    drop_alias(r, true);
+    end_monitor_alias(r);
+    let me = cur_proc(ctx);
     let ref_id = r >> 4;
-    let me = ctx.current;
-    let target = {
-        let mecell = proc_ref(ctx.global, me).unwrap();
-        let m = unsafe { proc_mut(mecell) };
-        let mut ls = m.lstate.lock();
-        let t = ls
-            .monitoring
-            .iter()
-            .find(|&&(rid, _)| rid == ref_id)
-            .map(|&(_, t)| t);
-        ls.monitoring.retain(|&(rid, _)| rid != ref_id);
-        t
+    let Some(target) = take_monitoring(&mut me.lstate.lock(), ref_id) else {
+        return me.has_ports.load(Ordering::Acquire) && demonitor_port(r);
     };
-    if let Some(cell) = target.and_then(|t| proc_ref(ctx.global, t)) {
-        unsafe { proc_mut(cell) }
-            .lstate
-            .lock()
-            .monitors_on_me
-            .retain(|w| w.ref_id != ref_id);
-    } else if cur_proc(ctx).has_ports.load(Ordering::Acquire) {
-        return demonitor_port(r);
-    }
-    target.is_some()
+    forget_watcher(ctx.global, target, ref_id);
+    true
 }
 
-pub(crate) struct Alias {
-    pub(crate) pid: usize,
-    /// Only a demonitor ends it, not the 'DOWN' message.
-    explicit: bool,
+fn take_monitoring(ls: &mut LinkState, ref_id: u64) -> Option<usize> {
+    let i = ls.monitoring.iter().position(|m| m.ref_id == ref_id)?;
+    Some(ls.monitoring.remove(i).pid)
 }
 
-pub(crate) static ALIASES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<u64, Alias>>,
-> = std::sync::LazyLock::new(Default::default);
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum AliasMode {
+    /// Only `unalias/1` ends it.
+    Explicit,
+    /// A reply ends it.
+    Reply,
+    /// The end of the monitor ends it.
+    Demonitor,
+    /// A reply or the end of the monitor ends both.
+    ReplyDemonitor,
+}
 
-/// TODO(alias-modes): `reply_demonitor` behaves like `demonitor`, and there is
-/// no `unalias/1`.
-fn drop_alias(r: u64, demonitor: bool) {
+struct Alias {
+    pid: usize,
+    mode: AliasMode,
+}
+
+/// Take this lock before the `lstate` of a process.
+static ALIASES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u64, Alias>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn add_alias(ctx: &mut ProcCtx, r: u64, mode: AliasMode) {
+    cur_proc(ctx).has_aliases = true;
+    let pid = ctx.current;
+    ALIASES.lock().unwrap().insert(r, Alias { pid, mode });
+}
+
+fn end_monitor_alias(r: u64) {
     let mut aliases = ALIASES.lock().unwrap();
-    if aliases.get(&r).is_some_and(|a| demonitor || !a.explicit) {
+    let ends = |a: &Alias| matches!(a.mode, AliasMode::Demonitor | AliasMode::ReplyDemonitor);
+    if aliases.get(&r).is_some_and(ends) {
         aliases.remove(&r);
     }
+}
+
+/// Sends a message to the process of an alias. The lock covers the push: no
+/// message arrives after `unalias` or `demonitor` returns.
+pub(crate) fn send_to_alias(ctx: &mut ProcCtx, alias: u64, msg: u64) {
+    let mut msg = msg;
+    let mut promoted = false;
+    loop {
+        let mut aliases = ALIASES.lock().unwrap();
+        let Some(&Alias { pid, mode }) = aliases.get(&alias) else {
+            return;
+        };
+        let Some(cell) = proc_ref(ctx.global, pid) else {
+            return;
+        };
+        let p = unsafe { proc_mut(cell) };
+        if p.home != ctx.sched_id && !promoted {
+            // Not under the lock: a promotion takes the old space.
+            drop(aliases);
+            msg = promote_term(ctx, msg).term();
+            promoted = true;
+            continue;
+        }
+        if matches!(mode, AliasMode::Reply | AliasMode::ReplyDemonitor) {
+            aliases.remove(&alias);
+        }
+        let target = if mode == AliasMode::ReplyDemonitor {
+            take_monitoring(&mut p.lstate.lock(), alias >> 4)
+        } else {
+            None
+        };
+        p.dirty.store(true, Ordering::Release);
+        p.ingress.push(msg);
+        drop(aliases);
+        wake(ctx, pid, p);
+        if let Some(target) = target {
+            forget_watcher(ctx.global, target, alias >> 4);
+        }
+        return;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_alias(ctx: *mut ProcCtx, opts: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut mode = AliasMode::Explicit;
+    let Some(opts) = list_items(opts) else {
+        return raise_badarg(ctx);
+    };
+    for opt in opts {
+        match (opt & TAG_MASK == TAG_ATOM).then(|| atom_bytes(opt)) {
+            Some(b"explicit_unalias") => mode = AliasMode::Explicit,
+            Some(b"reply") => mode = AliasMode::Reply,
+            // There are no priority messages.
+            Some(b"priority") => {}
+            _ => return raise_badarg(ctx),
+        }
+    }
+    let r = make_ref_term();
+    add_alias(ctx, r, mode);
+    r
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_unalias(ctx: *mut ProcCtx, alias: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if alias & 0xF != REF_TAG4 {
+        return raise_badarg(ctx);
+    }
+    let mut aliases = ALIASES.lock().unwrap();
+    if aliases.get(&alias).is_some_and(|a| a.pid == ctx.current) {
+        aliases.remove(&alias);
+        return known().true_a;
+    }
+    known().false_a
 }
 
 /// The elements of a proper list of options.
@@ -470,8 +555,7 @@ fn is_one_of(t: u64, names: &[&[u8]]) -> bool {
 
 pub(crate) struct MonitorOpts {
     tag: Eternal,
-    /// The mode is `explicit_unalias`.
-    alias: Option<bool>,
+    alias: Option<AliasMode>,
 }
 
 impl MonitorOpts {
@@ -487,13 +571,13 @@ impl MonitorOpts {
         for item in list_items(list)? {
             match option_pair(item)? {
                 (b"tag", tag) => opts.tag = eternal_deep_copy(tag),
-                (b"alias", mode)
-                    if is_one_of(
-                        mode,
-                        &[b"explicit_unalias", b"demonitor", b"reply_demonitor"],
-                    ) =>
-                {
-                    opts.alias = Some(atom_bytes(mode) == b"explicit_unalias");
+                (b"alias", mode) if mode & TAG_MASK == TAG_ATOM => {
+                    opts.alias = Some(match atom_bytes(mode) {
+                        b"explicit_unalias" => AliasMode::Explicit,
+                        b"demonitor" => AliasMode::Demonitor,
+                        b"reply_demonitor" => AliasMode::ReplyDemonitor,
+                        _ => return None,
+                    });
                 }
                 _ => return None,
             }

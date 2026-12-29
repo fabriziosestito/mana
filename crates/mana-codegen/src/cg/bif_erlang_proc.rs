@@ -99,6 +99,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
+            ("alias", 0 | 1) => {
+                let opts = argv.first().copied().unwrap_or(self.nil());
+                self.call_runtime(f, "mana_rt_alias", &[opts])
+            }
             ("demonitor", 1 | 2) => {
                 let opts = argv.get(1).copied().unwrap_or(self.nil());
                 let call = self

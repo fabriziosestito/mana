@@ -118,11 +118,16 @@ pub(crate) struct Watcher {
     pub(crate) tag: Eternal,
 }
 
+pub(crate) struct Monitoring {
+    pub(crate) ref_id: u64,
+    pub(crate) pid: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct LinkState {
     pub(crate) links: Vec<usize>,
     pub(crate) monitors_on_me: Vec<Watcher>,
-    pub(crate) monitoring: Vec<(u64, usize)>,
+    pub(crate) monitoring: Vec<Monitoring>,
     pub(crate) trap_exit: bool,
     pub(crate) pending_kill: Option<Promoted>,
     /// `process_death` took the links and monitors. A later one gets `noproc`.
