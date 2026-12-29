@@ -1,24 +1,45 @@
 use super::*;
 
+/// Makes a parked process runnable. Returns false if it was not parked.
+pub(crate) fn wake(ctx: &mut ProcCtx, id: usize, p: &Process) -> bool {
+    {
+        let mut st = p.state.lock();
+        if !matches!(*st, PState::Waiting(_)) {
+            return false;
+        }
+        *st = PState::Runnable;
+    }
+    if p.home == ctx.sched_id {
+        ctx.run_q.push_back(id);
+    } else {
+        ctx.global.scheds[p.home].inject.push(id);
+        wake_sched(ctx.global, p.home);
+    }
+    true
+}
+
+fn push(p: &Process, msg: Promoted) {
+    p.dirty.store(true, Ordering::Release);
+    p.ingress.push(msg.term());
+}
+
 pub(crate) fn push_and_wake(ctx: &mut ProcCtx, id: usize, msg: Promoted) {
-    let global = ctx.global;
-    let Some(cell) = proc_ref(global, id) else {
+    let Some(cell) = proc_ref(ctx.global, id) else {
         return;
     };
     let p = unsafe { &*cell.0.get() };
-    p.dirty.store(true, Ordering::Release);
-    p.ingress.push(msg.term());
-    let mut st = p.state.lock();
-    if matches!(*st, PState::Waiting(_)) {
-        *st = PState::Runnable;
-        drop(st);
-        if p.home == ctx.sched_id {
-            ctx.run_q.push_back(id);
-        } else {
-            global.scheds[p.home].inject.push(id);
-            wake_sched(global, p.home);
-        }
-    }
+    push(p, msg);
+    wake(ctx, id, p);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ExitVia {
+    /// `exit/2`, or `link/1` to a dead process.
+    Signal,
+    /// `exit(Pid, kill)`. The target cannot trap it.
+    Kill,
+    /// The death of a linked process.
+    Link,
 }
 
 pub(crate) fn exit_signal(
@@ -26,37 +47,35 @@ pub(crate) fn exit_signal(
     from_pid: usize,
     target: usize,
     reason: Promoted,
-    forced: bool,
+    via: ExitVia,
 ) {
-    let g = ctx.global;
-    let Some(cell) = proc_ref(g, target) else {
+    let Some(cell) = proc_ref(ctx.global, target) else {
         return;
     };
     let p = unsafe { proc_mut(cell) };
-    let mut ls = p.lstate.lock();
-    if ls.trap_exit && !forced {
-        drop(ls);
-        let [tag, from] = [known().exit_up, make_pid(from_pid)].map(Promoted::immediate);
-        let msg = shared_tuple(ctx, &[tag, from, reason]);
-        push_and_wake(ctx, target, msg);
-        return;
-    }
-    if reason.term() == known().normal && !forced {
-        return;
-    }
-    ls.pending_kill = Some(reason);
-    drop(ls);
-    let mut st = p.state.lock();
-    if matches!(*st, PState::Waiting(_)) {
-        *st = PState::Runnable;
-        drop(st);
-        if p.home == ctx.sched_id {
-            ctx.run_q.push_back(target);
+    {
+        // The lock covers the link and the message. After `unlink` returns, no
+        // 'EXIT' message can arrive. The supervisor of OTP also treats a missing
+        // link as proof that the message is already in its mailbox.
+        let mut ls = p.lstate.lock();
+        if via == ExitVia::Link {
+            let Some(i) = ls.links.iter().position(|&x| x == from_pid) else {
+                return;
+            };
+            ls.links.remove(i);
+        }
+        if ls.trap_exit && via != ExitVia::Kill {
+            let [tag, from] = [known().exit_up, make_pid(from_pid)].map(Promoted::immediate);
+            push(p, shared_tuple(ctx, &[tag, from, reason]));
         } else {
-            g.scheds[p.home].inject.push(target);
-            wake_sched(g, p.home);
+            let to_self = via == ExitVia::Signal && from_pid == target;
+            if reason.term() == known().normal && !to_self {
+                return;
+            }
+            ls.pending_kill.get_or_insert(reason);
         }
     }
+    wake(ctx, target, p);
 }
 
 pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
@@ -67,8 +86,8 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     if let Some(map) = NAME_REGISTRY.lock().unwrap().as_mut() {
         map.retain(|_, &mut p| p != pid);
     }
+    let p = unsafe { proc_mut(cell) };
     let ls = {
-        let p = unsafe { proc_mut(cell) };
         let dead = LinkState {
             dead: true,
             ..LinkState::default()
@@ -76,22 +95,36 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         std::mem::replace(&mut *p.lstate.lock(), dead)
     };
     g.procs.write()[pid] = None;
-    ets_owner_died(ctx, pid);
-    for (ref_id, watcher) in ls.monitors_on_me {
-        let ref_term = (ref_id << 4) | REF_TAG4;
-        let [tag, r, kind, from] =
-            [known().down_up, ref_term, known().process, make_pid(pid)].map(Promoted::immediate);
-        let msg = shared_tuple(ctx, &[tag, r, kind, from, reason]);
-        push_and_wake(ctx, watcher, msg);
+    if let Some(mut coro) = p.coro.take() {
+        // Frees the stack of a killed process. An unwind would cross the
+        // compiled frames.
+        unsafe { coro.force_reset() };
     }
-    // Signal first, then unlink. The supervisor of OTP treats a missing link as
-    // proof that the 'EXIT' message is already in its mailbox.
-    for linked in ls.links {
-        exit_signal(ctx, pid, linked, reason, false);
-        if let Some(other) = proc_ref(g, linked) {
-            let o = unsafe { proc_mut(other) };
-            o.lstate.lock().links.retain(|&x| x != pid);
+    ets_owner_died(ctx, pid);
+    if p.owns_sockets.load(Ordering::Acquire) {
+        socket_owner_died(ctx, pid);
+    }
+    for (ref_id, watcher) in ls.monitors_on_me {
+        let Some(cell) = proc_ref(g, watcher) else {
+            continue;
+        };
+        let w = unsafe { proc_mut(cell) };
+        {
+            // As in `exit_signal`: no 'DOWN' message after `demonitor` returns.
+            let mut ls = w.lstate.lock();
+            let Some(i) = ls.monitoring.iter().position(|&(r, _)| r == ref_id) else {
+                continue;
+            };
+            ls.monitoring.remove(i);
+            let ref_term = (ref_id << 4) | REF_TAG4;
+            let [tag, r, kind, from] = [known().down_up, ref_term, known().process, make_pid(pid)]
+                .map(Promoted::immediate);
+            push(w, shared_tuple(ctx, &[tag, r, kind, from, reason]));
         }
+        wake(ctx, watcher, w);
+    }
+    for linked in ls.links {
+        exit_signal(ctx, pid, linked, reason, ExitVia::Link);
     }
     for (ref_id, target) in ls.monitoring {
         if let Some(t) = proc_ref(g, target) {
@@ -115,9 +148,10 @@ pub extern "C" fn mana_rt_link(ctx: *mut ProcCtx, pid: u64) -> u64 {
     // death removes this entry.
     {
         let mut mine = cur_proc(ctx).lstate.lock();
-        if !mine.links.contains(&id) {
-            mine.links.push(id);
+        if mine.links.contains(&id) {
+            return 1;
         }
+        mine.links.push(id);
     }
     let linked = proc_ref(ctx.global, id).is_some_and(|cell| {
         let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
@@ -128,7 +162,13 @@ pub extern "C" fn mana_rt_link(ctx: *mut ProcCtx, pid: u64) -> u64 {
     });
     if !linked {
         cur_proc(ctx).lstate.lock().links.retain(|&x| x != id);
-        exit_signal(ctx, id, me, Promoted::immediate(known().noproc), false);
+        exit_signal(
+            ctx,
+            id,
+            me,
+            Promoted::immediate(known().noproc),
+            ExitVia::Signal,
+        );
     }
     1
 }
@@ -162,6 +202,8 @@ pub extern "C" fn mana_rt_monitor(ctx: *mut ProcCtx, pid: u64) -> u64 {
     let ref_id = r >> 4;
     let me = ctx.current;
     let Some(id) = pid_id(pid) else { return r };
+    // This side first, as in `mana_rt_link`.
+    cur_proc(ctx).lstate.lock().monitoring.push((ref_id, id));
     let monitored = proc_ref(ctx.global, id).is_some_and(|cell| {
         let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
         if !ls.dead {
@@ -169,9 +211,10 @@ pub extern "C" fn mana_rt_monitor(ctx: *mut ProcCtx, pid: u64) -> u64 {
         }
         !ls.dead
     });
-    if monitored {
-        cur_proc(ctx).lstate.lock().monitoring.push((ref_id, id));
-    } else {
+    if !monitored {
+        let mut mine = cur_proc(ctx).lstate.lock();
+        mine.monitoring.retain(|&(r, _)| r != ref_id);
+        drop(mine);
         let msg = shared_tuple(
             ctx,
             &[known().down_up, r, known().process, pid, known().noproc].map(Promoted::immediate),
@@ -305,9 +348,12 @@ pub extern "C" fn mana_rt_exit2(ctx: *mut ProcCtx, pid: u64, reason: u64) -> u64
     let reason = promote_term(ctx, reason);
     if reason.term() == known().kill {
         let killed = Promoted::immediate(known().killed);
-        exit_signal(ctx, ctx.current, id, killed, true);
+        exit_signal(ctx, ctx.current, id, killed, ExitVia::Kill);
     } else {
-        exit_signal(ctx, ctx.current, id, reason, false);
+        exit_signal(ctx, ctx.current, id, reason, ExitVia::Signal);
+    }
+    if id == ctx.current && cur_proc(ctx).lstate.lock().pending_kill.is_some() {
+        suspend_current(ctx); // The scheduler ends the process.
     }
     1
 }
@@ -327,6 +373,23 @@ pub extern "C" fn mana_rt_trap_exit(ctx: *mut ProcCtx, flag: u64) -> u64 {
     }
 }
 
+fn wait_for_message(ctx: &mut ProcCtx) {
+    loop {
+        let p = cur_proc(ctx);
+        drain_ingress(p);
+        if !p.private.is_empty() {
+            return;
+        }
+        park(ctx, None, || true);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_hibernate0(ctx: *mut ProcCtx) -> u64 {
+    wait_for_message(unsafe { &mut *ctx });
+    known().ok
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_hibernate(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
     let ctxr = unsafe { &mut *ctx };
@@ -334,14 +397,7 @@ pub extern "C" fn mana_rt_hibernate(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -
     let mut fr = [0u64, 1, a];
     fr[0] = saved;
     ctxr.roots_head = fr.as_ptr() as u64;
-    loop {
-        let p = cur_proc(ctxr);
-        drain_ingress(p);
-        if !p.private.is_empty() {
-            break;
-        }
-        park(ctxr, None, || true);
-    }
+    wait_for_message(ctxr);
     let a = fr[2];
     ctxr.roots_head = saved;
     let r = mana_rt_apply3(ctx, m, f, a);

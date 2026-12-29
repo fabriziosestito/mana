@@ -56,6 +56,35 @@ pub(crate) struct Process {
     pub(crate) lstate: Mutex<LinkState>,
     pub(crate) pdict: Mutex<Vec<(u64, u64)>>,
     pub(crate) dirty: std::sync::atomic::AtomicBool,
+    /// The current receive has clauses and reads the mailbox.
+    pub(crate) recv_scanning: bool,
+    pub(crate) recv_deadline: Option<Instant>,
+    /// Set once. `process_death` then closes the sockets of the process.
+    pub(crate) owns_sockets: AtomicBool,
+}
+
+impl Process {
+    pub(crate) fn new(home: usize, coro: ProcCoro, pending_closure: Option<Promoted>) -> Process {
+        Process {
+            home,
+            coro: Some(coro),
+            yielder: std::ptr::null(),
+            saved_roots: 0,
+            saved_exc_class: 0,
+            saved_exc_reason: 0,
+            ingress: SegQueue::new(),
+            private: VecDeque::new(),
+            cursor: 0,
+            state: Mutex::new(PState::Runnable),
+            pending_closure,
+            lstate: Mutex::new(LinkState::default()),
+            pdict: Mutex::new(Vec::new()),
+            dirty: AtomicBool::new(true),
+            recv_scanning: false,
+            recv_deadline: None,
+            owns_sockets: AtomicBool::new(false),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -120,6 +149,9 @@ pub struct ProcCtx {
     pub(crate) global: &'static Global,
     pub(crate) sched_id: usize,
     pub(crate) run_q: VecDeque<usize>,
+    /// The deadlines of the processes that are parked on this scheduler. The
+    /// entry of a killed process stays until its deadline.
+    pub(crate) deadlines: BTreeSet<(Instant, usize)>,
     pub(crate) current: usize,
     pub(crate) current_cell: usize,
     /// `(address, is_cons)` of the eternal terms allocated since the last minor
@@ -203,6 +235,7 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
         global,
         sched_id,
         run_q: VecDeque::new(),
+        deadlines: BTreeSet::new(),
         current: usize::MAX,
         current_cell: 0,
         fresh_eternals: Vec::new(),
@@ -282,25 +315,7 @@ pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcC
             cur_proc(ctx_ref).yielder = yielder as *const _;
             entry(ctx)
         });
-        let pid = register_process(
-            global,
-            Process {
-                home: 0,
-                coro: Some(coro),
-                yielder: std::ptr::null(),
-                saved_roots: 0,
-                saved_exc_class: 0,
-                saved_exc_reason: 0,
-                ingress: SegQueue::new(),
-                private: std::collections::VecDeque::new(),
-                cursor: 0,
-                state: Mutex::new(PState::Runnable),
-                pending_closure: None,
-                lstate: Mutex::new(LinkState::default()),
-                pdict: Mutex::new(Vec::new()),
-                dirty: std::sync::atomic::AtomicBool::new(true),
-            },
-        );
+        let pid = register_process(global, Process::new(0, coro, None));
         debug_assert_eq!(pid, 0);
         unsafe { (*ctx).run_q.push_back(0) };
     }
@@ -332,11 +347,12 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         drain_io_wakes(ctx);
         drain_io_active(ctx);
 
-        let pid = ctx
-            .run_q
-            .pop_front()
-            .or_else(|| global.scheds[ctx.sched_id].inject.pop());
-        let Some(pid) = pid else {
+        // On every pass: a busy run queue must not hold back the other wakes.
+        wake_expired(ctx);
+        while let Some(pid) = global.scheds[ctx.sched_id].inject.pop() {
+            ctx.run_q.push_back(pid);
+        }
+        let Some(pid) = ctx.run_q.pop_front() else {
             idle_wait(ctx);
             continue;
         };
@@ -348,6 +364,12 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         if let Some(reason) = killed {
             process_death(ctx, pid, reason);
             if pid == 0 {
+                // As for an uncaught exit in the main process.
+                ctx.exc_class = atom_intern(b"exit");
+                ctx.exc_reason = reason.term();
+                if let Some(out) = root_result.as_deref_mut() {
+                    *out = EXC_SENTINEL;
+                }
                 return;
             }
             continue;
@@ -378,6 +400,12 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                 if let Some(reason) = killed {
                     process_death(ctx, pid, reason);
                     if pid == 0 {
+                        // As for an uncaught exit in the main process.
+                        ctx.exc_class = atom_intern(b"exit");
+                        ctx.exc_reason = reason.term();
+                        if let Some(out) = root_result.as_deref_mut() {
+                            *out = EXC_SENTINEL;
+                        }
                         return;
                     }
                 } else {
@@ -418,40 +446,33 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
     }
 }
 
-pub(crate) fn idle_wait(ctx: &mut ProcCtx) {
-    let global = ctx.global;
-    let now = Instant::now();
-    let mut nearest: Option<Instant> = None;
-    {
-        let tab = global.procs.read();
-        for (id, slot) in tab.iter().enumerate() {
-            let Some(cell) = slot else { continue };
-            let p = unsafe { &*cell.0.get() };
-            if p.home != ctx.sched_id {
-                continue;
-            }
-            let mut st = p.state.lock();
-            if let PState::Waiting(Some(dl)) = *st {
-                if dl <= now {
-                    *st = PState::Runnable;
-                    ctx.run_q.push_back(id);
-                } else if nearest.is_none_or(|n| dl < n) {
-                    nearest = Some(dl);
-                }
-            }
-        }
-    }
-    if !ctx.run_q.is_empty() {
+fn wake_expired(ctx: &mut ProcCtx) {
+    if ctx.deadlines.is_empty() {
         return;
     }
+    let now = Instant::now();
+    while let Some(&(deadline, pid)) = ctx.deadlines.first() {
+        if deadline > now {
+            return;
+        }
+        ctx.deadlines.pop_first();
+        if let Some(cell) = proc_ref(ctx.global, pid) {
+            wake(ctx, pid, unsafe { &*cell.0.get() });
+        }
+    }
+}
+
+pub(crate) fn idle_wait(ctx: &mut ProcCtx) {
+    let global = ctx.global;
     let s = &global.scheds[ctx.sched_id];
     let mut pending = s.cv_m.lock();
     if *pending {
         *pending = false;
         return;
     }
+    let nearest = ctx.deadlines.first();
     let timeout = nearest
-        .map(|dl| dl.saturating_duration_since(Instant::now()))
+        .map(|(dl, _)| dl.saturating_duration_since(Instant::now()))
         .unwrap_or(Duration::from_millis(100));
     s.cv.wait_for(&mut pending, timeout);
     *pending = false;
@@ -479,7 +500,12 @@ pub(crate) fn park(
             return false;
         }
     }
+    let entry = deadline.map(|dl| (dl, ctx.current));
+    ctx.deadlines.extend(entry);
     suspend_current(ctx);
+    if let Some(entry) = entry {
+        ctx.deadlines.remove(&entry);
+    }
     true
 }
 

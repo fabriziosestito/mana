@@ -89,7 +89,7 @@
 //! TODO(stacks): process stacks are fixed (`ROOT_STACK_BYTES`, `STACK_BYTES`).
 
 use std::cell::UnsafeCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -114,6 +114,7 @@ mod ets;
 mod file;
 mod gc;
 mod gc_verify;
+mod handles;
 mod io;
 mod maps;
 mod native;
@@ -136,6 +137,7 @@ pub(crate) use ets::*;
 pub(crate) use file::*;
 pub(crate) use gc::*;
 pub(crate) use gc_verify::*;
+pub(crate) use handles::*;
 pub(crate) use io::*;
 pub(crate) use maps::*;
 pub(crate) use proc::*;

@@ -17,8 +17,9 @@ pub(crate) enum ActiveMode {
 
 pub(crate) struct SockEntry {
     pub(crate) source: SockSource,
-    pub(crate) read_waiter: Option<usize>,
-    pub(crate) write_waiter: Option<usize>,
+    /// Several processes can accept on one listener.
+    pub(crate) read_waiters: Vec<usize>,
+    pub(crate) write_waiters: Vec<usize>,
     /// True if the source is registered with the poll of the reactor.
     /// Readiness is edge-triggered. The kernel re-arms the edge on new
     /// activity, and parkers only park after WouldBlock. As a result, no
@@ -26,6 +27,9 @@ pub(crate) struct SockEntry {
     pub(crate) registered: bool,
     pub(crate) owner: usize,
     pub(crate) active: ActiveMode,
+    /// A scheduler is in `active_pump` for this socket. A second pump would
+    /// reorder the messages.
+    pub(crate) pumping: bool,
     pub(crate) binary: bool,
     pub(crate) rbuf: Vec<u8>,
     pub(crate) recv_oct: u64,
@@ -33,18 +37,46 @@ pub(crate) struct SockEntry {
 }
 
 impl SockEntry {
-    pub(crate) fn waiter(&mut self, want_read: bool) -> &mut Option<usize> {
-        if want_read {
-            &mut self.read_waiter
-        } else {
-            &mut self.write_waiter
+    pub(crate) fn new(source: SockSource, owner: usize, opts: TcpOpts) -> SockEntry {
+        SockEntry {
+            source,
+            read_waiters: Vec::new(),
+            write_waiters: Vec::new(),
+            registered: false,
+            owner,
+            active: opts.active,
+            pumping: false,
+            binary: opts.binary,
+            rbuf: Vec::new(),
+            recv_oct: 0,
+            send_oct: 0,
         }
+    }
+
+    pub(crate) fn waiters(&mut self, want_read: bool) -> &mut Vec<usize> {
+        if want_read {
+            &mut self.read_waiters
+        } else {
+            &mut self.write_waiters
+        }
+    }
+
+    /// Queues a wake of the waiters. True if there is one.
+    pub(crate) fn wake_waiters(&mut self, idx: usize, want_read: bool) -> bool {
+        let waiters = self.waiters(want_read);
+        for &pid in waiters.iter() {
+            IO_WAKES.push((pid, idx, want_read));
+        }
+        !waiters.is_empty()
     }
 
     /// Call this under the same `SOCKETS` lock as the syscall that returned
     /// WouldBlock. The reactor drops an edge that finds no waiter.
     pub(crate) fn arm(&mut self, idx: usize, pid: usize, want_read: bool) -> Armed {
-        *self.waiter(want_read) = Some(pid);
+        let waiters = self.waiters(want_read);
+        if !waiters.contains(&pid) {
+            waiters.push(pid);
+        }
         if !self.registered {
             self.registered = true;
             REACTOR_CMDS.push(idx);
@@ -70,31 +102,9 @@ impl Armed {
     }
 }
 
-pub(crate) struct SocketTable {
-    pub(crate) slots: Vec<Option<SockEntry>>,
-    pub(crate) free: Vec<usize>,
-}
-
-impl SocketTable {
-    pub(crate) fn insert(&mut self, e: SockEntry) -> usize {
-        match self.free.pop() {
-            Some(i) => {
-                self.slots[i] = Some(e);
-                i
-            }
-            None => {
-                self.slots.push(Some(e));
-                self.slots.len() - 1
-            }
-        }
-    }
-}
-
 /// Lock order: the state of a process, then `SOCKETS`.
-pub(crate) static SOCKETS: std::sync::Mutex<SocketTable> = std::sync::Mutex::new(SocketTable {
-    slots: Vec::new(),
-    free: Vec::new(),
-});
+pub(crate) static SOCKETS: std::sync::Mutex<Handles<SockEntry>> =
+    std::sync::Mutex::new(Handles::new());
 
 thread_local! {
     static RECV_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 65536]);
@@ -142,7 +152,7 @@ pub(crate) fn reactor_thread(notifier: Notifier) {
     loop {
         while let Some(idx) = REACTOR_CMDS.pop() {
             let mut tab = SOCKETS.lock().unwrap();
-            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+            let Some(entry) = tab.get_mut(idx) else {
                 continue;
             };
             let interests = mio::Interest::READABLE | mio::Interest::WRITABLE;
@@ -162,24 +172,19 @@ pub(crate) fn reactor_thread(notifier: Notifier) {
             }
             let idx = ev.token().0;
             let mut tab = SOCKETS.lock().unwrap();
-            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+            let Some(entry) = tab.get_mut(idx) else {
                 continue;
             };
             let closed = ev.is_read_closed() || ev.is_write_closed() || ev.is_error();
             if ev.is_readable() || closed {
-                if let Some(pid) = entry.read_waiter {
-                    IO_WAKES.push((pid, idx, true));
-                    woke = true;
-                } else if entry.active != ActiveMode::Passive {
+                woke |= entry.wake_waiters(idx, true);
+                if entry.active != ActiveMode::Passive {
                     IO_ACTIVE.push(idx);
                     woke = true;
                 }
             }
             if ev.is_writable() || closed {
-                if let Some(pid) = entry.write_waiter {
-                    IO_WAKES.push((pid, idx, false));
-                    woke = true;
-                }
+                woke |= entry.wake_waiters(idx, false);
             }
         }
         if woke {
@@ -199,32 +204,14 @@ pub(crate) fn drain_io_wakes(ctx: &mut ProcCtx) {
             continue;
         };
         let p = unsafe { &*cell.0.get() };
-        let mut st = p.state.lock();
-        if matches!(*st, PState::Waiting(_)) {
-            *st = PState::Runnable;
-            drop(st);
-            if p.home == ctx.sched_id {
-                ctx.run_q.push_back(pid);
-            } else {
-                global.scheds[p.home].inject.push(pid);
-                wake_sched(global, p.home);
-            }
+        if wake(ctx, pid, p) {
             continue;
         }
-        drop(st);
-        let tab = SOCKETS.lock().unwrap();
-        let still_waiting = tab
-            .slots
-            .get(idx)
-            .and_then(|s| s.as_ref())
-            .is_some_and(|e| {
-                if is_read {
-                    e.read_waiter == Some(pid)
-                } else {
-                    e.write_waiter == Some(pid)
-                }
-            });
-        drop(tab);
+        let still_waiting = SOCKETS
+            .lock()
+            .unwrap()
+            .get_mut(idx)
+            .is_some_and(|e| e.waiters(is_read).contains(&pid));
         if still_waiting {
             IO_WAKES.push((pid, idx, is_read));
         }

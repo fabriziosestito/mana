@@ -47,22 +47,7 @@ fn spawn_process(ctx: &mut ProcCtx, closure: Promoted, link: bool, monitor: bool
     };
     let id = register_process(
         global,
-        Process {
-            home,
-            coro: Some(make_coroutine(global, home)),
-            yielder: std::ptr::null(),
-            saved_roots: 0,
-            saved_exc_class: 0,
-            saved_exc_reason: 0,
-            ingress: SegQueue::new(),
-            private: std::collections::VecDeque::new(),
-            cursor: 0,
-            state: Mutex::new(PState::Runnable),
-            pending_closure: Some(closure),
-            lstate: Mutex::new(LinkState::default()),
-            pdict: Mutex::new(Vec::new()),
-            dirty: std::sync::atomic::AtomicBool::new(true),
-        },
+        Process::new(home, make_coroutine(global, home), Some(closure)),
     );
     let pid = make_pid(id);
     // Before the process is in a queue: it can exit as soon as it runs.
@@ -80,6 +65,15 @@ fn spawn_process(ctx: &mut ProcCtx, closure: Promoted, link: bool, monitor: bool
         Some(r) => shared_tuple(ctx, &[pid, r].map(Promoted::immediate)).term(),
         None => pid,
     }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_spawn_link_mfa(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if m & TAG_MASK != TAG_ATOM || f & TAG_MASK != TAG_ATOM {
+        return raise_badarg(ctx);
+    }
+    spawn_mfa_inner(ctx, m, f, args, true, false)
 }
 
 #[no_mangle]
@@ -169,20 +163,16 @@ pub extern "C" fn mana_rt_pd_keys(ctx: *mut ProcCtx) -> u64 {
     let cell = proc_ref(ctx.global, ctx.current).expect("live current process");
     let p = unsafe { proc_mut(cell) };
     let keys: Vec<u64> = p.pdict.lock().iter().map(|&(k, _)| k).collect();
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 1, NIL];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    for &k in keys.iter().rev() {
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = k;
-            *cell.add(1) = fr[2];
-        }
-        fr[2] = cell as u64 | TAG_CONS;
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    for k in keys {
+        roots.push(k);
     }
-    ctx.roots_head = saved;
-    fr[2]
+    for i in (list + 1..roots.len()).rev() {
+        let cell = roots.cons(i, list);
+        roots.set(list, cell);
+    }
+    roots.get(list)
 }
 
 pub(crate) fn pdict_to_list(ctx: &mut ProcCtx, pid: usize) -> u64 {
@@ -190,27 +180,25 @@ pub(crate) fn pdict_to_list(ctx: &mut ProcCtx, pid: usize) -> u64 {
         Some(cell) => unsafe { proc_mut(cell) }.pdict.lock().clone(),
         None => Vec::new(),
     };
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 2, NIL, 0];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    for &(k, v) in entries.iter().rev() {
-        let t = alloc_nursery(ctx, 3);
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    let pair = roots.push(NIL);
+    for &(k, v) in &entries {
+        roots.push(k);
+        roots.push(v);
+    }
+    for i in (0..entries.len()).rev() {
+        let t = alloc_nursery(roots.ctx, 3);
         unsafe {
             *t = (2 << 8) | KIND_TUPLE;
-            *t.add(1) = k;
-            *t.add(2) = v;
+            *t.add(1) = roots.get(pair + 1 + 2 * i);
+            *t.add(2) = roots.get(pair + 2 + 2 * i);
         }
-        fr[3] = t as u64;
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = fr[3];
-            *cell.add(1) = fr[2];
-        }
-        fr[2] = cell as u64 | TAG_CONS;
+        roots.set(pair, t as u64);
+        let cell = roots.cons(pair, list);
+        roots.set(list, cell);
     }
-    ctx.roots_head = saved;
-    fr[2]
+    roots.get(list)
 }
 
 #[no_mangle]
@@ -272,9 +260,10 @@ pub extern "C" fn mana_rt_process_info2(ctx: *mut ProcCtx, pid: u64, item: u64) 
         return raise_badarg(ctx);
     }
     let id = (pid >> 4) as usize;
-    if proc_ref(ctx.global, id).is_none() {
+    let Some(cell) = proc_ref(ctx.global, id) else {
         return known().undefined;
-    }
+    };
+    let p = unsafe { proc_mut(cell) };
     match atom_bytes(item) {
         b"registered_name" => {
             let guard = NAME_REGISTRY.lock().unwrap();
@@ -311,8 +300,6 @@ pub extern "C" fn mana_rt_process_info2(ctx: *mut ProcCtx, pid: u64, item: u64) 
             t as u64
         }
         b"trap_exit" => {
-            let cell = proc_ref(ctx.global, id).unwrap();
-            let p = unsafe { proc_mut(cell) };
             let v = if p.lstate.lock().trap_exit {
                 known().true_a
             } else {
@@ -327,8 +314,6 @@ pub extern "C" fn mana_rt_process_info2(ctx: *mut ProcCtx, pid: u64, item: u64) 
             t as u64
         }
         b"links" => {
-            let cell = proc_ref(ctx.global, id).unwrap();
-            let p = unsafe { proc_mut(cell) };
             let links = p.lstate.lock().links.clone();
             let saved = ctx.roots_head;
             let mut fr = [saved, 1, NIL];
@@ -361,8 +346,6 @@ pub extern "C" fn mana_rt_process_info2(ctx: *mut ProcCtx, pid: u64, item: u64) 
             t as u64
         }
         b"message_queue_len" => {
-            let cell = proc_ref(ctx.global, id).unwrap();
-            let p = unsafe { proc_mut(cell) };
             let n = p.private.len() + p.ingress.len();
             let t = alloc_nursery(ctx, 3);
             unsafe {
@@ -459,17 +442,7 @@ pub extern "C" fn mana_rt_send(ctx: *mut ProcCtx, pid: u64, msg: u64) {
     };
     p.dirty.store(true, Ordering::Release);
     p.ingress.push(msg);
-    let mut st = p.state.lock();
-    if matches!(*st, PState::Waiting(_)) {
-        *st = PState::Runnable;
-        drop(st);
-        if p.home == ctx.sched_id {
-            ctx.run_q.push_back(id);
-        } else {
-            global.scheds[p.home].inject.push(id);
-            wake_sched(global, p.home);
-        }
-    }
+    wake(ctx, id, p);
 }
 
 #[allow(clippy::mut_from_ref)]
@@ -488,6 +461,7 @@ pub(crate) fn drain_ingress(p: &mut Process) {
 pub extern "C" fn mana_rt_recv_ready(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &*ctx };
     let p = cur_proc(ctx);
+    p.recv_scanning = true;
     if p.private.len() <= p.cursor {
         drain_ingress(p);
     }
@@ -517,43 +491,40 @@ pub extern "C" fn mana_rt_recv_remove(ctx: *mut ProcCtx) {
     let p = cur_proc(ctx);
     let c = p.cursor;
     p.private.remove(c);
+    end_receive(p);
+}
+
+/// The messages that a receive skipped are visible to the next one.
+fn end_receive(p: &mut Process) {
     p.cursor = 0;
+    p.recv_scanning = false;
+    p.recv_deadline = None;
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_recv_wait(ctx: *mut ProcCtx, timeout: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let deadline: Option<Instant> = if timeout & TAG_MASK == TAG_SMALL {
-        let ms = (timeout as i64) >> 3;
-        if ms <= 0 {
-            let p = cur_proc(ctx);
-            drain_ingress(p);
-            if p.private.len() <= p.cursor {
-                // A timed-out receive ends the scan. The messages that this
-                // receive skipped must be visible to the next one. BEAM
-                // resets the save pointer on timeout.
-                p.cursor = 0;
-                return 1;
-            }
+    let p = cur_proc(ctx);
+    // An unmatched message restarts the wait, but not its time.
+    let deadline = p.recv_deadline.or_else(|| {
+        if timeout & TAG_MASK != TAG_SMALL {
+            return None;
+        }
+        let ms = u64::try_from((timeout as i64) >> 3).unwrap_or(0);
+        Instant::now().checked_add(Duration::from_millis(ms))
+    });
+    p.recv_deadline = deadline;
+    loop {
+        let p = cur_proc(ctx);
+        drain_ingress(p);
+        // A receive without clauses never looks at the mailbox. It must not
+        // return for a message.
+        if p.recv_scanning && p.private.len() > p.cursor {
             return 0;
         }
-        Some(Instant::now() + Duration::from_millis(ms as u64))
-    } else {
-        None
-    };
-    loop {
-        {
-            let p = cur_proc(ctx);
-            drain_ingress(p);
-            if p.private.len() > p.cursor {
-                return 0;
-            }
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    p.cursor = 0;
-                    return 1;
-                }
-            }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            end_receive(p);
+            return 1;
         }
         park(ctx, deadline, || true);
     }

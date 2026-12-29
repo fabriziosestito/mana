@@ -7,15 +7,8 @@ pub(crate) struct FileEntry {
     pub(crate) binary: bool,
 }
 
-pub(crate) struct FileTable {
-    pub(crate) slots: Vec<Option<FileEntry>>,
-    pub(crate) free: Vec<usize>,
-}
-
-pub(crate) static FILES: std::sync::Mutex<FileTable> = std::sync::Mutex::new(FileTable {
-    slots: Vec::new(),
-    free: Vec::new(),
-});
+pub(crate) static FILES: std::sync::Mutex<Handles<FileEntry>> =
+    std::sync::Mutex::new(Handles::new());
 
 pub(crate) fn bytes_to_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let saved = ctx.roots_head;
@@ -281,12 +274,10 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
             let Some(idx) = file_resolve(a) else {
                 return raise_badarg(ctx);
             };
-            let mut tab = FILES.lock().unwrap();
-            if idx < tab.slots.len() && tab.slots[idx].take().is_some() {
-                tab.free.push(idx);
+            let closed = FILES.lock().unwrap().remove(idx);
+            if closed.is_some() {
                 ok_atom()
             } else {
-                drop(tab);
                 pair_term(ctx, b"error", atom_intern(b"ebadf"))
             }
         }
@@ -300,7 +291,7 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
             let n = (b as i64 >> 3) as usize;
             let mut buf = vec![0u8; n];
             let mut tab = FILES.lock().unwrap();
-            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+            let Some(entry) = tab.get_mut(idx) else {
                 drop(tab);
                 return pair_term(ctx, b"error", atom_intern(b"ebadf"));
             };
@@ -342,7 +333,7 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
                 return raise_badarg(ctx);
             }
             let mut tab = FILES.lock().unwrap();
-            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+            let Some(entry) = tab.get_mut(idx) else {
                 drop(tab);
                 return pair_term(ctx, b"error", atom_intern(b"ebadf"));
             };
@@ -388,7 +379,7 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
                 return raise_badarg(ctx);
             };
             let mut tab = FILES.lock().unwrap();
-            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+            let Some(entry) = tab.get_mut(idx) else {
                 drop(tab);
                 return pair_term(ctx, b"error", atom_intern(b"ebadf"));
             };
@@ -566,20 +557,5 @@ pub extern "C" fn mana_rt_file(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u6
             }
         }
         _ => raise_badarg(ctx),
-    }
-}
-
-impl FileTable {
-    pub(crate) fn insert(&mut self, e: FileEntry) -> usize {
-        match self.free.pop() {
-            Some(i) => {
-                self.slots[i] = Some(e);
-                i
-            }
-            None => {
-                self.slots.push(Some(e));
-                self.slots.len() - 1
-            }
-        }
     }
 }

@@ -272,7 +272,26 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("spawn_opt", 4) | ("spawn", 3) | ("spawn_link", 3) => {
+            ("spawn_link", 3) => {
+                let callee = self.rt_fn("mana_rt_spawn_link_mfa", || {
+                    let int = BasicMetadataTypeEnum::IntType(self.i64t);
+                    let ctx = BasicMetadataTypeEnum::PointerType(self.ptrt);
+                    self.i64t.fn_type(&[ctx, int, int, int], false)
+                });
+                let args = [
+                    self.ctx_val().into(),
+                    argv[0].into(),
+                    argv[1].into(),
+                    argv[2].into(),
+                ];
+                let call = self
+                    .builder
+                    .build_call(callee, &args, "spawnlink")
+                    .map_err(be)?;
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
+            }
+            ("spawn_opt", 4) | ("spawn", 3) => {
                 let callee = self.rt_fn("mana_rt_spawn_opt_mfa", || {
                     self.i64t.fn_type(
                         &[
@@ -285,22 +304,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         false,
                     )
                 });
-                let opts = match name {
-                    "spawn_opt" => argv[3],
-                    "spawn_link" => {
-                        let p = self.alloc_words_kind(2, true)?;
-                        let link = self.atom_term("link")?;
-                        self.store_word(p, 0, link)?;
-                        self.store_word(p, 1, self.nil())?;
-                        let addr = self
-                            .builder
-                            .build_ptr_to_int(p, self.i64t, "opt.addr")
-                            .map_err(be)?;
-                        self.builder
-                            .build_or(addr, self.i64t.const_int(TAG_CONS, false), "opt")
-                            .map_err(be)?
-                    }
-                    _ => self.nil(),
+                let opts = if name == "spawn_opt" {
+                    argv[3]
+                } else {
+                    self.nil()
                 };
                 let call = self
                     .builder
@@ -603,6 +610,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         self.rt_p_i64("mana_rt_pd_keys"),
                         &[self.ctx_val().into()],
                         "pdkeys",
+                    )
+                    .map_err(be)?;
+                Ok(call_result(call)?.into_int_value())
+            }
+            ("hibernate", 0) => {
+                let call = self
+                    .builder
+                    .build_call(
+                        self.rt_p_i64("mana_rt_hibernate0"),
+                        &[self.ctx_val().into()],
+                        "hib0",
                     )
                     .map_err(be)?;
                 Ok(call_result(call)?.into_int_value())
