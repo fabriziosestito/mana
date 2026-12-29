@@ -9,6 +9,8 @@ defmodule Conf.FloatText do
     overflow()
     math()
     decode()
+    options()
+    random(400, 12345)
   end
 
   defp overflow do
@@ -68,6 +70,91 @@ defmodule Conf.FloatText do
     show(fn -> :erlang.binary_to_term(<<131, 70, 0x7FF8000000000000::64>>) end)
     show(fn -> :erlang.binary_to_term(<<131, 108, 0, 0, 0, 1, 70, 0x7FF8000000000001::64, 106>>) end)
     show(fn -> :erlang.binary_to_term(<<131, 70, 0x7FEFFFFFFFFFFFFF::64>>) end)
+  end
+
+  defp options do
+    options = [
+      [],
+      [decimals: 0],
+      [decimals: 2],
+      [decimals: 20],
+      [decimals: 252],
+      [decimals: 253],
+      [decimals: 254],
+      [decimals: -1],
+      [decimals: 1_000_000],
+      [scientific: 0],
+      [scientific: 3],
+      [scientific: 248],
+      [scientific: 249],
+      [scientific: 250],
+      [scientific: -1],
+      [{:decimals, 4}, :compact],
+      [:compact, {:decimals, 4}],
+      [:compact],
+      [{:scientific, 5}, :compact],
+      [:short],
+      [:short, :compact],
+      [:short, {:decimals, 2}],
+      [{:decimals, 2}, :short],
+      [decimals: 2, scientific: 2],
+      [scientific: 2, decimals: 2],
+      [:foo],
+      [decimals: :a],
+      [foo: 2],
+      [{:decimals, 2, 3}],
+      [{:decimals, 2} | :x],
+      ["short"],
+      :short
+    ]
+
+    for x <- [2.5, 3.5, 704.125, -0.5, -0.4, 0.0, -0.0, 100.0, 1.0e300, 1.0e22, 0.001, 9.995, 5.0e-324],
+        o <- options do
+      show(fn -> {x, o, :erlang.float_to_binary(x, o)} end)
+    end
+
+    # BEAM drops the zeros of the integer part when it prints 1.0e22 this way.
+    for x <- [2.5, 100.0, -120.0] do
+      show(fn -> :erlang.float_to_binary(x, [{:decimals, 0}, :compact]) end)
+    end
+
+    for x <- [3_297_129_961_650.65625, 9007199254740991.0, 9007199254740992.0, 123456789.0, 1.0e5, 1.0e-3, 1.0e-4] do
+      show(fn -> :erlang.float_to_list(x, [:short]) end)
+      show(fn -> to_string(x) end)
+    end
+
+    show(fn -> :erlang.float_to_list(1.5) end)
+    show(fn -> :erlang.float_to_list(id(1), [:short]) end)
+    show(fn -> :erlang.float_to_binary(id(:a)) end)
+  end
+
+  # Floats from a fixed sequence of bit patterns, of which half have a small
+  # exponent.
+  defp random(0, _), do: :ok
+
+  defp random(n, seed) do
+    seed = rem(seed * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407, 18_446_744_073_709_551_616)
+
+    bits =
+      if rem(n, 2) == 0,
+        do: seed,
+        else: Bitwise.bor(Bitwise.band(seed, 0x000FFFFFFFFFFFFF), Bitwise.bsl(1005 + rem(n, 60), 52))
+
+    show(fn ->
+      x = :erlang.binary_to_term(<<131, 70, bits::64>>)
+
+      for o <- [[:short], [scientific: 5], [decimals: 1], [decimals: 3], [decimals: 7], []] do
+        try do
+          :erlang.float_to_binary(x, o)
+        rescue
+          ArgumentError -> :badarg
+        end
+      end
+    end)
+
+    show(fn -> :erlang.float(seed * seed) end)
+    show(fn -> seed / 3 end)
+    random(n - 1, seed)
   end
 
   defp id(x), do: x

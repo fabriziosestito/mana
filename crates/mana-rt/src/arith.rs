@@ -406,8 +406,12 @@ enum Rounding {
     Down,
 }
 
-/// Rounds the exact decimal expansion of `x` to `places` fractional digits.
 fn round_decimal(x: f64, places: usize, mode: Rounding) -> f64 {
+    fixed(x, places, mode).parse().unwrap()
+}
+
+/// The exact decimal expansion of `x`, rounded to `places` fractional digits.
+fn fixed(x: f64, places: usize, mode: Rounding) -> String {
     // No f64 has more than 1074 fractional digits, so nothing rounds here.
     let exact = format!("{:.1074}", x.abs());
     let point = exact.find('.').unwrap();
@@ -433,9 +437,14 @@ fn round_decimal(x: f64, places: usize, mode: Rounding) -> f64 {
             digits[i] = b'0';
         }
     }
-    let digits = String::from_utf8(digits).unwrap();
-    let r: f64 = format!("{digits}e-{places}").parse().unwrap();
-    r.copysign(x)
+    let mut out = String::from_utf8(digits).unwrap();
+    if places > 0 {
+        out.insert(out.len() - places, '.');
+    }
+    if x.is_sign_negative() {
+        out.insert(0, '-');
+    }
+    out
 }
 
 /// C's `%.{digits}e`.
@@ -456,25 +465,120 @@ pub(crate) fn scientific(f: f64, digits: usize) -> String {
 /// The `short` format: the fewest digits that read back as `f`, in the shorter
 /// of the decimal and the scientific form. From 2^53 it is always scientific.
 pub(crate) fn fmt_float(f: f64) -> String {
-    let sci = format!("{:e}", f);
-    let (mant, exp) = sci.split_once('e').unwrap();
-    let sci = if mant.contains('.') {
-        format!("{mant}e{exp}")
-    } else {
-        format!("{mant}.0e{exp}")
+    if !f.is_finite() {
+        return f.to_string();
+    }
+    // Rust's own formatter breaks a tie between two shortest candidates the
+    // other way than Ryu does.
+    let mut buf = ryu::Buffer::new();
+    let text = buf.format_finite(f.abs());
+    let (mant, exp) = text.split_once('e').unwrap_or((text, "0"));
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let all = format!("{int}{frac}");
+    let digits = all.trim_start_matches('0');
+    let point = int.len() as i32 + exp.parse::<i32>().unwrap();
+    let exp = match digits {
+        "" => 0,
+        _ => point - (all.len() - digits.len()) as i32 - 1,
     };
-    if f.abs() >= 9007199254740992.0 {
-        return sci;
-    }
-    let mut dec = format!("{}", f);
-    if !dec.contains('.') {
-        dec.push_str(".0");
-    }
-    if sci.len() < dec.len() {
+    let digits = match digits.trim_end_matches('0') {
+        "" => "0",
+        d => d,
+    };
+    let (head, tail) = digits.split_at(1);
+    let sci = format!("{head}.{}e{exp}", if tail.is_empty() { "0" } else { tail });
+    let short = if f.abs() >= 9007199254740992.0 {
         sci
     } else {
-        dec
+        let dec = if exp < 0 {
+            format!("0.{}{digits}", "0".repeat(-exp as usize - 1))
+        } else if digits.len() > exp as usize + 1 {
+            let (int, frac) = digits.split_at(exp as usize + 1);
+            format!("{int}.{frac}")
+        } else {
+            format!("{digits}{}.0", "0".repeat(exp as usize + 1 - digits.len()))
+        };
+        if sci.len() < dec.len() {
+            sci
+        } else {
+            dec
+        }
+    };
+    if f.is_sign_negative() {
+        format!("-{short}")
+    } else {
+        short
     }
+}
+
+enum FloatFormat {
+    Short,
+    Decimals(i64),
+    Scientific(i64),
+}
+
+/// The last option that sets a format wins.
+fn float_format(opts: u64) -> Option<(FloatFormat, bool)> {
+    let (mut format, mut compact) = (FloatFormat::Scientific(20), false);
+    let mut cur = opts;
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return None;
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        let opt = unsafe { *p };
+        if opt & TAG_MASK == TAG_ATOM {
+            match atom_bytes(opt) {
+                b"short" => format = FloatFormat::Short,
+                b"compact" => compact = true,
+                _ => return None,
+            }
+        } else {
+            let hp = opt as *const u64;
+            if type_rank(opt) != 5 || unsafe { *hp } != (2 << 8) | KIND_TUPLE {
+                return None;
+            }
+            let (key, n) = unsafe { (*hp.add(1), *hp.add(2)) };
+            if key & TAG_MASK != TAG_ATOM || n & TAG_MASK != TAG_SMALL {
+                return None;
+            }
+            let n = n as i64 >> 3;
+            format = match atom_bytes(key) {
+                b"decimals" => FloatFormat::Decimals(n),
+                b"scientific" => FloatFormat::Scientific(n),
+                _ => return None,
+            };
+        }
+        cur = unsafe { *p.add(1) };
+    }
+    Some((format, compact))
+}
+
+/// BEAM writes the text into a buffer of 256 bytes with a final zero, and
+/// rejects what does not fit.
+const FLOAT_TEXT_MAX: usize = 255;
+
+fn float_text(x: f64, format: FloatFormat, compact: bool) -> Option<String> {
+    let mut s = match format {
+        FloatFormat::Short => return Some(fmt_float(x)),
+        FloatFormat::Decimals(n) => {
+            let places = usize::try_from(n).ok().filter(|&n| n < FLOAT_TEXT_MAX)?;
+            fixed(x, places, Rounding::HalfAwayFromZero)
+        }
+        // C reads a negative precision as an absent one, which is 6.
+        FloatFormat::Scientific(n) if n < 0 => scientific(x, 6),
+        FloatFormat::Scientific(n) => scientific(x, (n as usize).min(FLOAT_TEXT_MAX)),
+    };
+    if s.len() > FLOAT_TEXT_MAX {
+        return None;
+    }
+    if compact && matches!(format, FloatFormat::Decimals(1..)) {
+        s.truncate(s.trim_end_matches('0').len());
+        if s.ends_with('.') {
+            s.push('0');
+        }
+    }
+    Some(s)
 }
 
 #[no_mangle]
@@ -488,53 +592,11 @@ pub extern "C" fn mana_rt_float_to_binary(
     let Some((x, false)) = num_of(t) else {
         return raise_badarg(ctx);
     };
-    let (mut decimals, mut compact, mut short) = (None::<usize>, false, false);
-    let mut cur = opts;
-    while cur != NIL {
-        if cur & TAG_MASK != TAG_CONS {
-            return raise_badarg(ctx);
-        }
-        let p = (cur & !TAG_MASK) as *const u64;
-        let opt = unsafe { *p };
-        if opt & TAG_MASK == TAG_ATOM {
-            match atom_bytes(opt) {
-                b"short" => short = true,
-                b"compact" => compact = true,
-                _ => {}
-            }
-        } else if opt & TAG_MASK == TAG_BOXED && opt != 0 {
-            let hp = opt as *const u64;
-            let h = unsafe { *hp };
-            if h & 0xff == KIND_TUPLE
-                && h >> 8 == 2
-                && atom_bytes(unsafe { *hp.add(1) }) == b"decimals"
-            {
-                let d = unsafe { *hp.add(2) };
-                if d & TAG_MASK == TAG_SMALL {
-                    decimals = Some((d as i64 >> 3).clamp(0, 253) as usize);
-                }
-            }
-        }
-        cur = unsafe { *p.add(1) };
-    }
-    let s = if short {
-        fmt_float(x)
-    } else if let Some(d) = decimals {
-        let mut s = format!("{:.*}", d, x);
-        if compact && s.contains('.') {
-            while s.ends_with('0') {
-                s.pop();
-            }
-            if s.ends_with('.') {
-                s.push('0');
-            }
-        }
-        s
-    } else {
-        scientific(x, 20)
+    let Some(s) = float_format(opts).and_then(|(f, compact)| float_text(x, f, compact)) else {
+        return raise_badarg(ctx);
     };
     if as_list != 0 {
-        utf8_to_codepoint_list(ctx, s.as_bytes())
+        bytes_to_charlist(ctx, s.as_bytes())
     } else {
         bytes_to_new_bin(ctx, s.as_bytes())
     }
