@@ -57,7 +57,11 @@ fn spawn_process(
     };
     let id = register_process(
         global,
-        Process::new(home, make_coroutine(global, home), Some(closure)),
+        Process::new(
+            home,
+            make_coroutine(global, home, new_stack()),
+            Some(closure),
+        ),
     );
     let pid = make_pid(id);
     // Before the process is in a queue: it can exit as soon as it runs.

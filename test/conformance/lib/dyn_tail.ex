@@ -1,7 +1,8 @@
 defmodule Conf.DynTail do
   @moduledoc """
   Tail calls of a function known only at run time run in constant stack, yield,
-  and raise the errors of any other call.
+  and raise the errors of any other call. A process that hibernates drops its
+  stack.
   """
 
   @rounds 3_000_000
@@ -18,7 +19,7 @@ defmodule Conf.DynTail do
     show(m.many(m, @rounds, 1, 2, 3, {4}, [5], "6"))
     show(apply(m, :many, id([m, @rounds, 1, 2, 3, {4}, [5], "6"])))
     server(m)
-    preempted(m)
+    hibernating()
 
     show(caught(fn -> m.nope(1) end))
     show(caught(fn -> m.count(1) end))
@@ -32,6 +33,7 @@ defmodule Conf.DynTail do
     show(caught(fn -> apply(id(&:lists.reverse/1), id([1, 2, 3, 4, 5, 6, 7])) end))
     show(caught(fn -> apply(id(:not_a_fun), id([1])) end))
     show(caught(fn -> m.raise_later(m, 10) end))
+    preempted(m)
   end
 
   def count(_, 0, acc), do: acc
@@ -117,6 +119,85 @@ defmodule Conf.DynTail do
   def spin(m), do: m.spin(m)
   def spin_apply(m), do: apply(m, id_cheap(:spin_apply), [m])
 
+  defp hibernating do
+    me = self()
+
+    for f <- [:sleeper, :lib_sleeper] do
+      pid = spawn_link(__MODULE__, f, [me, 0, make_ref()])
+      show({f, drive(pid, 300_000)})
+    end
+
+    {:ok, pid} = GenServer.start_link(Conf.DynTail.Sleeper, 0)
+
+    for i <- 1..100_000 do
+      GenServer.cast(pid, :tick)
+      if rem(i, 100) == 0, do: GenServer.call(pid, :get)
+    end
+
+    show(GenServer.call(pid, :get))
+    show(GenServer.stop(pid))
+
+    # The process forgets its handlers and ends when the function returns.
+    for {f, msg} <- [woken: :stop, woken: :raise, nope: :stop] do
+      {pid, ref} = spawn_monitor(fn -> forgetful(me, f) end)
+      send(pid, msg)
+      show(receive(do: ({:DOWN, ^ref, _, _, reason} -> without_stack(reason))))
+    end
+
+    show(receive(do: (m -> m), after: (0 -> :no_message)))
+
+    show(caught(fn -> :erlang.hibernate(id("m"), :f, []) end))
+    show(caught(fn -> :erlang.hibernate(:m, id(1), []) end))
+    show(caught(fn -> :erlang.hibernate(:m, :f, id([1 | 2])) end))
+  end
+
+  defp forgetful(client, f) do
+    try do
+      :erlang.hibernate(__MODULE__, id(f), [client])
+    catch
+      class, reason -> send(client, {:caught, class, reason})
+    after
+      send(client, :after)
+    end
+
+    send(client, :returned)
+  end
+
+  def woken(_) do
+    receive do
+      :stop -> :ignored
+      :raise -> exit(:raised)
+    end
+  end
+
+  defp without_stack({reason, stack}) when is_list(stack), do: reason
+  defp without_stack(reason), do: reason
+
+  def sleeper(client, n, ref) do
+    case tick(client, n) do
+      :stop -> send(client, {:served, n})
+      :ok -> :erlang.hibernate(__MODULE__, :sleeper, [client, n + 1, ref])
+    end
+  end
+
+  def lib_sleeper(client, n, ref) do
+    case tick(client, n) do
+      :stop -> send(client, {:served, n})
+      :ok -> :proc_lib.hibernate(__MODULE__, :lib_sleeper, [client, n + 1, ref])
+    end
+  end
+
+  defp tick(client, n) do
+    receive do
+      :tick ->
+        if rem(n + 1, 1000) == 0, do: send(client, :tock)
+        :ok
+
+      :stop ->
+        :stop
+    end
+  end
+
   defp show(x), do: :erlang.display(x)
 
   defp caught(f) do
@@ -135,4 +216,12 @@ end
 defmodule Conf.DynTail.Other do
   def pong(_, _, 0), do: :pong_done
   def pong(me, other, n), do: other.ping(other, me, n - 1)
+end
+
+defmodule Conf.DynTail.Sleeper do
+  use GenServer
+
+  def init(n), do: {:ok, n, :hibernate}
+  def handle_cast(:tick, n), do: {:noreply, n + 1, :hibernate}
+  def handle_call(:get, _, n), do: {:reply, n, n, :hibernate}
 end

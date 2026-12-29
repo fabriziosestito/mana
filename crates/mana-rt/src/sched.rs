@@ -53,6 +53,9 @@ pub(crate) struct Process {
     pub(crate) cursor: usize,
     pub(crate) state: Mutex<PState>,
     pub(crate) pending_closure: Option<Promoted>,
+    /// The process hibernates: its stack is to be dropped, and
+    /// `pending_closure` runs when a message is there.
+    pub(crate) hibernating: bool,
     pub(crate) lstate: Mutex<LinkState>,
     pub(crate) pdict: Mutex<Vec<(u64, u64)>>,
     pub(crate) dirty: std::sync::atomic::AtomicBool,
@@ -79,6 +82,7 @@ impl Process {
             cursor: 0,
             state: Mutex::new(PState::Runnable),
             pending_closure,
+            hibernating: false,
             lstate: Mutex::new(LinkState::default()),
             pdict: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(true),
@@ -355,13 +359,23 @@ fn reclaim_processes(ctx: &mut ProcCtx) {
     }
 }
 
-pub(crate) fn make_coroutine(global: &'static Global, home: usize) -> ProcCoro {
-    let stack = DefaultStack::new(STACK_BYTES).expect("stack allocation failed");
+pub(crate) fn new_stack() -> DefaultStack {
+    DefaultStack::new(STACK_BYTES).expect("stack allocation failed")
+}
+
+pub(crate) fn make_coroutine(
+    global: &'static Global,
+    home: usize,
+    stack: DefaultStack,
+) -> ProcCoro {
     Coroutine::with_stack(stack, move |yielder, _| {
         let ctx = global.scheds[home].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
         let ctx_ref = unsafe { &mut *ctx };
+        cur_proc(ctx_ref).yielder = yielder as *const _;
+        if std::mem::take(&mut cur_proc(ctx_ref).hibernating) {
+            wait_for_message(ctx_ref);
+        }
         let p = cur_proc(ctx_ref);
-        p.yielder = yielder as *const _;
         let cl = p.pending_closure.take().expect("spawned process").term();
         let header = unsafe { *((cl & !TAG_MASK) as *const u64) };
         if header & 0xff == KIND_TUPLE {
@@ -463,6 +477,12 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         let mut coro = p.coro.take().unwrap();
         match coro.resume(()) {
             CoroutineResult::Yield(()) => {
+                if p.hibernating {
+                    // As in `process_death`, without an unwind.
+                    unsafe { coro.force_reset() };
+                    coro = make_coroutine(global, p.home, coro.into_stack());
+                    ctx.roots_head = 0;
+                }
                 p.coro = Some(coro);
                 p.saved_roots = ctx.roots_head;
                 p.saved_exc_class = ctx.exc_class;

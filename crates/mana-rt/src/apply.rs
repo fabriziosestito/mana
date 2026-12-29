@@ -430,7 +430,7 @@ pub extern "C" fn mana_rt_bad_fun(
 }
 
 /// The length of a proper list of at most `max` elements.
-fn short_list_len(list: u64, max: usize) -> Option<usize> {
+pub(crate) fn proper_list_len(list: u64, max: usize) -> Option<usize> {
     let mut n = 0;
     let mut cur = list;
     while cur & TAG_MASK == TAG_CONS && n < max {
@@ -445,7 +445,7 @@ fn short_list_len(list: u64, max: usize) -> Option<usize> {
 /// list is improper or too long. Nothing collects before the call, so the
 /// terms need no roots.
 fn stage_args(ctx: &ProcCtx, list: u64, fun: u64) -> Option<usize> {
-    let n = short_list_len(list, ARGV_SPILL_WORDS)?;
+    let n = proper_list_len(list, ARGV_SPILL_WORDS)?;
     let regs = if n < NREG { n + 1 } else { NREG - 1 };
     let mut cur = list;
     for i in 0..=n {

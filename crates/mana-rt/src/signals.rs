@@ -588,7 +588,7 @@ pub extern "C" fn mana_rt_trap_exit(ctx: *mut ProcCtx, flag: u64) -> u64 {
     }
 }
 
-fn wait_for_message(ctx: &mut ProcCtx) {
+pub(crate) fn wait_for_message(ctx: &mut ProcCtx) {
     loop {
         let p = cur_proc(ctx);
         drain_ingress(p);
@@ -605,22 +605,24 @@ pub extern "C" fn mana_rt_hibernate0(ctx: *mut ProcCtx) -> u64 {
     known().ok
 }
 
+/// Returns only to raise. The scheduler drops the stack, with its handlers, and
+/// `m:f` becomes the first call of the process.
 #[no_mangle]
 pub extern "C" fn mana_rt_hibernate(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
-    let ctxr = unsafe { &mut *ctx };
-    let saved = ctxr.roots_head;
-    let mut fr = [0u64, 1, a];
-    fr[0] = saved;
-    ctxr.roots_head = fr.as_ptr() as u64;
-    wait_for_message(ctxr);
-    let a = fr[2];
-    ctxr.roots_head = saved;
-    let r = mana_rt_apply3(ctx, m, f, a);
-    if r == EXC_SENTINEL {
-        return r;
+    let ctx = unsafe { &mut *ctx };
+    let atoms = [m, f].iter().all(|t| t & TAG_MASK == TAG_ATOM);
+    if !atoms || proper_list_len(a, usize::MAX).is_none() {
+        return raise_badarg(ctx);
     }
-    let ctxr = unsafe { &mut *ctx };
-    ctxr.exc_class = atom_intern(b"exit");
-    ctxr.exc_reason = known().normal;
-    EXC_SENTINEL
+    let call = [
+        Promoted::immediate(m),
+        Promoted::immediate(f),
+        promote_term(ctx, a),
+    ];
+    let call = shared_tuple(ctx, &call);
+    let p = cur_proc(ctx);
+    p.pending_closure = Some(call);
+    p.hibernating = true;
+    suspend_current(ctx);
+    unreachable!("a hibernating process keeps no stack")
 }
