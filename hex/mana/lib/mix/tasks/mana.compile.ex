@@ -231,6 +231,8 @@ defmodule Mix.Tasks.Mana.Compile do
     report = Path.join(out, "missing")
     # A manac run that fails early writes no report.
     File.rm(report)
+    # An earlier pass can leave a binary. It must not look like the result.
+    File.rm(app)
 
     args =
       ["--entry", "#{mod}:#{fun}/#{arity}", "-o", app, "--missing-report", report] ++
@@ -259,7 +261,7 @@ defmodule Mix.Tasks.Mana.Compile do
         {pulled, tried, have} = pull_all(candidates, out, cut, tried, have, " (dynamic)")
 
         if pulled == [] or fuel == 0 do
-          IO.write(output)
+          print_warnings(output)
 
           cond do
             called == [] ->
@@ -328,6 +330,31 @@ defmodule Mix.Tasks.Mana.Compile do
       true ->
         IO.write(output)
         Mix.raise("manac failed (exit #{status})")
+    end
+  end
+
+  # A stub in OTP or Elixir is seldom reached, and there are many. A stub in the
+  # project or in a dependency is worth a line.
+  defp print_warnings(output) do
+    ours? = fn line ->
+      with [_, mod] <- Regex.run(~r/^manac: warning: ([^\s:]+).* stubbed/, line),
+           {:ok, beam} <- locate_beam(mod) do
+        String.starts_with?(beam, Mix.Project.build_path())
+      else
+        _ -> not String.contains?(line, " stubbed (unsupported: ")
+      end
+    end
+
+    lines = String.split(output, "\n", trim: true)
+    verbose? = System.get_env("MANA_DEBUG_LOOP") != nil
+    {shown, hidden} = Enum.split_with(lines, &(verbose? or ours?.(&1)))
+    Enum.each(shown, &IO.puts/1)
+
+    if hidden != [] do
+      IO.puts(
+        "mana: #{length(hidden)} functions of OTP and Elixir are stubbed " <>
+          "(abort if ever reached; MANA_DEBUG_LOOP=1 lists them)"
+      )
     end
   end
 
@@ -409,6 +436,8 @@ defmodule Mix.Tasks.Mana.Compile do
       end
 
     unless fresh? do
+      # First, because it vouches for the content of the core file.
+      File.rm(core <> ".src")
       Mana.CoreDump.dump!(beam, core)
       File.write!(core <> ".src", "#{Mana.CoreDump.format_version()}\n#{beam}")
     end

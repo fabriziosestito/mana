@@ -20,8 +20,10 @@ defmodule Mana.CoreDump do
       {:ok, {_module, [{:debug_info, {:debug_info_v1, backend, data}}]}} ->
         case backend.debug_info(:core_v1, :elixir, data, []) do
           {:ok, core} ->
-            File.write!(out_path, :unicode.characters_to_binary(:core_pp.format(core)))
-            :ok
+            # The cache is shared between builds. A rename never shows a part of a file.
+            tmp = "#{out_path}.#{System.pid()}.#{System.unique_integer([:positive])}"
+            File.write!(tmp, :unicode.characters_to_binary(:core_pp.format(core)))
+            File.rename!(tmp, out_path)
 
           {:error, reason} ->
             Mix.raise("could not get Core Erlang from #{beam_path}: #{inspect(reason)}")
