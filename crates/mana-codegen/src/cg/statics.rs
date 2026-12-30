@@ -273,7 +273,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             g.set_linkage(Linkage::Internal);
             used.push(g.as_pointer_value());
         }
-        for (name, g) in atoms.iter() {
+        // The order of a hash map would change the object file.
+        for (name, g) in atoms.iter().collect::<BTreeMap<_, _>>() {
             let r = self.module.add_global(
                 self.ptrt,
                 None,
