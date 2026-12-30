@@ -400,7 +400,10 @@ fn deliver(ctx: &mut ProcCtx, id: usize, msg: u64) {
         promote_term(ctx, msg).term()
     };
     p.dirty.store(true, Ordering::Release);
-    p.ingress.push(msg);
+    p.ingress.push(Incoming {
+        message: msg,
+        alias: 0,
+    });
     wake(ctx, id, p);
 }
 
@@ -411,8 +414,8 @@ pub(crate) fn cur_proc(ctx: &ProcCtx) -> &mut Process {
 }
 
 pub(crate) fn drain_ingress(p: &mut Process) {
-    while let Some(m) = p.ingress.pop() {
-        p.private.push_back(m);
+    while let Some(incoming) = p.ingress.pop() {
+        p.private.push_back(incoming.message);
     }
 }
 

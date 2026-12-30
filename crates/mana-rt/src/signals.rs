@@ -20,7 +20,10 @@ pub(crate) fn wake(ctx: &mut ProcCtx, id: usize, p: &Process) -> bool {
 
 fn push(p: &Process, msg: Promoted) {
     p.dirty.store(true, Ordering::Release);
-    p.ingress.push(msg.term());
+    p.ingress.push(Incoming {
+        message: msg.term(),
+        alias: 0,
+    });
 }
 
 pub(crate) fn push_and_wake(ctx: &mut ProcCtx, id: usize, msg: Promoted) {
@@ -452,8 +455,13 @@ fn remove_monitor(ctx: &mut ProcCtx, r: u64) -> bool {
     end_monitor_alias(r);
     let me = cur_proc(ctx);
     let ref_id = r >> 4;
+    let dropped = me.has_aliases
+        && !me.ingress.is_empty()
+        && !ALIASES.lock().unwrap().contains_key(&r)
+        && drop_undelivered(me, r);
     let Some(target) = take_monitoring(&mut me.lstate.lock(), ref_id) else {
-        return me.has_ports.load(Ordering::Acquire) && demonitor_port(r);
+        // A reply on its way has not ended the monitor yet.
+        return dropped || me.has_ports.load(Ordering::Acquire) && demonitor_port(r);
     };
     forget_watcher(ctx.global, target, ref_id);
     true
@@ -529,7 +537,10 @@ pub(crate) fn send_to_alias(ctx: &mut ProcCtx, alias: u64, msg: u64) {
             None
         };
         p.dirty.store(true, Ordering::Release);
-        p.ingress.push(msg);
+        p.ingress.push(Incoming {
+            message: msg,
+            alias,
+        });
         drop(aliases);
         wake(ctx, pid, p);
         if let Some(target) = target {
@@ -567,11 +578,31 @@ pub extern "C" fn mana_rt_unalias(ctx: *mut ProcCtx, alias: u64) -> u64 {
         return raise_badarg(ctx);
     }
     let mut aliases = ALIASES.lock().unwrap();
-    if aliases.get(&alias).is_some_and(|a| a.pid == ctx.current) {
+    let active = aliases.get(&alias).is_some_and(|a| a.pid == ctx.current);
+    if active {
         aliases.remove(&alias);
-        return known().true_a;
     }
-    known().false_a
+    drop(aliases);
+    // A reply on its way has not ended the alias yet.
+    if drop_undelivered(cur_proc(ctx), alias) || active {
+        known().true_a
+    } else {
+        known().false_a
+    }
+}
+
+/// Drops the messages to an alias that ended before the process looked at its
+/// mailbox, as BEAM does. Returns whether there was one.
+fn drop_undelivered(p: &mut Process, alias: u64) -> bool {
+    let mut dropped = false;
+    while let Some(incoming) = p.ingress.pop() {
+        if incoming.alias == alias {
+            dropped = true;
+        } else {
+            p.private.push_back(incoming.message);
+        }
+    }
+    dropped
 }
 
 /// The elements of a proper list of options.

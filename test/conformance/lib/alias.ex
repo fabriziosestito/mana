@@ -10,6 +10,38 @@ defmodule Conf.Alias do
     modes()
     dead_owner()
     races()
+    undelivered()
+  end
+
+  # The end of an alias drops the messages that the process has not looked at.
+  defp undelivered do
+    a = Process.alias()
+    send(a, 1)
+    send(self(), 2)
+    send(a, 3)
+    IO.inspect({Process.unalias(a), flush()})
+
+    a = Process.alias()
+    send(a, 1)
+    receive(do: (:none -> :ok), after: (0 -> :ok))
+    IO.inspect({Process.unalias(a), flush()})
+
+    a = Process.alias([:reply])
+    send(a, 1)
+    IO.inspect({Process.unalias(a), Process.unalias(a), flush()})
+
+    pid = echo()
+
+    for mode <- [:explicit_unalias, :demonitor, :reply_demonitor] do
+      ref = Process.monitor(pid, alias: mode)
+      send(ref, 1)
+      send(ref, 2)
+      IO.inspect({mode, Process.demonitor(ref, [:info]), flush()})
+      send(ref, 3)
+      IO.inspect({mode, Process.demonitor(ref, [:info]), Process.unalias(ref), flush()})
+    end
+
+    send(pid, :stop)
   end
 
   defp plain do

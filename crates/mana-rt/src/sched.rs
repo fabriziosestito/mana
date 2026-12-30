@@ -52,7 +52,7 @@ pub(crate) struct Process {
     pub(crate) saved_roots: u64,
     pub(crate) saved_exc_class: u64,
     pub(crate) saved_exc_reason: u64,
-    pub(crate) ingress: SegQueue<u64>,
+    pub(crate) ingress: SegQueue<Incoming>,
     pub(crate) private: std::collections::VecDeque<u64>,
     pub(crate) cursor: usize,
     pub(crate) state: Mutex<PState>,
@@ -153,6 +153,13 @@ impl Process {
             queue_reply: Mutex::new(None),
         }
     }
+}
+
+/// A message on its way into the mailbox.
+pub(crate) struct Incoming {
+    pub(crate) message: u64,
+    /// The alias that it was sent to, or 0.
+    pub(crate) alias: u64,
 }
 
 pub(crate) struct Watcher {
