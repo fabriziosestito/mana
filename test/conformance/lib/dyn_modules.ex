@@ -17,6 +17,9 @@ defmodule Conf.DynModules do
       IO.inspect({module, module.to_list(module.store(key, :value, module.new()))})
     end
 
+    # A file system that ignores the case has a file for this name.
+    IO.inspect(Conf.DYNMODULES)
+
     IO.inspect(run({:sofs, :to_external}, [:sofs.set([2, 1])]))
   end
 

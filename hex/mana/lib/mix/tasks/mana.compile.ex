@@ -534,7 +534,7 @@ defmodule Mix.Tasks.Mana.Compile do
       [_ | _] = beam_path ->
         beam = List.to_string(beam_path)
 
-        if beam =~ ~r{/(mix|ex_unit|iex)(-[\d.]+)?/ebin/} do
+        if beam =~ ~r{/(mix|ex_unit|iex)(-[\d.]+)?/ebin/} or not exact_name?(beam) do
           :error
         else
           {:ok, beam}
@@ -549,6 +549,16 @@ defmodule Mix.Tasks.Mana.Compile do
       _ ->
         :error
     end
+  end
+
+  # On a file system that ignores the case, the path for an alias such as
+  # `LowCase` can be the file of the module `Lowcase`.
+  defp exact_name?(beam) do
+    dir = Path.dirname(beam)
+    key = {__MODULE__, :names, dir}
+    names = Process.get(key) || MapSet.new(File.ls!(dir))
+    Process.put(key, names)
+    MapSet.member?(names, Path.basename(beam))
   end
 
   # Builds with other output directories dump the same modules, so the core file
