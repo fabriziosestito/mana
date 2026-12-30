@@ -8,9 +8,9 @@ manallvm compiles Erlang and Elixir programs to native executables. `erlc` and `
 
 The compiler sees the whole program at compile time. There is no code loading and no code server, so `Code.eval_string` does not work. The closed world is what lets the compiler prune unreachable code and compute effects across modules.
 
-A call into a module that is not compiled in becomes an abort at that call site, and the build succeeds. The program exits only if it reaches the call. Library code often names optional modules that a program never calls, so a build error would reject working programs.
+A call into a module that is not compiled in raises `undef` at that call site, and the build succeeds. The runtime also prints a message, because the module can exist on BEAM. Library code often names optional modules that a program never calls, so a build error would reject working programs.
 
-A function that contains a construct manac cannot compile gets the same treatment. manac prints a warning and replaces the function with a stub that aborts with a message.
+A function that contains a construct manac cannot compile gets the same treatment. manac prints a warning and replaces the function with a stub that prints a message and raises `{unsupported, Message}`. So one request that needs the function does not end a server. If the effect analysis has found that a function cannot raise, its callers do not check for an exception, and its stub ends the program.
 
 ## Pipeline
 
@@ -78,7 +78,9 @@ A binary is a boxed object with its bytes inline. A view is an object that holds
 
 The parent is stored as a term, because it moves during collections. No code may keep the data pointer across an allocation. The runtime reads both kinds through `bin_parts`.
 
-Segments must be byte-aligned (`TODO(bitstring)`). A function with another segment ends the program with a message when it runs. So does a segment whose size at run time is not a whole number of bytes.
+Segments must be byte-aligned (`TODO(bitstring)`). A function with another segment is a stub. A segment whose size at run time is not a whole number of bytes raises the same error as a stub.
+
+An append to a binary, `<<Bin/binary, ...>>`, whose result has 256 bytes or more goes into a buffer that is twice as large. The result is a view of the buffer. The next append writes after the used part and copies nothing, so a loop of appends is linear. Two terms can end at the same place in one buffer, also in two processes. The runtime reserves the space with a compare-and-swap on the number of used bytes, and the loser copies. This is the only write into an existing object, and no term covers the bytes that it writes.
 
 ## Processes and schedulers
 

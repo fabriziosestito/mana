@@ -232,19 +232,38 @@ pub extern "C" fn mana_rt_note_badarg(msg: *const u8, len: u64) {
 
 #[no_mangle]
 pub extern "C" fn mana_rt_unsupported(msg: *const u8, len: u64) -> ! {
-    let m = unsafe { std::slice::from_raw_parts(msg, len as usize) };
-    eprintln!(
-        "mana: reached an unsupported construct: {}",
-        String::from_utf8_lossy(m)
-    );
+    report_unsupported(unsafe { std::slice::from_raw_parts(msg, len as usize) });
     std::process::exit(1)
 }
 
-/// TODO(bitstring): a segment of `bits` bits, which is not a whole number of bytes.
+/// `mana_rt_unsupported` for a function whose callers check for an exception.
 #[no_mangle]
-pub extern "C" fn mana_rt_unaligned_segment(bits: u64) -> ! {
-    let message = format!("a binary segment of {bits} bits");
-    mana_rt_unsupported(message.as_ptr(), message.len() as u64)
+pub extern "C" fn mana_rt_raise_unsupported(ctx: *mut ProcCtx, msg: *const u8, len: u64) -> u64 {
+    let msg = unsafe { std::slice::from_raw_parts(msg, len as usize) };
+    raise_unsupported(unsafe { &mut *ctx }, msg)
+}
+
+pub(crate) fn raise_unsupported(ctx: &mut ProcCtx, msg: &[u8]) -> u64 {
+    report_unsupported(msg);
+    let tag = Promoted::immediate(atom_intern(b"unsupported"));
+    let msg = shared_bin(ctx, msg);
+    ctx.exc_class = atom_error();
+    ctx.exc_reason = shared_tuple(ctx, &[tag, msg]).term();
+    EXC_SENTINEL
+}
+
+/// A call of a function that is not in the program.
+#[no_mangle]
+pub extern "C" fn mana_rt_raise_missing(ctx: *mut ProcCtx, msg: *const u8, len: u64) -> u64 {
+    report_unsupported(unsafe { std::slice::from_raw_parts(msg, len as usize) });
+    raise_atom(unsafe { &mut *ctx }, b"undef")
+}
+
+fn report_unsupported(msg: &[u8]) {
+    eprintln!(
+        "mana: reached an unsupported construct: {}",
+        String::from_utf8_lossy(msg)
+    );
 }
 
 /// The number of bytes of a segment that a program builds, as a small integer.
@@ -271,7 +290,7 @@ pub extern "C" fn mana_rt_segment_bytes(
         return raise_badarg(ctx);
     }
     if bits % 8 != 0 {
-        mana_rt_unaligned_segment(bits);
+        return raise_unsupported(ctx, format!("a binary segment of {bits} bits").as_bytes());
     }
     (bits / 8) << 3 | TAG_SMALL
 }

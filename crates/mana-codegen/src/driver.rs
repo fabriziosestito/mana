@@ -417,6 +417,10 @@ pub(crate) fn action_key(
             if gc_set.contains(&(m.name.clone(), fname.clone())) {
                 dep_lines.push(format!("self {}/{} gc", fname.name, fname.arity));
             }
+            // A stub in a function that cannot raise ends the program.
+            if raise_set.contains(&(m.name.clone(), fname.clone())) {
+                dep_lines.push(format!("self {}/{} raise", fname.name, fname.arity));
+            }
             for e in &fun.edges {
                 if let Edge::Remote(tm, tf) = e {
                     if is_native_module(tm) {

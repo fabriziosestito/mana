@@ -17,6 +17,9 @@ pub(crate) fn valid_timeout(args: &[Expr]) -> bool {
 }
 
 pub(crate) fn erlang_may_raise(name: &str, args: &[Expr]) -> bool {
+    if !native_arities("erlang", name).contains(&args.len()) {
+        return true;
+    }
     match (name, args) {
         ("is_function", [_, arity]) => {
             return !matches!(arity, Expr::Lit(Literal::Int(n)) if *n >= 0);
@@ -358,7 +361,9 @@ pub(crate) fn compute_may_raise(
             ))
         })
         .collect();
-    let conds = inject_native_conds(conds, false);
+    let mut conds = inject_native_conds(conds, false);
+    let missing = missing_callees(&conds);
+    conds.extend(missing.iter().map(|f| (f.clone(), (true, Vec::new()))));
     let set = effect_fixpoint(conds);
     let set: GcSet = set
         .into_iter()
@@ -366,11 +371,21 @@ pub(crate) fn compute_may_raise(
         .collect();
     if std::env::var_os("MANA_CHECK_ANALYSIS").is_some() {
         if let Some(mods) = all_asts(units) {
-            let slow = compute_may_raise_slow(&mods, reachable);
+            let slow = compute_may_raise_slow(&mods, reachable, missing);
             check_analysis_equal("may_raise", &set, &slow);
         }
     }
     set
+}
+
+/// The callees that are not in the program. A call of one raises `undef`.
+fn missing_callees(conds: &HashMap<(String, FunName), (bool, Vec<(String, FunName)>)>) -> GcSet {
+    conds
+        .values()
+        .flat_map(|(_, deps)| deps)
+        .filter(|f| !conds.contains_key(f))
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn inject_native_conds(
@@ -575,6 +590,7 @@ pub(crate) fn compute_may_gc_slow(
 pub(crate) fn compute_may_raise_slow(
     mods: &[&Module],
     reachable: &HashSet<(String, FunName)>,
+    missing: GcSet,
 ) -> GcSet {
     let defs: HashMap<(&str, &FunName), &Fun> = mods
         .iter()
@@ -584,7 +600,7 @@ pub(crate) fn compute_may_raise_slow(
                 .map(move |(f, b)| ((m.name.as_str(), f), b))
         })
         .collect();
-    let mut set: GcSet = GcSet::new();
+    let mut set = missing;
     loop {
         let mut changed = false;
         for (m, f) in reachable {

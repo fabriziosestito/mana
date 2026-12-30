@@ -253,8 +253,7 @@ pub extern "C" fn mana_rt_zlib_inflate_init(ctx: *mut ProcCtx, z: u64, window_bi
     };
     let wb = zlib_window_bits(window_bits);
     if wb.abs() > 15 {
-        let msg = b"zlib:inflateInit with WindowBits for gzip";
-        mana_rt_unsupported(msg.as_ptr(), msg.len() as u64);
+        return raise_unsupported(ctx, b"zlib:inflateInit with WindowBits for gzip");
     }
     let mut s = arc.lock().unwrap();
     *s = ZStream::Inflate {

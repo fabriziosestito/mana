@@ -157,25 +157,57 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             None => self.ctx.append_basic_block(f, "entry"),
         };
         self.builder.position_at_end(entry);
+        if self.can_raise(f) {
+            let ctx = f.get_nth_param(0).unwrap().into_pointer_value();
+            let result = self.message_call("mana_rt_raise_unsupported", ctx, msg)?;
+            self.builder.build_return(Some(&result)).map_err(be)?;
+            return Ok(());
+        }
+        self.emit_exit(msg)
+    }
+
+    /// The callers of `f` check for an exception. They do not after a call of a
+    /// function that the analysis has found not to raise.
+    fn can_raise(&self, f: FunctionValue<'ctx>) -> bool {
+        let name = self
+            .fns
+            .borrow()
+            .iter()
+            .find_map(|(name, v)| (*v == f).then(|| name.clone()));
+        name.is_none_or(|name| self.raise_set.contains(&(self.module_name.clone(), name)))
+    }
+
+    fn message_call(
+        &self,
+        symbol: &str,
+        ctx: PointerValue<'ctx>,
+        msg: &str,
+    ) -> CgResult<IntValue<'ctx>> {
         let ptr = self.static_bytes(msg.as_bytes())?;
+        let len = self.i64t.const_int(msg.len() as u64, false);
+        let callee = self.rt_fn(symbol, || {
+            let ptr = BasicMetadataTypeEnum::PointerType(self.ptrt);
+            let int = BasicMetadataTypeEnum::IntType(self.i64t);
+            self.i64t.fn_type(&[ptr, ptr, int], false)
+        });
+        let call = self
+            .builder
+            .build_call(callee, &[ctx.into(), ptr.into(), len.into()], "raise")
+            .map_err(be)?;
+        Ok(call_result(call)?.into_int_value())
+    }
+
+    /// Ends the program with a message.
+    fn emit_exit(&self, msg: &str) -> CgResult<()> {
+        let ptr = self.static_bytes(msg.as_bytes())?;
+        let len = self.i64t.const_int(msg.len() as u64, false);
         let callee = self.rt_fn("mana_rt_unsupported", || {
-            self.ctx.void_type().fn_type(
-                &[
-                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                ],
-                false,
-            )
+            let ptr = BasicMetadataTypeEnum::PointerType(self.ptrt);
+            let int = BasicMetadataTypeEnum::IntType(self.i64t);
+            self.ctx.void_type().fn_type(&[ptr, int], false)
         });
         self.builder
-            .build_call(
-                callee,
-                &[
-                    ptr.into(),
-                    self.i64t.const_int(msg.len() as u64, false).into(),
-                ],
-                "",
-            )
+            .build_call(callee, &[ptr.into(), len.into()], "")
             .map_err(be)?;
         self.builder.build_unreachable().map_err(be)?;
         Ok(())
@@ -195,7 +227,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         arity: usize,
     ) -> CgResult<IntValue<'ctx>> {
         let call = format!("{module}:{name}/{arity}");
-        self.emit_call_abort(f, &format!("call of missing function {call}"))
+        let what = format!("call of missing function {call}");
+        self.emit_abort(f, "mana_rt_raise_missing", &what)
     }
 
     /// A call of a function that is not in the program.
@@ -215,42 +248,38 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     atom => self.atom_term(atom),
                 }
             }
-            _ => self.emit_missing_call_abort(f, module, name, args.len()),
+            _ => {
+                self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+                self.emit_missing_call_abort(f, module, name, args.len())
+            }
         }
     }
 
-    /// Aborts when the call is reached, and lets the rest of the function
+    /// Raises when the code is reached, and lets the rest of the function
     /// compile.
     pub(crate) fn emit_call_abort(
         &self,
         f: FunctionValue<'ctx>,
         what: &str,
     ) -> CgResult<IntValue<'ctx>> {
+        self.emit_abort(f, "mana_rt_raise_unsupported", what)
+    }
+
+    fn emit_abort(
+        &self,
+        f: FunctionValue<'ctx>,
+        symbol: &str,
+        what: &str,
+    ) -> CgResult<IntValue<'ctx>> {
         let msg = format!("{}: {what}", self.module_name);
-        let ptr = self.static_bytes(msg.as_bytes())?;
-        let callee = self.rt_fn("mana_rt_unsupported", || {
-            self.ctx.void_type().fn_type(
-                &[
-                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                ],
-                false,
-            )
-        });
-        self.builder
-            .build_call(
-                callee,
-                &[
-                    ptr.into(),
-                    self.i64t.const_int(msg.len() as u64, false).into(),
-                ],
-                "",
-            )
-            .map_err(be)?;
-        self.builder.build_unreachable().map_err(be)?;
+        if self.can_raise(f) {
+            let result = self.message_call(symbol, self.ctx_val(), &msg)?;
+            return self.check_exc(f, result);
+        }
+        self.emit_exit(&msg)?;
         let dead = self.ctx.append_basic_block(f, "missing.dead");
         self.builder.position_at_end(dead);
-        Ok(self.i64t.const_int(NIL, false))
+        Ok(self.nil())
     }
 
     pub(crate) fn emit_native_override(&self, fname: &FunName) -> CgResult<bool> {

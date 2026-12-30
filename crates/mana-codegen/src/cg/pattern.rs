@@ -839,13 +839,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.branch_test(f, aligned, unaligned)?;
             let cont = self.builder.get_insert_block().unwrap();
             self.builder.position_at_end(unaligned);
-            let callee = self.rt_fn("mana_rt_unaligned_segment", || {
-                let bits = BasicMetadataTypeEnum::IntType(self.i64t);
-                self.ctx.void_type().fn_type(&[bits], false)
-            });
-            self.builder
-                .build_call(callee, &[bits.into()], "")
-                .map_err(be)?;
+            // TODO(bitstring)
+            self.emit_call_abort(f, "a binary segment that is not a whole number of bytes")?;
             self.builder.build_unreachable().map_err(be)?;
             self.builder.position_at_end(cont);
         }

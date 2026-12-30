@@ -80,13 +80,17 @@ defmodule ConformanceTest.Native do
     end
   end
 
-  test "a segment that is not a whole number of bytes ends the program with a message" do
+  test "a segment that is not a whole number of bytes raises an error" do
     app = Conformance.compile("UnalignedSegment.main/0", "mana_unaligned_segment")
 
-    for mode <- ["match", "build"] do
+    for {mode, message} <- [
+          {"match", "Elixir.UnalignedSegment: a binary segment that is not a whole number of bytes"},
+          {"build", "a binary segment of 10 bits"}
+        ] do
       env = [{"SEGMENT_MODE", mode}, {"SEGMENT_BITS", "10"}]
       {output, status} = System.cmd(app, [], env: env, stderr_to_stdout: true)
-      assert output == "mana: reached an unsupported construct: a binary segment of 10 bits\n"
+      assert output =~ "mana: reached an unsupported construct: #{message}\n"
+      assert output =~ "{unsupported,<<\"#{message}\">>}"
       assert status == 1
     end
   end

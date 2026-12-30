@@ -340,7 +340,7 @@ defmodule Mix.Tasks.Mana.Compile do
             true ->
               IO.puts(
                 "mana: #{length(called)} referenced modules are not compiled " <>
-                  "(dead call sites — abort if ever reached; MANA_DEBUG_LOOP=1 lists them)"
+                  "(dead call sites — an error if ever reached; MANA_DEBUG_LOOP=1 lists them)"
               )
           end
 
@@ -416,7 +416,7 @@ defmodule Mix.Tasks.Mana.Compile do
     if hidden != [] do
       IO.puts(
         "mana: #{length(hidden)} functions of OTP and Elixir are stubbed " <>
-          "(abort if ever reached; MANA_DEBUG_LOOP=1 lists them)"
+          "(an error if ever reached; MANA_DEBUG_LOOP=1 lists them)"
       )
     end
   end
