@@ -235,21 +235,24 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })();
         let caller = self.cur_fun.borrow().clone();
         let mut letrec = self.letrec_funs.borrow().clone();
+        // The reason is in no root, so the other arguments must not collect.
+        let mut collects =
+            |arg: &Expr| raise_arg_may_gc(arg, &self.module_name, self.gc_set, &mut letrec);
         let args = match (name, args, caller) {
-            // The reason is in no root, so the arguments must not collect.
-            ("error", [_, args, ..], Some(caller))
-                if !raise_arg_may_gc(args, &self.module_name, self.gc_set, &mut letrec) =>
-            {
-                Some((self.compile_value(f, args, scope), caller))
+            ("error", [_, args, options @ ..], Some(caller)) if !collects(args) => {
+                let options = options.first().filter(|options| !collects(options));
+                let args = self.compile_value(f, args, scope);
+                let options = options.map(|options| self.compile_value(f, options, scope));
+                Some((args, options, caller))
             }
             _ => None,
         };
         self.reason_alloc.set(was);
         let (class, reason) = result?;
-        if let Some((args, caller)) = args {
+        if let Some((args, options, caller)) = args {
             let callee = self.rt_fn("mana_rt_note_error_args", || {
                 let mut params = vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
-                params.resize(6, BasicMetadataTypeEnum::IntType(self.i64t));
+                params.resize(7, BasicMetadataTypeEnum::IntType(self.i64t));
                 self.ctx.void_type().fn_type(&params, false)
             });
             let module = self.atom_term(&self.module_name)?;
@@ -257,8 +260,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let arity = self
                 .i64t
                 .const_int(((caller.arity as u64) << 3) | TAG_SMALL, false);
+            let options = options.unwrap_or_else(|| Ok(self.nil()))?;
             let mut argv: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
-            argv.extend([reason, module, function, args?, arity].map(BasicMetadataValueEnum::from));
+            argv.extend(
+                [reason, module, function, args?, arity, options].map(BasicMetadataValueEnum::from),
+            );
             self.builder.build_call(callee, &argv, "").map_err(be)?;
         }
         self.emit_raise(f, class, reason)

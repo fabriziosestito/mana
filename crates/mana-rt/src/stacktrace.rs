@@ -14,6 +14,8 @@ pub(crate) struct ErrorSite {
     module: u64,
     function: u64,
     args: SiteArgs,
+    /// The option `error_info` of `erlang:error/3`, or `NIL`.
+    info: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -32,10 +34,11 @@ pub(crate) fn note_error_site(ctx: &mut ProcCtx, module: &str, function: &str, a
         module: atom_intern(module.as_bytes()),
         function: atom_intern(function.as_bytes()),
         args: SiteArgs::Terms(terms, args.len()),
+        info: NIL,
     });
 }
 
-/// Notes the call of `erlang:error/2` with `reason` and `args` in a function of
+/// Notes the call of `erlang:error/2,3` with `reason` and `args` in a function of
 /// `arity`. The atom `none` or any other term that is not a list means that there
 /// are no arguments.
 #[no_mangle]
@@ -46,6 +49,7 @@ pub extern "C" fn mana_rt_note_error_args(
     function: u64,
     args: u64,
     arity: u64,
+    options: u64,
 ) {
     let ctx = unsafe { &mut *ctx };
     let is_list = args == NIL || args & TAG_MASK == TAG_CONS;
@@ -55,7 +59,15 @@ pub extern "C" fn mana_rt_note_error_args(
         module,
         function,
         args: SiteArgs::Term(if is_list { args } else { arity }),
+        info: error_info(options).unwrap_or(NIL),
     });
+}
+
+fn error_info(options: u64) -> Option<u64> {
+    let key = atom_intern(b"error_info");
+    list_elems(options)?
+        .into_iter()
+        .find(|&option| matches!(tuple_elems(option), Some(&[k, _]) if k == key))
 }
 
 /// Notes the function of the pending `undef`. OTP finds out from the frame that a
@@ -66,6 +78,7 @@ pub(crate) fn note_undef(ctx: &mut ProcCtx, module: u64, function: u64, args: u6
         module,
         function,
         args: SiteArgs::Term(args),
+        info: NIL,
     });
 }
 
@@ -122,6 +135,13 @@ fn pending_frame(ctx: &mut ProcCtx) -> Option<Promoted> {
         }
     };
     let atom = Promoted::immediate;
-    let frame = [atom(site.module), atom(site.function), args, atom(NIL)];
+    let location = match site.info {
+        NIL => atom(NIL),
+        info => {
+            let info = promote_term(ctx, info);
+            shared_list(ctx, &[info])
+        }
+    };
+    let frame = [atom(site.module), atom(site.function), args, location];
     Some(shared_tuple(ctx, &frame))
 }
