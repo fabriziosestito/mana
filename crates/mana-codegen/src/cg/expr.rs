@@ -440,6 +440,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .map_err(be)?;
                 Ok(self.nil())
             }
+            Expr::PrimOp { name, args } if name == "recv_start" && args.len() == 1 => {
+                let key = self.compile_value(f, &args[0], scope)?;
+                self.builder
+                    .build_call(
+                        self.rt_pt_i64("mana_rt_recv_start"),
+                        &[self.ctx_val().into(), key.into()],
+                        "",
+                    )
+                    .map_err(be)?;
+                Ok(self.nil())
+            }
             Expr::PrimOp { name, args } if name == "recv_next" && args.is_empty() => {
                 self.builder
                     .build_call(

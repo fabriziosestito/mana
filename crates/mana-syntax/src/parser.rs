@@ -1,5 +1,6 @@
 use crate::ast::*;
 use crate::lexer::{tokenize, Tok};
+use crate::receive::start_receive;
 
 pub struct Parser {
     toks: Vec<(Tok, usize)>,
@@ -367,7 +368,7 @@ impl Parser {
                     defs.push(self.parse_def()?);
                 }
                 self.expect(Tok::In)?;
-                let body = self.parse_expr()?;
+                let body = start_receive(&defs, self.parse_expr()?);
                 Ok(Expr::LetRec {
                     defs,
                     body: Box::new(body),

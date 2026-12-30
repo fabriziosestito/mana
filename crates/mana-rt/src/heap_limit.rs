@@ -250,7 +250,7 @@ fn heap_words(ctx: &ProcCtx, limit: HeapLimit) -> usize {
     drain_ingress(p);
     let queue_data = p.origin.message_queue_data.load(Ordering::Relaxed);
     if queue_data != atom_intern(b"off_heap") {
-        found.extend(&p.private);
+        found.extend(p.mailbox.iter());
     }
     let most = match limit.0 & KILL {
         0 => usize::MAX,

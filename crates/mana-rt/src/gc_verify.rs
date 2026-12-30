@@ -95,7 +95,7 @@ fn proc_roots(p: &mut Process, running: bool, out: &mut Vec<u64>) {
     } else {
         unsafe { walk_proc_roots(p, |s| out.push(*s)) };
     }
-    out.extend(p.private.iter().copied());
+    out.extend(p.mailbox.iter().copied());
 }
 
 fn ctx_roots(ctx: &ProcCtx, out: &mut Vec<u64>) {

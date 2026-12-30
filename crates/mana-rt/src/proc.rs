@@ -398,8 +398,16 @@ pub(crate) fn cur_proc(ctx: &ProcCtx) -> &mut Process {
 
 pub(crate) fn drain_ingress(p: &mut Process) {
     while let Some(incoming) = p.ingress.pop() {
-        p.private.push_back(incoming.message);
+        p.mailbox.push(incoming.message);
     }
+}
+
+/// The start of a receive in which every clause needs a message that holds
+/// `key`. The key can be any term.
+#[no_mangle]
+pub extern "C" fn mana_rt_recv_start(ctx: *mut ProcCtx, key: u64) -> u64 {
+    cur_proc(unsafe { &*ctx }).mailbox.start_at(key);
+    NIL
 }
 
 #[no_mangle]
@@ -407,41 +415,34 @@ pub extern "C" fn mana_rt_recv_ready(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &*ctx };
     let p = cur_proc(ctx);
     p.recv_scanning = true;
-    if p.private.len() <= p.cursor {
+    if p.mailbox.current().is_none() {
         drain_ingress(p);
     }
-    (p.private.len() > p.cursor) as u64
+    p.mailbox.current().is_some() as u64
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_recv_peek(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &*ctx };
-    let p = cur_proc(ctx);
-    if p.private.len() > p.cursor {
-        p.private[p.cursor]
-    } else {
-        NIL
-    }
+    cur_proc(ctx).mailbox.current().unwrap_or(NIL)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_recv_next(ctx: *mut ProcCtx) {
     let ctx = unsafe { &*ctx };
-    cur_proc(ctx).cursor += 1;
+    cur_proc(ctx).mailbox.skip_current();
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_recv_remove(ctx: *mut ProcCtx) {
     let ctx = unsafe { &*ctx };
     let p = cur_proc(ctx);
-    let c = p.cursor;
-    p.private.remove(c);
+    p.mailbox.remove_current();
     end_receive(p);
 }
 
-/// The messages that a receive skipped are visible to the next one.
 fn end_receive(p: &mut Process) {
-    p.cursor = 0;
+    p.mailbox.end_receive();
     p.recv_scanning = false;
     p.recv_deadline = None;
 }
@@ -474,7 +475,7 @@ pub extern "C" fn mana_rt_recv_wait(ctx: *mut ProcCtx, timeout: u64) -> u64 {
         drain_ingress(p);
         // A receive without clauses never looks at the mailbox. It must not
         // return for a message.
-        if p.recv_scanning && p.private.len() > p.cursor {
+        if p.recv_scanning && p.mailbox.current().is_some() {
             return 0;
         }
         if deadline.is_some_and(|dl| Instant::now() >= dl) {

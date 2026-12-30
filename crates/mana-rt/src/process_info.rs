@@ -109,7 +109,7 @@ fn nil() -> Promoted {
 fn inspect_queue(ctx: &mut ProcCtx, p: &mut Process, with_messages: bool) -> QueueInfo {
     drain_ingress(p);
     let messages = if with_messages {
-        let messages: Vec<Promoted> = (p.private.iter())
+        let messages: Vec<Promoted> = (p.mailbox.iter())
             .map(|&message| promote_term(ctx, message))
             .collect();
         shared_list(ctx, &messages)
@@ -117,7 +117,7 @@ fn inspect_queue(ctx: &mut ProcCtx, p: &mut Process, with_messages: bool) -> Que
         nil()
     };
     QueueInfo {
-        len: p.private.len(),
+        len: p.mailbox.len(),
         messages,
     }
 }

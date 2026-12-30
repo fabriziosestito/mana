@@ -242,8 +242,15 @@ fn forget_watcher(g: &Global, target: usize, ref_id: u64) {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_make_ref(_ctx: *mut ProcCtx) -> u64 {
-    make_ref_term()
+pub extern "C" fn mana_rt_make_ref(ctx: *mut ProcCtx) -> u64 {
+    new_reference(unsafe { &*ctx })
+}
+
+/// A reference that the current process can wait for.
+fn new_reference(ctx: &ProcCtx) -> u64 {
+    let r = make_ref_term();
+    cur_proc(ctx).mailbox.mark(r);
+    r
 }
 
 #[no_mangle]
@@ -373,7 +380,7 @@ pub(crate) fn monitor_process(
     name: Option<u64>,
     opts: MonitorOpts,
 ) -> u64 {
-    let r = make_ref_term();
+    let r = new_reference(ctx);
     if let Some(mode) = opts.alias {
         add_alias(ctx, r, mode);
     }
@@ -567,7 +574,7 @@ pub extern "C" fn mana_rt_alias(ctx: *mut ProcCtx, opts: u64) -> u64 {
             _ => return raise_badarg(ctx),
         }
     }
-    let r = make_ref_term();
+    let r = new_reference(ctx);
     add_alias(ctx, r, mode);
     r
 }
@@ -600,7 +607,7 @@ fn drop_undelivered(p: &mut Process, alias: u64) -> bool {
         if incoming.alias == alias {
             dropped = true;
         } else {
-            p.private.push_back(incoming.message);
+            p.mailbox.push(incoming.message);
         }
     }
     dropped
@@ -766,7 +773,7 @@ pub(crate) fn demonitor_flush(ctx: &mut ProcCtx, r: u64) {
 }
 
 fn flush_down(p: &mut Process, r: u64) {
-    remove_messages(p, |msg: u64| -> bool {
+    remove_messages(p, Some(r), |msg: u64| -> bool {
         if msg & TAG_MASK != TAG_BOXED || msg == 0 {
             return false;
         }
@@ -776,21 +783,14 @@ fn flush_down(p: &mut Process, r: u64) {
     });
 }
 
-/// Removes the messages for which `gone` holds.
-pub(crate) fn remove_messages(p: &mut Process, mut gone: impl FnMut(u64) -> bool) {
+/// See `Mailbox::remove_all`.
+pub(crate) fn remove_messages(
+    p: &mut Process,
+    reference: Option<u64>,
+    gone: impl FnMut(u64) -> bool,
+) {
     drain_ingress(p);
-    let mut removed_before_cursor = 0;
-    let cursor = p.cursor;
-    let mut i = 0;
-    p.private.retain(|&m| {
-        let keep = !gone(m);
-        if !keep && i < cursor {
-            removed_before_cursor += 1;
-        }
-        i += 1;
-        keep
-    });
-    p.cursor -= removed_before_cursor;
+    p.mailbox.remove_all(reference, gone);
 }
 
 #[no_mangle]
@@ -836,7 +836,7 @@ pub(crate) fn wait_for_message(ctx: &mut ProcCtx) {
     loop {
         let p = cur_proc(ctx);
         drain_ingress(p);
-        if !p.private.is_empty() {
+        if !p.mailbox.is_empty() {
             return;
         }
         park(ctx, None, || true);
@@ -847,7 +847,7 @@ pub(crate) fn wait_for_message(ctx: &mut ProcCtx) {
 /// because the process has no stack to wait on.
 pub(crate) fn end_hibernation(ctx: &mut ProcCtx, pid: usize, p: &mut Process) -> bool {
     drain_ingress(p);
-    if !p.private.is_empty() {
+    if !p.mailbox.is_empty() {
         p.hibernating = false;
         return true;
     }

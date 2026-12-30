@@ -98,8 +98,8 @@ pub(crate) fn await_reply(
         let p = cur_proc(ctx);
         drain_ingress(p);
         let ends = |&m: &u64| tuple_elems(m).is_some_and(|t| is_reply(t) || is_down(t));
-        let answer = p.private.iter().position(ends);
-        if let Some(answer) = answer.and_then(|i| p.private.remove(i)) {
+        let answer = p.mailbox.iter().position(ends);
+        if let Some(answer) = answer.and_then(|i| p.mailbox.remove(i)) {
             let fields = tuple_elems(answer).unwrap_or_default();
             if is_down(fields) {
                 return None;
@@ -115,7 +115,7 @@ pub(crate) fn await_reply(
 fn serve(ctx: &mut ProcCtx) -> u64 {
     loop {
         wait_for_message(ctx);
-        let Some(message) = cur_proc(ctx).private.pop_front() else {
+        let Some(message) = cur_proc(ctx).mailbox.remove(0) else {
             continue;
         };
         let Some(&[tag, from, reply_as, request]) = tuple_elems(message) else {

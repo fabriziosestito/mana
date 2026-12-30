@@ -183,7 +183,7 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
                     });
                 }
                 drain_ingress(p);
-                for m in p.private.iter_mut() {
+                for m in p.mailbox.gc_slots() {
                     *m = forward_minor(ctx, &mut old, *m, &mut worklist);
                 }
             }
@@ -464,7 +464,7 @@ fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
                     });
                 }
                 drain_ingress(p);
-                for m in p.private.iter_mut() {
+                for m in p.mailbox.gc_slots() {
                     *m = forward_major(*m, from, &mut top, &mut worklist, suspects);
                 }
             }

@@ -96,6 +96,8 @@ A function that may collect decrements a reduction counter on entry and yields w
 
 A mailbox has two parts. Senders push into a lock-free ingress queue. The receiver drains that queue into a private list that only the home thread reads. A send to a process on the same scheduler passes the pointer. A send to another scheduler first promotes the message to the old space, so no scheduler holds a pointer into the nursery of another one.
 
+No message that is older than a reference can hold it. So a process that makes a reference with `make_ref/0`, a monitor, or an alias notes how many messages are in its private list. The parser puts `recv_start` before a `receive` in which every clause compares a part of the message with the same variable. If the variable holds such a reference, the receive starts behind the older messages. A process remembers its eight newest references. Without a note, a receive looks at every message.
+
 BEAM keeps the order of the signals between two processes. An exit signal that ends its target sets `pending_kill`, and the home scheduler of the target ends the process at its next yield. Until then the sender must not see the target alive. So `is_process_alive` and `process_info` wait until such a target is out of the process table. A later link or monitor gets the reason `noproc` when the target ends. A wait cannot deadlock, because only the scheduler of the target ends it, and that never depends on another process. A process loses its name and its tables before its links, its monitors, and the waiting processes learn of the end.
 
 A blocking system call must not run on a scheduler thread. A blocked scheduler cannot reach a safepoint, and a major collection waits until every scheduler has reached one.

@@ -1139,7 +1139,7 @@ fn controlling_process(ctx: &mut ProcCtx, idx: usize, pid: usize) -> u64 {
     let (tcp, tcp_closed) = (atom_intern(b"tcp"), atom_intern(b"tcp_closed"));
     let mut moved = Vec::new();
     let mut closed = false;
-    remove_messages(cur_proc(ctx), |msg| {
+    remove_messages(cur_proc(ctx), None, |msg| {
         let ours = match tuple_elems(msg) {
             Some(&[tag, socket, _]) => tag == tcp && sock_resolve(socket) == Some(idx),
             Some(&[tag, socket]) if tag == tcp_closed && sock_resolve(socket) == Some(idx) => {
@@ -1289,7 +1289,7 @@ fn close_and_flush(ctx: &ProcCtx, idx: usize) {
     while CLOSES.load(Ordering::SeqCst) != 0 {
         std::thread::yield_now();
     }
-    remove_messages(cur_proc(ctx), |msg| match tuple_elems(msg) {
+    remove_messages(cur_proc(ctx), None, |msg| match tuple_elems(msg) {
         Some(&[tag, socket]) => {
             tag == atom_intern(b"tcp_closed") && sock_resolve(socket) == Some(idx)
         }

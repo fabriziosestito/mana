@@ -83,8 +83,9 @@
 //!   `blocks.rs` holds the terms that belong to a table and not to a process.
 //! * `signals.rs` holds links, monitors, and exit signals. `proc.rs` holds
 //!   the spawn, send, and receive primops and the name registry.
-//!   `dictionary.rs` holds the process dictionary. `process_info.rs` holds
-//!   what a program can ask about a process, and `group_leader.rs` the I/O server of the runtime.
+//!   `dictionary.rs` holds the process dictionary, and `mailbox.rs` the
+//!   messages of a process. `process_info.rs` holds what a program can ask
+//!   about a process, and `group_leader.rs` the I/O server of the runtime.
 //! * `arith.rs` holds numbers, and `bigint.rs` holds the limb math.
 //!   `compare.rs` holds term order, equality, and the list and tuple BIFs.
 //!   `segment.rs` holds the float and utf segments of a binary.
@@ -146,6 +147,7 @@ mod handles;
 mod heap_limit;
 mod inet_opts;
 mod io;
+mod mailbox;
 mod maps;
 mod match_spec;
 mod native;
@@ -192,6 +194,7 @@ pub(crate) use handles::*;
 pub(crate) use heap_limit::*;
 pub(crate) use inet_opts::*;
 pub(crate) use io::*;
+pub(crate) use mailbox::*;
 pub(crate) use maps::*;
 pub(crate) use match_spec::*;
 pub(crate) use os_signal::*;
