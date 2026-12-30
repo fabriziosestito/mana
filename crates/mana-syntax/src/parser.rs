@@ -352,11 +352,7 @@ impl Parser {
                 let arg = self.parse_expr()?;
                 self.expect(Tok::In)?;
                 let body = self.parse_expr()?;
-                Ok(Expr::Let {
-                    vars,
-                    arg: Box::new(arg),
-                    body: Box::new(body),
-                })
+                Ok(bind(vars, arg, body))
             }
             Tok::Letrec => {
                 self.bump();
@@ -834,6 +830,52 @@ impl Parser {
     }
 }
 
+/// A `receive` or a shared match continuation is a `letrec`, and a function
+/// returns one value. So several values of a `letrec` become one tuple.
+fn bind(vars: Vec<String>, mut arg: Expr, body: Expr) -> Expr {
+    if vars.len() < 2 || !has_letrec_tail(&arg) {
+        return Expr::Let {
+            vars,
+            arg: Box::new(arg),
+            body: Box::new(body),
+        };
+    }
+    values_to_tuple(&mut arg);
+    Expr::Case {
+        arg: Box::new(arg),
+        clauses: vec![Clause {
+            patterns: vec![Pattern::Tuple(vars.into_iter().map(Pattern::Var).collect())],
+            guard: Expr::Lit(Literal::Atom("true".into())),
+            body,
+        }],
+    }
+}
+
+fn has_letrec_tail(e: &Expr) -> bool {
+    match e {
+        Expr::LetRec { .. } => true,
+        Expr::Let { body, .. } | Expr::Do(_, body) => has_letrec_tail(body),
+        Expr::Case { clauses, .. } => clauses.iter().any(|c| has_letrec_tail(&c.body)),
+        _ => false,
+    }
+}
+
+fn values_to_tuple(e: &mut Expr) {
+    match e {
+        Expr::Values(items) => *e = Expr::Tuple(std::mem::take(items)),
+        Expr::Let { body, .. } | Expr::Do(_, body) => values_to_tuple(body),
+        Expr::Case { clauses, .. } => clauses
+            .iter_mut()
+            .for_each(|c| values_to_tuple(&mut c.body)),
+        Expr::LetRec { defs, body } => {
+            defs.iter_mut()
+                .for_each(|(_, fun)| values_to_tuple(&mut fun.body));
+            values_to_tuple(body);
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,6 +906,29 @@ end
                 arity: 1
             }
         );
+    }
+
+    #[test]
+    fn letrec_with_two_values_returns_a_tuple() {
+        let src = r#"
+module 'm' ['f'/0]
+    attributes []
+'f'/0 =
+    fun () ->
+        let <A,B> =
+            letrec 'l'/0 = fun () -> <1,2> in apply 'l'/0()
+        in {B,A}
+end
+"#;
+        let m = parse_module(src).expect("parse");
+        let Expr::Case { arg, clauses } = &m.definitions[0].1.body else {
+            panic!("no case");
+        };
+        let Expr::LetRec { defs, .. } = &**arg else {
+            panic!("no letrec");
+        };
+        assert!(matches!(&defs[0].1.body, Expr::Tuple(items) if items.len() == 2));
+        assert!(matches!(&clauses[0].patterns[..], [Pattern::Tuple(vars)] if vars.len() == 2));
     }
 
     #[test]

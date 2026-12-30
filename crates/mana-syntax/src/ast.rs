@@ -111,6 +111,65 @@ pub enum Expr {
     Do(Box<Expr>, Box<Expr>),
 }
 
+impl Expr {
+    /// Calls `f` on the expressions directly in this one, without those in the
+    /// patterns.
+    pub fn for_each_child<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
+        match self {
+            Expr::Var(_) | Expr::Lit(_) | Expr::FunRef { .. } => {}
+            Expr::Tuple(items) | Expr::Values(items) => items.iter().for_each(f),
+            Expr::Cons(a, b) | Expr::Do(a, b) => {
+                f(a);
+                f(b);
+            }
+            Expr::Fun(fun) => f(&fun.body),
+            Expr::Let { arg, body, .. } => {
+                f(arg);
+                f(body);
+            }
+            Expr::LetRec { defs, body } => {
+                defs.iter().for_each(|(_, fun)| f(&fun.body));
+                f(body);
+            }
+            Expr::Apply { args, .. } | Expr::Call { args, .. } | Expr::PrimOp { args, .. } => {
+                args.iter().for_each(f)
+            }
+            Expr::CallDyn { module, name, args } => {
+                f(module);
+                f(name);
+                args.iter().for_each(f);
+            }
+            Expr::Case { arg, clauses } => {
+                f(arg);
+                for c in clauses {
+                    f(&c.guard);
+                    f(&c.body);
+                }
+            }
+            Expr::Binary(segs) => {
+                for s in segs {
+                    f(&s.value);
+                    s.spec.exprs().into_iter().for_each(&mut *f);
+                }
+            }
+            Expr::Map { pairs, update } => {
+                for (key, _, value) in pairs {
+                    f(key);
+                    f(value);
+                }
+                update.iter().for_each(|u| f(u));
+            }
+            Expr::Try {
+                arg, body, handler, ..
+            } => {
+                f(arg);
+                f(body);
+                f(handler);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplyTarget {
     LocalFun(FunName),
