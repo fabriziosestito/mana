@@ -696,7 +696,7 @@ fn kernel_answer(ctx: &mut ProcCtx, fd: RawFd, opt: &KernelOpt) -> Option<Promot
 /// Copies what an accepted socket does not get from the listener on every
 /// system.
 pub(crate) fn inherit_kernel_opts(listener: RawFd, accepted: RawFd) {
-    for opt in [NODELAY, KEEPALIVE, TOS] {
+    for opt in [NODELAY, KEEPALIVE, TOS, LINGER] {
         let id = opt.id.expect("an option of every system");
         if let Some(value) = get_kernel(listener, id, opt.kind.size()) {
             set_kernel(accepted, id, &value);

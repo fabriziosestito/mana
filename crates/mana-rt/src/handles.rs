@@ -22,6 +22,10 @@ impl<T> Handles<T> {
         handle
     }
 
+    pub(crate) fn contains(&self, handle: usize) -> bool {
+        self.live.contains_key(&handle)
+    }
+
     pub(crate) fn get(&self, handle: usize) -> Option<&T> {
         self.live.get(&handle)
     }

@@ -9,6 +9,8 @@ use std::os::fd::AsRawFd;
 pub(crate) enum SockSource {
     Listener(mio::net::TcpListener),
     Stream(mio::net::TcpStream),
+    /// The connection has ended, and the socket lives until the program closes it.
+    Closed,
 }
 
 impl SockSource {
@@ -16,6 +18,7 @@ impl SockSource {
         match self {
             SockSource::Listener(l) => l.as_raw_fd(),
             SockSource::Stream(s) => s.as_raw_fd(),
+            SockSource::Closed => -1,
         }
     }
 }
@@ -27,6 +30,28 @@ pub(crate) enum ActiveMode {
     Always,
     /// Passive after this many messages.
     Count(u16),
+}
+
+/// What `inet:getstat/1` tells about the messages in one direction.
+#[derive(Default)]
+pub(crate) struct Traffic {
+    pub(crate) octets: u64,
+    pub(crate) count: u64,
+    pub(crate) max: u64,
+    pub(crate) average: f64,
+    pub(crate) deviation: f64,
+}
+
+impl Traffic {
+    /// The formulas of `inet_input_count` in BEAM.
+    pub(crate) fn add(&mut self, len: usize) {
+        self.octets += len as u64;
+        self.count += 1;
+        self.max = self.max.max(len as u64);
+        let (len, count) = (len as f64, self.count as f64);
+        self.average += (len - self.average) / count;
+        self.deviation += (len - self.average - self.deviation) / count;
+    }
 }
 
 pub(crate) struct SockEntry {
@@ -45,14 +70,24 @@ pub(crate) struct SockEntry {
     pub(crate) pumping: bool,
     /// A send in progress. The others wait, so that no two sends mix.
     pub(crate) writer: Option<usize>,
+    /// A `gen_tcp:recv` that waits. A second one is an error.
+    pub(crate) reader: Option<usize>,
+    /// The reason for the next recv or send after the connection has ended. The
+    /// calls after it get `enotconn`.
+    pub(crate) recv_reason: Option<u64>,
+    pub(crate) send_reason: Option<u64>,
+    /// The program has ended its side with `gen_tcp:shutdown/2`.
+    pub(crate) write_shut: bool,
+    /// The owner gets one `tcp_closed` message at most.
+    pub(crate) told_closed: bool,
     pub(crate) opts: SockOpts,
     pub(crate) rbuf: Vec<u8>,
     /// What the kernel has not taken yet. Only the reactor writes it.
     pub(crate) output: VecDeque<u8>,
     /// The error of a write in the reactor, for the next send.
     pub(crate) send_error: Option<std::io::Error>,
-    pub(crate) recv_oct: u64,
-    pub(crate) send_oct: u64,
+    pub(crate) received: Traffic,
+    pub(crate) sent: Traffic,
 }
 
 impl SockEntry {
@@ -65,12 +100,17 @@ impl SockEntry {
             owner,
             pumping: false,
             writer: None,
+            reader: None,
+            recv_reason: None,
+            send_reason: None,
+            write_shut: false,
+            told_closed: false,
             opts,
             rbuf: Vec::new(),
             output: VecDeque::new(),
             send_error: None,
-            recv_oct: 0,
-            send_oct: 0,
+            received: Traffic::default(),
+            sent: Traffic::default(),
         }
     }
 
@@ -80,6 +120,16 @@ impl SockEntry {
         } else {
             &mut self.write_waiters
         }
+    }
+
+    /// Closes the connection and keeps the socket. True if a process waits for
+    /// it: the caller then wakes the schedulers.
+    pub(crate) fn disconnect(&mut self, idx: usize) -> bool {
+        // The drop of the source closes the fd.
+        self.source = SockSource::Closed;
+        self.rbuf.clear();
+        self.output.clear();
+        self.wake_waiters(idx, true) | self.wake_waiters(idx, false)
     }
 
     /// Queues a wake of the waiters. True if there is one.
@@ -132,7 +182,6 @@ impl SockEntry {
         loop {
             match stream.write(data) {
                 Ok(sent) => {
-                    self.send_oct += sent as u64;
                     OUTPUT_BYTES.fetch_add(sent as u64, Ordering::Relaxed);
                     return sent;
                 }
@@ -244,6 +293,7 @@ pub(crate) fn reactor_thread(notifier: Notifier) {
             let res = match &mut entry.source {
                 SockSource::Listener(l) => poll.registry().register(l, mio::Token(idx), interests),
                 SockSource::Stream(s) => poll.registry().register(s, mio::Token(idx), interests),
+                SockSource::Closed => continue,
             };
             let _ = res; // AlreadyExists on a duplicate request is not an error.
         }
