@@ -723,7 +723,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             SegSize::All => Err("internal: seg_bytes on rest segment".into()),
             SegSize::Dyn { size, unit } => {
                 let v = self.compile_value(f, size, scope)?;
-                self.dyn_seg_bytes(f, v, *unit as u64, Some(fail))
+                self.dyn_seg_bytes(f, v, *unit as u64, fail)
             }
         }
     }
@@ -736,12 +736,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         f: FunctionValue<'ctx>,
         size: IntValue<'ctx>,
         unit: u64,
-        fail: Option<BasicBlock<'ctx>>,
+        fail: BasicBlock<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        let check = |ok| match fail {
-            Some(fail) => self.branch_test(f, ok, fail),
-            None => self.guard_badarg(f, ok),
-        };
+        let check = |ok| self.branch_test(f, ok, fail);
         let tag = self.tag_of(size)?;
         let small = self.i64t.const_int(TAG_SMALL, false);
         let is_int = self

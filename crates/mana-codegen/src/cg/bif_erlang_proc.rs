@@ -780,6 +780,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
+            ("yield", 0) => {
+                let ctx = self.ctx_val();
+                self.builder
+                    .build_call(self.rt_p_void("mana_rt_yield"), &[ctx.into()], "")
+                    .map_err(be)?;
+                self.atom_term("true")
+            }
             ("garbage_collect", 0) => self.call_runtime(f, "mana_rt_garbage_collect", &[]),
             ("garbage_collect", 1) => self.atom_term("true"),
             ("localtime_to_universaltime", 1) => {

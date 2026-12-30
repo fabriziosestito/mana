@@ -417,8 +417,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 | SegKind::Int {
                     size: SegSize::Dyn { unit, .. },
                 } => {
-                    let szv = self.rooted_get(&rooted[2 * i + 1])?;
-                    Some(self.dyn_seg_bytes(f, szv, *unit as u64, None)?)
+                    let size = self.rooted_get(&rooted[2 * i + 1])?;
+                    let source = match &spec.kind {
+                        SegKind::Bin { .. } => self.rooted_get(value_of(i))?,
+                        _ => self.nil(),
+                    };
+                    let unit = self.i64t.const_int(*unit as u64, false);
+                    let bytes =
+                        self.call_runtime(f, "mana_rt_segment_bytes", &[size, unit, source])?;
+                    Some(self.untag_int(bytes)?)
                 }
                 SegKind::Utf8 => {
                     let v = self.rooted_get(value_of(i))?;

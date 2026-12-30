@@ -247,6 +247,35 @@ pub extern "C" fn mana_rt_unaligned_segment(bits: u64) -> ! {
     mana_rt_unsupported(message.as_ptr(), message.len() as u64)
 }
 
+/// The number of bytes of a segment that a program builds, as a small integer.
+/// `source` is the binary to copy, or `[]` for an integer. The check of its length
+/// is here, because the allocation of a huge size would end the program.
+#[no_mangle]
+pub extern "C" fn mana_rt_segment_bytes(
+    ctx: *mut ProcCtx,
+    size: u64,
+    unit: u64,
+    source: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let bits = match small_int(size) {
+        Some(size) if size < 0 => return raise_badarg(ctx),
+        Some(size) => (size as u64).checked_mul(unit),
+        None if matches!(bignum_parts(size), Some((false, _))) => None,
+        None => return raise_badarg(ctx),
+    };
+    let Some(bits) = bits.filter(|&bits| bits < 1 << 58) else {
+        return raise_atom(ctx, b"system_limit");
+    };
+    if source != NIL && bin_parts(source).is_none_or(|(_, len)| bits.div_ceil(8) > len as u64) {
+        return raise_badarg(ctx);
+    }
+    if bits % 8 != 0 {
+        mana_rt_unaligned_segment(bits);
+    }
+    (bits / 8) << 3 | TAG_SMALL
+}
+
 pub(crate) fn raise_badarg(ctx: &mut ProcCtx) -> u64 {
     if std::env::var_os("MANA_DEBUG_BADARG").is_some() {
         eprintln!(
