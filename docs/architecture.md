@@ -78,7 +78,11 @@ A binary is a boxed object with its bytes inline. A view is an object that holds
 
 The parent is stored as a term, because it moves during collections. No code may keep the data pointer across an allocation. The runtime reads both kinds through `bin_parts`.
 
-Segments must be byte-aligned (`TODO(bitstring)`). A function with another segment is a stub. A segment whose size at run time is not a whole number of bytes raises the same error as a stub.
+A segment can start at any bit, and an integer segment can have any number of bits. The offsets and the sizes of the segments are in bits, and codegen tracks which offsets are at the start of a byte. In construction, a run of short integers that fills whole bytes goes through a register and becomes one write. In matching, an integer of up to 57 bits at a constant offset is a few loads, unless it covers whole bytes. The runtime reads and writes the other segments.
+
+`erlc` splits a pattern after a variable that is also the size of a later segment, and the second part matches a rest that can end inside a byte. The parser joins the two parts, so no such rest exists.
+
+There is no term for a bitstring, so a result, a rest, or a `binary` segment must be a whole number of bytes (`TODO(bitstring)`). A function that breaks this rule with constant sizes is a stub. A size that breaks it at run time raises the same error as a stub. A `binary` rest that is not a whole number of bytes is no match, as on BEAM.
 
 An append to a binary, `<<Bin/binary, ...>>`, whose result has 256 bytes or more goes into a buffer that is twice as large. The result is a view of the buffer. The next append writes after the used part and copies nothing, so a loop of appends is linear. Two terms can end at the same place in one buffer, also in two processes. The runtime reserves the space with a compare-and-swap on the number of used bytes, and the loser copies. This is the only write into an existing object, and no term covers the bytes that it writes.
 
@@ -258,7 +262,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - Standard input cannot be read.
 - `init:get_argument/1` knows `home`, `progname`, and `root`. `progname` is the name of the binary, and `root` is `/mana`, a directory that does not exist.
 - `inet` supports addresses and `gethostname/0`, but no lookup of a host. There is no `gen_udp`.
-- Pattern matching and construction do not support segments that are not a whole number of bytes (see [Binaries](#binaries)).
+- A bitstring that is not a whole number of bytes is not supported, also not as the rest of a pattern or as an intermediate result (see [Binaries](#binaries)).
 - `crypto` supports hashes, HMAC, and PBKDF2. Another algorithm raises an error that names it.
 - The memory of `atomics`, `counters`, and compiled regular expressions is never freed (`TODO(resources)`). A program compiles each different pattern once.
 - The hooks of `System.at_exit/1` do not run if a signal kills the main process.

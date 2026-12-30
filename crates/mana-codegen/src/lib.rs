@@ -229,7 +229,6 @@ pub(crate) enum CaseVals<'ctx> {
     Slots(Vec<u64>),
 }
 
-/// Sub-byte sizes are TODO(bitstring).
 pub(crate) struct SegSpec {
     pub(crate) little: bool,
     pub(crate) signed: bool,
@@ -243,7 +242,7 @@ pub(crate) enum SegKind {
     Bin {
         size: SegSize,
     },
-    /// `size` is 2, 4 or 8 bytes, or `Dyn` for any other size.
+    /// `size` is 16, 32 or 64 bits, or `Dyn` for any other size.
     Float {
         size: SegSize,
     },
@@ -261,30 +260,64 @@ pub(crate) enum UtfWidth {
 }
 
 pub(crate) enum SegSize {
-    Bytes(u64),
     Bits(u64),
-    All,
-    Dyn { size: Expr, unit: i64 },
+    /// The rest of the binary, in units of so many bits.
+    All {
+        unit: u64,
+    },
+    Dyn {
+        size: Expr,
+        unit: u64,
+    },
 }
 
 impl SegKind {
     pub(crate) fn allocates(&self) -> bool {
         matches!(self, SegKind::Bin { .. })
     }
-    pub(crate) fn dynamic(&self) -> bool {
-        matches!(
-            self,
-            SegKind::Utf { .. }
-                | SegKind::Int {
-                    size: SegSize::Dyn { .. }
-                }
-                | SegKind::Float {
-                    size: SegSize::Dyn { .. }
-                }
-                | SegKind::Bin {
-                    size: SegSize::Dyn { .. } | SegSize::All
-                }
-        )
+    /// None for a size that only the run time knows.
+    pub(crate) fn const_bits(&self) -> Option<u64> {
+        match self.size()? {
+            SegSize::Bits(bits) => Some(*bits),
+            _ => None,
+        }
+    }
+    pub(crate) fn size(&self) -> Option<&SegSize> {
+        match self {
+            SegKind::Int { size } | SegKind::Bin { size } | SegKind::Float { size } => Some(size),
+            SegKind::Utf { .. } => None,
+        }
+    }
+    /// The size and the unit of a segment whose size is an expression.
+    pub(crate) fn dyn_size(&self) -> Option<(&Expr, u64)> {
+        match self.size()? {
+            SegSize::Dyn { size, unit } => Some((size, *unit)),
+            _ => None,
+        }
+    }
+    /// Whether the segment always has a whole number of bytes.
+    fn is_whole(&self) -> bool {
+        match (self, self.size()) {
+            (_, Some(SegSize::Bits(bits))) => bits.is_multiple_of(8),
+            (SegKind::Int { .. }, Some(SegSize::Dyn { unit, .. })) => unit.is_multiple_of(8),
+            _ => true,
+        }
+    }
+}
+
+/// The offset of a segment in its byte, or None if only the run time knows it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct BitPhase(pub(crate) Option<u64>);
+
+impl BitPhase {
+    pub(crate) const START: BitPhase = BitPhase(Some(0));
+
+    pub(crate) fn after(self, kind: &SegKind) -> BitPhase {
+        BitPhase(match (self.0, kind.const_bits()) {
+            (Some(phase), Some(bits)) => Some((phase + bits) % 8),
+            (Some(phase), None) if kind.is_whole() => Some(phase),
+            _ => None,
+        })
     }
 }
 

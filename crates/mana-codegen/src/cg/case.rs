@@ -315,11 +315,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     (
                         Pattern::Lit(l @ (Literal::Int(_) | Literal::Big(_))),
                         SegKind::Int {
-                            size: SegSize::Bytes(n),
+                            size: SegSize::Bits(bits),
                         },
-                    ) if n >= 1 => {
-                        let bytes =
-                            seg_const_bytes(&Expr::Lit(l.clone()), n, spec.little).ok()??;
+                    ) if bits >= 8 && bits % 8 == 0 => {
+                        let bytes = seg_const_bytes(&Expr::Lit(l.clone()), bits / 8, spec.little)
+                            .ok()??;
                         Some(DiscKey::Byte0(bytes[0]))
                     }
                     _ => None,

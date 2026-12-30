@@ -96,7 +96,7 @@ defmodule ConformanceTest.Native do
     for {mode, message} <- [
           {"match",
            "Elixir.UnalignedSegment: a binary segment that is not a whole number of bytes"},
-          {"build", "a binary segment of 10 bits"}
+          {"build", "a binary of 20 bits"}
         ] do
       env = [{"SEGMENT_MODE", mode}, {"SEGMENT_BITS", "10"}]
       {output, status} = System.cmd(app, [], env: env, stderr_to_stdout: true)

@@ -220,34 +220,22 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         } else {
             None
         };
-        let all_const = !specs.iter().any(|s| s.kind.dynamic());
-        let rest = specs
-            .iter()
-            .any(|s| matches!(s.kind, SegKind::Bin { size: SegSize::All }));
-        let const_total_bits: u64 = specs
-            .iter()
-            .map(|s| match s.kind {
-                SegKind::Int {
-                    size: SegSize::Bytes(n),
+        let all_const = specs.iter().all(|s| s.kind.const_bits().is_some());
+        let rest = specs.iter().any(|s| {
+            matches!(
+                s.kind,
+                SegKind::Bin {
+                    size: SegSize::All { .. }
                 }
-                | SegKind::Bin {
-                    size: SegSize::Bytes(n),
-                }
-                | SegKind::Float {
-                    size: SegSize::Bytes(n),
-                } => 8 * n,
-                SegKind::Int {
-                    size: SegSize::Bits(b),
-                } => b,
-                _ => 0,
-            })
-            .sum();
+            )
+        });
+        let const_total_bits: u64 = specs.iter().filter_map(|s| s.kind.const_bits()).sum();
         let at_least = rest || !all_const;
         if !at_least && !const_total_bits.is_multiple_of(8) {
             self.builder.build_unconditional_branch(fail).map_err(be)?;
             let dead = self.ctx.append_basic_block(f, "bm.dead");
+            // The clause still needs its variables.
             self.builder.position_at_end(dead);
-            return Ok(());
         }
         let const_total: u64 = const_total_bits.div_ceil(8);
         let ok = self.kind_test(f, val, |s, header| {
@@ -290,495 +278,303 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })?;
         self.branch_test(f, ok, fail)?;
 
+        // In bits. It never goes past the end of the binary.
         let mut off: IntValue<'ctx> = self.i64t.const_zero();
-        let mut prefix_static = true;
-        let mut static_bits: u64 = 0;
+        // The value of `off`, while all segments have a constant size.
+        let mut static_off = Some(0);
+        let mut phase = BitPhase::START;
         for (spec, seg) in specs.iter().zip(segs) {
-            if prefix_static
-                && !static_bits.is_multiple_of(8)
-                && !matches!(
-                    spec.kind,
-                    SegKind::Int {
-                        size: SegSize::Bits(_)
-                    }
-                )
-            {
-                return Err("TODO(bitstring): byte segment at a sub-byte offset".into());
-            }
             let subject = match slot {
                 Some(s) => self.reload(s)?,
                 None => val,
             };
-            match &spec.kind {
+            let little = self.i64t.const_int(spec.little as u64, false);
+            let (value, bits) = match &spec.kind {
                 SegKind::Int { size } => {
-                    if let SegSize::Bits(s) = size {
-                        if !prefix_static {
-                            return Err(
-                                "TODO(bitstring): sub-byte segment after dynamic prefix".into()
-                            );
+                    let bits = self.seg_bits(f, size, scope, fail)?;
+                    let literal = match (size, seg.value.as_ref()) {
+                        (SegSize::Bits(n), Pattern::Lit(l)) if n % 8 == 0 => {
+                            seg_const_bytes(&Expr::Lit(l.clone()), n / 8, spec.little)?
                         }
-                        let s = *s;
-                        let first = static_bits / 8;
-                        let last = (static_bits + s - 1) / 8;
-                        let base = self.bin_base_addr(f, subject)?;
-                        let bp = self
-                            .builder
-                            .build_int_to_ptr(base, self.ptrt, "bb.p")
-                            .map_err(be)?;
-                        let mut acc = self.i64t.const_zero();
-                        for byte_i in first..=last {
-                            let gep = unsafe {
-                                self.builder
-                                    .build_in_bounds_gep(
-                                        self.ctx.i8_type(),
-                                        bp,
-                                        &[self.i64t.const_int(byte_i, false)],
-                                        "bb.g",
-                                    )
-                                    .map_err(be)?
-                            };
-                            let b = self
-                                .builder
-                                .build_load(self.ctx.i8_type(), gep, "bb.b")
-                                .map_err(be)?
-                                .into_int_value();
-                            let w = self
-                                .builder
-                                .build_int_z_extend(b, self.i64t, "bb.w")
-                                .map_err(be)?;
-                            let shifted = self
-                                .builder
-                                .build_left_shift(acc, self.i64t.const_int(8, false), "bb.sh")
-                                .map_err(be)?;
-                            acc = self.builder.build_or(shifted, w, "bb.acc").map_err(be)?;
-                        }
-                        let span_bits = (last - first + 1) * 8;
-                        let shift = span_bits - (static_bits - first * 8) - s;
-                        let down = self
-                            .builder
-                            .build_right_shift(
-                                acc,
-                                self.i64t.const_int(shift, false),
-                                false,
-                                "bb.dn",
-                            )
-                            .map_err(be)?;
-                        let masked = self
-                            .builder
-                            .build_and(down, self.i64t.const_int((1u64 << s) - 1, false), "bb.msk")
-                            .map_err(be)?;
-                        let v = self.retag_int(masked)?;
-                        self.match_pattern(f, v, &seg.value, scope, fail)?;
-                        static_bits += s;
-                        if static_bits.is_multiple_of(8) {
-                            off = self.i64t.const_int(static_bits / 8, false);
-                        }
-                        continue;
-                    }
-                    let nbytes = self.seg_bytes(f, size, scope, fail)?;
-                    if let (
-                        SegSize::Bytes(n),
-                        Pattern::Lit(l @ (Literal::Int(_) | Literal::Big(_))),
-                    ) = (size, seg.value.as_ref())
-                    {
-                        if let Some(bytes) =
-                            seg_const_bytes(&Expr::Lit(l.clone()), *n, spec.little)?
-                        {
-                            if prefix_static && bytes.len() <= 16 {
-                                let base = self.bin_base_addr(f, subject)?;
-                                let bp = self
-                                    .builder
-                                    .build_int_to_ptr(base, self.ptrt, "bm.p")
-                                    .map_err(be)?;
-                                let mut ok = self.ctx.bool_type().const_all_ones();
-                                for (j, byte) in bytes.iter().enumerate() {
-                                    let idx = self
-                                        .builder
-                                        .build_int_add(
-                                            off,
-                                            self.i64t.const_int(j as u64, false),
-                                            "bm.i",
-                                        )
-                                        .map_err(be)?;
-                                    let gep = unsafe {
-                                        self.builder
-                                            .build_in_bounds_gep(
-                                                self.ctx.i8_type(),
-                                                bp,
-                                                &[idx],
-                                                "bm.g",
-                                            )
-                                            .map_err(be)?
-                                    };
-                                    let b = self
-                                        .builder
-                                        .build_load(self.ctx.i8_type(), gep, "bm.b")
-                                        .map_err(be)?
-                                        .into_int_value();
-                                    let eq = self
-                                        .builder
-                                        .build_int_compare(
-                                            IntPredicate::EQ,
-                                            b,
-                                            self.ctx.i8_type().const_int(*byte as u64, false),
-                                            "bm.eq",
-                                        )
-                                        .map_err(be)?;
-                                    ok = self.builder.build_and(ok, eq, "bm.and").map_err(be)?;
-                                }
-                                self.branch_test(f, ok, fail)?;
-                                off = self
-                                    .builder
-                                    .build_int_add(
-                                        off,
-                                        self.i64t.const_int(bytes.len() as u64, false),
-                                        "boff",
-                                    )
-                                    .map_err(be)?;
-                                static_bits += 8 * bytes.len() as u64;
-                                continue;
+                        _ => None,
+                    };
+                    if let (Some(bytes), BitPhase::START) = (literal, phase) {
+                        self.match_literal_bytes(f, subject, (static_off, off), &bytes, fail)?;
+                        (None, bits)
+                    } else {
+                        let loaded = match (static_off, size) {
+                            (Some(start), SegSize::Bits(n)) => {
+                                self.load_bits(f, subject, spec, start, *n)?
                             }
-                            let ptr = self.static_bytes(&bytes)?;
-                            let call = self
-                                .builder
-                                .build_call(
-                                    self.rt_fn("mana_rt_bin_match_bytes", || {
-                                        self.i64t.fn_type(
-                                            &[
-                                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                                BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                            ],
-                                            false,
-                                        )
-                                    }),
-                                    &[
-                                        subject.into(),
-                                        off.into(),
-                                        ptr.into(),
-                                        self.i64t.const_int(bytes.len() as u64, false).into(),
-                                    ],
-                                    "bmb",
-                                )
-                                .map_err(be)?;
-                            let ok = call_result(call)?.into_int_value();
-                            let ok = self
-                                .builder
-                                .build_int_compare(
-                                    IntPredicate::NE,
-                                    ok,
-                                    self.i64t.const_zero(),
-                                    "bmb.ok",
-                                )
-                                .map_err(be)?;
-                            self.branch_test(f, ok, fail)?;
-                            off = self
-                                .builder
-                                .build_int_add(
-                                    off,
-                                    self.i64t.const_int(bytes.len() as u64, false),
-                                    "boff",
-                                )
-                                .map_err(be)?;
-                            static_bits += 8 * bytes.len() as u64;
-                            continue;
-                        }
-                    }
-                    if prefix_static && matches!(size, SegSize::Bytes(1)) && !spec.signed {
-                        let base = self.bin_base_addr(f, subject)?;
-                        let bp = self
-                            .builder
-                            .build_int_to_ptr(base, self.ptrt, "br.p")
-                            .map_err(be)?;
-                        let gep = unsafe {
-                            self.builder
-                                .build_in_bounds_gep(self.ctx.i8_type(), bp, &[off], "br.g")
-                                .map_err(be)?
+                            _ => None,
                         };
-                        let b = self
-                            .builder
-                            .build_load(self.ctx.i8_type(), gep, "br.b")
-                            .map_err(be)?
-                            .into_int_value();
-                        let w = self
-                            .builder
-                            .build_int_z_extend(b, self.i64t, "br.w")
-                            .map_err(be)?;
-                        let v = self.retag_int(w)?;
-                        self.match_pattern(f, v, &seg.value, scope, fail)?;
-                        off = self
-                            .builder
-                            .build_int_add(off, self.i64t.const_int(1, false), "boff")
-                            .map_err(be)?;
-                        static_bits += 8;
-                        continue;
+                        let v = match loaded {
+                            Some(v) => v,
+                            None => {
+                                let flags = (spec.little as u64) | ((spec.signed as u64) << 1);
+                                let flags = self.i64t.const_int(flags, false);
+                                let args = [subject, off, bits, flags];
+                                let v = self.call_ctx("mana_rt_bin_read_int", &args)?;
+                                if !all_const {
+                                    self.branch_value(f, v, fail)?;
+                                }
+                                v
+                            }
+                        };
+                        (Some(v), bits)
                     }
-                    let flags = (spec.little as u64) | ((spec.signed as u64) << 1);
-                    let call = self
-                        .builder
-                        .build_call(
-                            self.rt_fn("mana_rt_bin_read_int", || {
-                                self.i64t.fn_type(
-                                    &[
-                                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                    ],
-                                    false,
-                                )
-                            }),
-                            &[
-                                self.ctx_val().into(),
-                                subject.into(),
-                                off.into(),
-                                nbytes.into(),
-                                self.i64t.const_int(flags, false).into(),
-                            ],
-                            "bri",
-                        )
-                        .map_err(be)?;
-                    let v = call_result(call)?.into_int_value();
-                    if !all_const {
-                        let ok = self
-                            .builder
-                            .build_int_compare(IntPredicate::NE, v, self.sentinel(), "bri.ok")
-                            .map_err(be)?;
-                        self.branch_test(f, ok, fail)?;
+                }
+                SegKind::Bin {
+                    size: SegSize::All { unit },
+                } => {
+                    let left = self.bits_after(subject, off)?;
+                    if phase != BitPhase::START || unit % 8 != 0 || *unit > 8 {
+                        self.check_rest(f, left, phase, *unit, fail)?;
                     }
-                    self.match_pattern(f, v, &seg.value, scope, fail)?;
-                    off = self
-                        .builder
-                        .build_int_add(off, nbytes, "boff")
-                        .map_err(be)?;
+                    let v = match static_off {
+                        Some(start) if start % 8 == 0 => {
+                            self.view_rest(f, slot.unwrap(), start / 8)?
+                        }
+                        _ => {
+                            let v = self.call_ctx("mana_rt_bin_segment", &[subject, off, left])?;
+                            self.branch_value(f, v, fail)?;
+                            v
+                        }
+                    };
+                    (Some(v), left)
                 }
                 SegKind::Bin { size } => {
-                    if matches!(size, SegSize::All) && prefix_static && slot.is_some() {
-                        let vp = self.alloc_words(3)?;
-                        let subject = self.reload(slot.unwrap())?;
-                        let sp = self
+                    let bits = self.seg_bits(f, size, scope, fail)?;
+                    if matches!(size, SegSize::Dyn { unit, .. } if unit % 8 != 0) {
+                        let left = self.bits_after(subject, off)?;
+                        let fits = self
                             .builder
-                            .build_int_to_ptr(subject, self.ptrt, "brv.p")
+                            .build_int_compare(IntPredicate::ULE, bits, left, "brs.fits")
                             .map_err(be)?;
-                        let header = self
-                            .builder
-                            .build_load(self.i64t, sp, "brv.h")
-                            .map_err(be)?
-                            .into_int_value();
-                        let total = self
-                            .builder
-                            .build_right_shift(
-                                header,
-                                self.i64t.const_int(8, false),
-                                false,
-                                "brv.tot",
-                            )
-                            .map_err(be)?;
-                        let len = self
-                            .builder
-                            .build_int_sub(total, off, "brv.len")
-                            .map_err(be)?;
-                        let (parent, poff) = self.bin_parent_off(f, subject)?;
-                        let abs = self
-                            .builder
-                            .build_int_add(poff, off, "brv.abs")
-                            .map_err(be)?;
-                        let hdr = self
-                            .builder
-                            .build_or(
-                                self.builder
-                                    .build_left_shift(len, self.i64t.const_int(8, false), "brv.l8")
-                                    .map_err(be)?,
-                                self.i64t.const_int(KIND_SUBBIN, false),
-                                "brv.hdr",
-                            )
-                            .map_err(be)?;
-                        self.store_word(vp, 0, hdr)?;
-                        self.store_word(vp, 1, parent)?;
-                        self.store_word(vp, 2, abs)?;
-                        let v = self
-                            .builder
-                            .build_ptr_to_int(vp, self.i64t, "brv")
-                            .map_err(be)?;
-                        self.match_pattern(f, v, &seg.value, scope, fail)?;
-                        continue;
+                        self.branch_test(f, fits, fail)?;
+                        self.check_whole(f, bits)?;
                     }
-                    let len: IntValue<'ctx> = match size {
-                        SegSize::All => self.i64t.const_int(WHOLE_BINARY, false),
-                        _ => self.seg_bytes(f, size, scope, fail)?,
-                    };
-                    let call = self
-                        .builder
-                        .build_call(
-                            self.rt_fn("mana_rt_bin_slice", || {
-                                self.i64t.fn_type(
-                                    &[
-                                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                    ],
-                                    false,
-                                )
-                            }),
-                            &[
-                                self.ctx_val().into(),
-                                subject.into(),
-                                off.into(),
-                                len.into(),
-                            ],
-                            "brs",
-                        )
-                        .map_err(be)?;
-                    let v = call_result(call)?.into_int_value();
-                    let ok = self
-                        .builder
-                        .build_int_compare(IntPredicate::NE, v, self.sentinel(), "brs.ok")
-                        .map_err(be)?;
-                    self.branch_test(f, ok, fail)?;
-                    self.match_pattern(f, v, &seg.value, scope, fail)?;
-                    if !matches!(size, SegSize::All) {
-                        off = self.builder.build_int_add(off, len, "boff").map_err(be)?;
-                    }
+                    let v = self.call_ctx("mana_rt_bin_segment", &[subject, off, bits])?;
+                    self.branch_value(f, v, fail)?;
+                    (Some(v), bits)
                 }
                 SegKind::Float { size } => {
-                    let nbytes = match size {
+                    let bits = match size {
                         SegSize::Dyn { size, unit } => {
                             let size = self.compile_value(f, size, scope)?;
-                            let unit = self.i64t.const_int(*unit as u64, false);
-                            let call = self
-                                .builder
-                                .build_call(
-                                    self.rt_tt_i64("mana_rt_float_segment_match"),
-                                    &[size.into(), unit.into()],
-                                    "brf.n",
-                                )
-                                .map_err(be)?;
-                            let nbytes = call_result(call)?.into_int_value();
-                            let ok = self
-                                .builder
-                                .build_int_compare(
-                                    IntPredicate::SGE,
-                                    nbytes,
-                                    self.i64t.const_zero(),
-                                    "brf.nok",
-                                )
-                                .map_err(be)?;
-                            self.branch_test(f, ok, fail)?;
-                            nbytes
+                            let unit = self.i64t.const_int(*unit, false);
+                            let bits =
+                                self.call_leaf("mana_rt_float_segment_match", &[size, unit])?;
+                            self.branch_not_negative(f, bits, fail)?;
+                            bits
                         }
-                        _ => self.seg_bytes(f, size, scope, fail)?,
+                        _ => self.seg_bits(f, size, scope, fail)?,
                     };
-                    let little = self.i64t.const_int(spec.little as u64, false);
-                    let callee = self.rt_fn("mana_rt_bin_read_float", || self.c_fn_type(4));
-                    let ctx = self.ctx_val();
-                    let call = self
-                        .builder
-                        .build_call(
-                            callee,
-                            &[
-                                ctx.into(),
-                                subject.into(),
-                                off.into(),
-                                nbytes.into(),
-                                little.into(),
-                            ],
-                            "brf",
-                        )
-                        .map_err(be)?;
-                    let v = call_result(call)?.into_int_value();
-                    let ok = self
-                        .builder
-                        .build_int_compare(IntPredicate::NE, v, self.sentinel(), "brf.ok")
-                        .map_err(be)?;
-                    self.branch_test(f, ok, fail)?;
-                    self.match_pattern(f, v, &seg.value, scope, fail)?;
-                    off = self
-                        .builder
-                        .build_int_add(off, nbytes, "boff")
-                        .map_err(be)?;
+                    let args = [subject, off, bits, little];
+                    let v = self.call_ctx("mana_rt_bin_read_float", &args)?;
+                    self.branch_value(f, v, fail)?;
+                    (Some(v), bits)
                 }
                 SegKind::Utf { width } => {
                     let width = self.i64t.const_int(*width as u64, false);
-                    let little = self.i64t.const_int(spec.little as u64, false);
-                    let call = self
-                        .builder
-                        .build_call(
-                            self.rt_fn("mana_rt_bin_read_utf", || {
-                                self.i64t
-                                    .fn_type(&[BasicMetadataTypeEnum::IntType(self.i64t); 4], false)
-                            }),
-                            &[subject.into(), off.into(), width.into(), little.into()],
-                            "bru",
-                        )
-                        .map_err(be)?;
-                    let raw = call_result(call)?.into_int_value();
-                    let ok = self
-                        .builder
-                        .build_int_compare(IntPredicate::SGE, raw, self.i64t.const_zero(), "bru.ok")
-                        .map_err(be)?;
-                    self.branch_test(f, ok, fail)?;
+                    let raw =
+                        self.call_leaf("mana_rt_bin_read_utf", &[subject, off, width, little])?;
+                    self.branch_not_negative(f, raw, fail)?;
                     let cp = self
                         .builder
                         .build_and(raw, self.i64t.const_int(0xffff_ffff, false), "bru.cp")
                         .map_err(be)?;
-                    let cpt = self.retag_int(cp)?;
-                    self.match_pattern(f, cpt, &seg.value, scope, fail)?;
-                    let width = self
+                    let bits = self
                         .builder
                         .build_right_shift(raw, self.i64t.const_int(32, false), false, "bru.w")
                         .map_err(be)?;
-                    off = self.builder.build_int_add(off, width, "boff").map_err(be)?;
+                    (Some(self.retag_int(cp)?), bits)
                 }
+            };
+            if let Some(v) = value {
+                self.match_pattern(f, v, &seg.value, scope, fail)?;
             }
-            match &spec.kind {
-                SegKind::Int {
-                    size: SegSize::Bytes(n),
-                }
-                | SegKind::Bin {
-                    size: SegSize::Bytes(n),
-                }
-                | SegKind::Float {
-                    size: SegSize::Bytes(n),
-                } => static_bits += 8 * n,
-                _ => prefix_static = false,
-            }
+            off = self.builder.build_int_add(off, bits, "boff").map_err(be)?;
+            static_off = static_off
+                .zip(spec.kind.const_bits())
+                .map(|(start, bits)| start + bits);
+            phase = phase.after(&spec.kind);
         }
         if !rest && !all_const {
             let subject = match slot {
                 Some(s) => self.reload(s)?,
                 None => val,
             };
-            let call = self
-                .builder
-                .build_call(
-                    self.rt_fn("mana_rt_bin_len_check", || {
-                        self.i64t.fn_type(
-                            &[
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                            ],
-                            false,
-                        )
-                    }),
-                    &[subject.into(), off.into(), self.i64t.const_zero().into()],
-                    "blen.end",
-                )
-                .map_err(be)?;
-            let ok = call_result(call)?.into_int_value();
+            let left = self.bits_after(subject, off)?;
             let ok = self
                 .builder
-                .build_int_compare(IntPredicate::NE, ok, self.i64t.const_zero(), "blen.end.ok")
+                .build_int_compare(IntPredicate::EQ, left, self.i64t.const_zero(), "blen.end")
                 .map_err(be)?;
             self.branch_test(f, ok, fail)?;
         }
         Ok(())
     }
 
-    pub(crate) fn seg_bytes(
+    /// The bits of `subject` from `off` to the end.
+    fn bits_after(&self, subject: IntValue<'ctx>, off: IntValue<'ctx>) -> CgResult<IntValue<'ctx>> {
+        let p = self
+            .builder
+            .build_int_to_ptr(subject, self.ptrt, "blen.p")
+            .map_err(be)?;
+        let header = self
+            .builder
+            .build_load(self.i64t, p, "blen.h")
+            .map_err(be)?
+            .into_int_value();
+        let bytes = self
+            .builder
+            .build_right_shift(header, self.i64t.const_int(8, false), false, "blen.bytes")
+            .map_err(be)?;
+        let bits = self
+            .builder
+            .build_left_shift(bytes, self.i64t.const_int(3, false), "blen.bits")
+            .map_err(be)?;
+        self.builder
+            .build_int_sub(bits, off, "blen.left")
+            .map_err(be)
+    }
+
+    /// The view of `subject` from the byte `start`. The match has already
+    /// checked that the binary is long enough.
+    fn view_rest(&self, f: FunctionValue<'ctx>, slot: u64, start: u64) -> CgResult<IntValue<'ctx>> {
+        let vp = self.alloc_words(3)?;
+        let subject = self.reload(slot)?;
+        let bits = self.bits_after(subject, self.i64t.const_int(8 * start, false))?;
+        // The length is in bytes and starts at bit 8 of the header.
+        let len = self
+            .builder
+            .build_left_shift(bits, self.i64t.const_int(5, false), "brv.l8")
+            .map_err(be)?;
+        let hdr = self
+            .builder
+            .build_or(len, self.i64t.const_int(KIND_SUBBIN, false), "brv.hdr")
+            .map_err(be)?;
+        let (parent, poff) = self.bin_parent_off(f, subject)?;
+        let abs = self
+            .builder
+            .build_int_add(poff, self.i64t.const_int(start, false), "brv.abs")
+            .map_err(be)?;
+        self.store_word(vp, 0, hdr)?;
+        self.store_word(vp, 1, parent)?;
+        self.store_word(vp, 2, abs)?;
+        self.builder
+            .build_ptr_to_int(vp, self.i64t, "brv")
+            .map_err(be)
+    }
+
+    /// The byte at `index` as a word.
+    fn load_byte(&self, base: PointerValue<'ctx>, index: u64) -> CgResult<IntValue<'ctx>> {
+        let gep = unsafe {
+            self.builder
+                .build_in_bounds_gep(
+                    self.ctx.i8_type(),
+                    base,
+                    &[self.i64t.const_int(index, false)],
+                    "bb.g",
+                )
+                .map_err(be)?
+        };
+        let b = self
+            .builder
+            .build_load(self.ctx.i8_type(), gep, "bb.b")
+            .map_err(be)?
+            .into_int_value();
+        self.builder
+            .build_int_z_extend(b, self.i64t, "bb.w")
+            .map_err(be)
+    }
+
+    /// The integer of `bits` bits at the bit `start`, or None if the runtime must
+    /// read it. The match has already checked that the binary is long enough.
+    fn load_bits(
+        &self,
+        f: FunctionValue<'ctx>,
+        subject: IntValue<'ctx>,
+        spec: &SegSpec,
+        start: u64,
+        bits: u64,
+    ) -> CgResult<Option<IntValue<'ctx>>> {
+        let whole = start.is_multiple_of(8) && bits.is_multiple_of(8);
+        if bits == 0 || bits > MAX_RUN_BITS || spec.signed || (bits > 8 && (spec.little || whole)) {
+            return Ok(None);
+        }
+        let base = self.bin_base_addr(f, subject)?;
+        let base = self
+            .builder
+            .build_int_to_ptr(base, self.ptrt, "bb.p")
+            .map_err(be)?;
+        let first = start / 8;
+        let last = (start + bits - 1) / 8;
+        let mut acc = self.i64t.const_zero();
+        for index in first..=last {
+            let byte = self.load_byte(base, index)?;
+            let high = self
+                .builder
+                .build_left_shift(acc, self.i64t.const_int(8, false), "bb.sh")
+                .map_err(be)?;
+            acc = self.builder.build_or(high, byte, "bb.acc").map_err(be)?;
+        }
+        let shift = 8 * (last + 1) - start - bits;
+        let down = self
+            .builder
+            .build_right_shift(acc, self.i64t.const_int(shift, false), false, "bb.dn")
+            .map_err(be)?;
+        let v = self
+            .builder
+            .build_and(down, self.i64t.const_int((1 << bits) - 1, false), "bb.msk")
+            .map_err(be)?;
+        self.retag_int(v).map(Some)
+    }
+
+    /// Goes to `fail` if the bytes at `off`, at the start of a byte, are not `bytes`.
+    fn match_literal_bytes(
+        &self,
+        f: FunctionValue<'ctx>,
+        subject: IntValue<'ctx>,
+        (static_off, off): (Option<u64>, IntValue<'ctx>),
+        bytes: &[u8],
+        fail: BasicBlock<'ctx>,
+    ) -> CgResult<()> {
+        let ok = match static_off {
+            Some(start) if bytes.len() <= 16 => {
+                let base = self.bin_base_addr(f, subject)?;
+                let base = self
+                    .builder
+                    .build_int_to_ptr(base, self.ptrt, "bm.p")
+                    .map_err(be)?;
+                let mut ok = self.ctx.bool_type().const_all_ones();
+                for (index, byte) in (start / 8..).zip(bytes) {
+                    let got = self.load_byte(base, index)?;
+                    let want = self.i64t.const_int(*byte as u64, false);
+                    let eq = self
+                        .builder
+                        .build_int_compare(IntPredicate::EQ, got, want, "bm.eq")
+                        .map_err(be)?;
+                    ok = self.builder.build_and(ok, eq, "bm.and").map_err(be)?;
+                }
+                ok
+            }
+            _ => {
+                let ptr = self
+                    .builder
+                    .build_ptr_to_int(self.static_bytes(bytes)?, self.i64t, "bmb.p")
+                    .map_err(be)?;
+                let len = self.i64t.const_int(bytes.len() as u64, false);
+                let ok = self.call_leaf("mana_rt_bin_match_bytes", &[subject, off, ptr, len])?;
+                self.builder
+                    .build_int_compare(IntPredicate::NE, ok, self.i64t.const_zero(), "bmb.ok")
+                    .map_err(be)?
+            }
+        };
+        self.branch_test(f, ok, fail)
+    }
+
+    fn seg_bits(
         &self,
         f: FunctionValue<'ctx>,
         size: &SegSize,
@@ -786,20 +582,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         fail: BasicBlock<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
         match size {
-            SegSize::Bytes(n) => Ok(self.i64t.const_int(*n, false)),
-            SegSize::Bits(_) => Err("internal: seg_bytes on sub-byte segment".into()),
-            SegSize::All => Err("internal: seg_bytes on rest segment".into()),
+            SegSize::Bits(bits) => Ok(self.i64t.const_int(*bits, false)),
+            SegSize::All { .. } => Err("internal: seg_bits on rest segment".into()),
             SegSize::Dyn { size, unit } => {
                 let v = self.compile_value(f, size, scope)?;
-                self.dyn_seg_bytes(f, v, *unit as u64, fail)
+                self.dyn_seg_bits(f, v, *unit, fail)
             }
         }
     }
 
-    /// The bytes of a segment of `size` units. A size that is not valid goes to
-    /// `fail`, or raises badarg without it. A size that is not a whole number of
-    /// bytes is valid on BEAM, so it ends the program with a message.
-    pub(crate) fn dyn_seg_bytes(
+    /// The bits of a segment of `size` units. A size that is not valid goes to
+    /// `fail`.
+    fn dyn_seg_bits(
         &self,
         f: FunctionValue<'ctx>,
         size: IntValue<'ctx>,
@@ -815,10 +609,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(be)?;
         check(is_int)?;
         let raw = self.untag_int(size)?;
-        let bits = self
-            .builder
-            .build_int_mul(raw, self.i64t.const_int(unit, false), "sz.bits")
-            .map_err(be)?;
         // Unsigned, so that it also excludes a negative size.
         let most = self.i64t.const_int((1 << 60) / unit.max(1), false);
         let in_range = self
@@ -826,27 +616,85 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .build_int_compare(IntPredicate::ULE, raw, most, "sz.range")
             .map_err(be)?;
         check(in_range)?;
-        if unit % 8 != 0 {
-            let low = self
-                .builder
-                .build_and(bits, self.i64t.const_int(7, false), "sz.low")
-                .map_err(be)?;
-            let aligned = self
-                .builder
-                .build_int_compare(IntPredicate::EQ, low, self.i64t.const_zero(), "sz.al")
-                .map_err(be)?;
-            let unaligned = self.ctx.append_basic_block(f, "sz.unaligned");
-            self.branch_test(f, aligned, unaligned)?;
-            let cont = self.builder.get_insert_block().unwrap();
-            self.builder.position_at_end(unaligned);
-            // TODO(bitstring)
-            self.emit_call_abort(f, "a binary segment that is not a whole number of bytes")?;
-            self.builder.build_unreachable().map_err(be)?;
-            self.builder.position_at_end(cont);
-        }
         self.builder
-            .build_right_shift(bits, self.i64t.const_int(3, false), false, "sz.bytes")
+            .build_int_mul(raw, self.i64t.const_int(unit, false), "sz.bits")
             .map_err(be)
+    }
+
+    /// Goes to `fail` if the rest of `left` bits is not a multiple of `unit`.
+    fn check_rest(
+        &self,
+        f: FunctionValue<'ctx>,
+        left: IntValue<'ctx>,
+        phase: BitPhase,
+        unit: u64,
+        fail: BasicBlock<'ctx>,
+    ) -> CgResult<()> {
+        if unit % 8 != 0 && !matches!(phase.0, None | Some(0)) {
+            return Err("TODO(bitstring): byte segment at a sub-byte offset".into());
+        }
+        let over = self
+            .builder
+            .build_int_unsigned_rem(left, self.i64t.const_int(unit.max(1), false), "rest.over")
+            .map_err(be)?;
+        let ok = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, over, self.i64t.const_zero(), "rest.ok")
+            .map_err(be)?;
+        self.branch_test(f, ok, fail)?;
+        if unit % 8 != 0 && phase != BitPhase::START {
+            self.check_whole(f, left)?;
+        }
+        Ok(())
+    }
+
+    /// Raises an error for a part of a binary that BEAM represents, and this
+    /// runtime does not.
+    fn check_whole(&self, f: FunctionValue<'ctx>, bits: IntValue<'ctx>) -> CgResult<()> {
+        let low = self
+            .builder
+            .build_and(bits, self.i64t.const_int(7, false), "sz.low")
+            .map_err(be)?;
+        let whole = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, low, self.i64t.const_zero(), "sz.whole")
+            .map_err(be)?;
+        let unaligned = self.ctx.append_basic_block(f, "sz.unaligned");
+        self.branch_test(f, whole, unaligned)?;
+        let cont = self.builder.get_insert_block().unwrap();
+        self.builder.position_at_end(unaligned);
+        // TODO(bitstring)
+        self.emit_call_abort(f, "a binary segment that is not a whole number of bytes")?;
+        self.builder.build_unreachable().map_err(be)?;
+        self.builder.position_at_end(cont);
+        Ok(())
+    }
+
+    /// Goes to `fail` if the runtime returned the sentinel instead of a term.
+    fn branch_value(
+        &self,
+        f: FunctionValue<'ctx>,
+        v: IntValue<'ctx>,
+        fail: BasicBlock<'ctx>,
+    ) -> CgResult<()> {
+        let ok = self
+            .builder
+            .build_int_compare(IntPredicate::NE, v, self.sentinel(), "seg.ok")
+            .map_err(be)?;
+        self.branch_test(f, ok, fail)
+    }
+
+    fn branch_not_negative(
+        &self,
+        f: FunctionValue<'ctx>,
+        v: IntValue<'ctx>,
+        fail: BasicBlock<'ctx>,
+    ) -> CgResult<()> {
+        let ok = self
+            .builder
+            .build_int_compare(IntPredicate::SGE, v, self.i64t.const_zero(), "seg.nn")
+            .map_err(be)?;
+        self.branch_test(f, ok, fail)
     }
 
     pub(crate) fn branch_test(

@@ -270,11 +270,12 @@ fn report_unsupported(msg: &[u8]) {
     );
 }
 
-/// The number of bytes of a segment that a program builds, as a small integer.
+/// The number of bits of a segment that a program builds, as a small integer.
 /// `source` is the binary to copy, or 0 for an integer. The check of its length
-/// is here, because the allocation of a huge size would end the program.
+/// is here, because the allocation of a huge size would end the program. A part of
+/// a binary must be a whole number of bytes.
 #[no_mangle]
-pub extern "C" fn mana_rt_segment_bytes(
+pub extern "C" fn mana_rt_segment_bits(
     ctx: *mut ProcCtx,
     size: u64,
     unit: u64,
@@ -294,10 +295,11 @@ pub extern "C" fn mana_rt_segment_bytes(
     if source != 0 && bin_parts(source).is_none_or(|(_, len)| bits.div_ceil(8) > len as u64) {
         return raise_badarg(ctx);
     }
-    if bits % 8 != 0 {
+    if source != 0 && bits % 8 != 0 {
+        // TODO(bitstring)
         return raise_unsupported(ctx, format!("a binary segment of {bits} bits").as_bytes());
     }
-    (bits / 8) << 3 | TAG_SMALL
+    bits << 3 | TAG_SMALL
 }
 
 pub(crate) fn raise_badarg(ctx: &mut ProcCtx) -> u64 {

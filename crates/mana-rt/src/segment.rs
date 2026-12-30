@@ -2,31 +2,31 @@
 
 use super::*;
 
-/// The bytes of a segment from `off` to the end of the binary.
-fn bytes_from<'a>(bin: u64, off: u64) -> Option<&'a [u8]> {
-    // Nothing allocates while the slice is live.
-    unsafe { bin_bytes_unguarded(bin) }.get(off as usize..)
-}
+/// The most bytes of a code point.
+const CODE_POINT_BYTES: usize = 4;
 
-/// The place of a segment in a binary that no other code has seen yet.
-unsafe fn segment_mut<'a>(bin: u64, off: u64, nbytes: usize) -> &'a mut [u8] {
-    let (p, _) = bin_parts(bin).expect("the binary under construction");
-    unsafe { std::slice::from_raw_parts_mut((p as *mut u8).add(off as usize), nbytes) }
+/// Writes `bytes` at the bit `off` of a binary under construction.
+fn write_segment(bin: u64, off: u64, bytes: &[u8]) {
+    mana_rt_bin_write_bytes(bin, off, bytes.as_ptr(), bytes.len() as u64);
 }
 
 fn code_point(t: u64) -> Option<char> {
     char::from_u32(u32::try_from(small_int(t)?).ok()?)
 }
 
-/// The number of bytes of the code point `cp` in units of `width` bits, or 0 for a
+/// The number of bits of the code point `cp` in units of `width` bits, or 0 for a
 /// term that is no code point.
 #[no_mangle]
-pub extern "C" fn mana_rt_utf_bytes(cp: u64, width: u64) -> u64 {
-    code_point(cp).map_or(0, |c| match width {
-        8 => c.len_utf8() as u64,
-        16 => 2 * c.len_utf16() as u64,
+pub extern "C" fn mana_rt_utf_bits(cp: u64, width: u64) -> u64 {
+    code_point(cp).map_or(0, |c| 8 * utf_bytes(c, width) as u64)
+}
+
+fn utf_bytes(c: char, width: u64) -> usize {
+    match width {
+        8 => c.len_utf8(),
+        16 => 2 * c.len_utf16(),
         _ => 4,
-    })
+    }
 }
 
 #[no_mangle]
@@ -37,9 +37,9 @@ pub extern "C" fn mana_rt_bin_write_utf(
     width: u64,
     little: u64,
 ) -> u64 {
-    let nbytes = mana_rt_utf_bytes(cp, width);
     let c = code_point(cp).expect("a code point with a width");
-    let out = unsafe { segment_mut(bin, off, nbytes as usize) };
+    let mut bytes = [0; CODE_POINT_BYTES];
+    let out = &mut bytes[..utf_bytes(c, width)];
     let little = little != 0;
     match width {
         8 => {
@@ -59,15 +59,24 @@ pub extern "C" fn mana_rt_bin_write_utf(
             false => (c as u32).to_be_bytes(),
         }),
     }
-    nbytes
+    write_segment(bin, off, out);
+    0
 }
 
-/// The code point at `off` in the low 32 bits and its number of bytes above them,
+/// The code point at `off` in the low 32 bits and its number of bits above them,
 /// or -1.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_read_utf(bin: u64, off: u64, width: u64, little: u64) -> i64 {
-    let Some(bytes) = bytes_from(bin, off) else {
-        return -1;
+    // Nothing allocates while the slice is live.
+    let all = unsafe { bin_bytes_unguarded(bin) };
+    let off = off as usize;
+    let mut moved = [0; CODE_POINT_BYTES];
+    let bytes = if off.is_multiple_of(8) {
+        &all[off / 8..]
+    } else {
+        let nbytes = ((8 * all.len() - off) / 8).min(CODE_POINT_BYTES);
+        unsafe { copy_bits(moved.as_mut_ptr(), 0, all.as_ptr(), off, 8 * nbytes) };
+        &moved[..nbytes]
     };
     let little = little != 0;
     let c = match width {
@@ -81,12 +90,8 @@ pub extern "C" fn mana_rt_bin_read_utf(bin: u64, off: u64, width: u64, little: u
         }),
     };
     c.map_or(-1, |c| {
-        let nbytes = match width {
-            8 => c.len_utf8(),
-            16 => 2 * c.len_utf16(),
-            _ => 4,
-        };
-        ((nbytes as i64) << 32) | c as i64
+        let nbits = 8 * utf_bytes(c, width);
+        ((nbits as i64) << 32) | c as i64
     })
 }
 
@@ -115,13 +120,13 @@ fn read_utf16(bytes: &[u8], little: bool) -> Option<char> {
     char::decode_utf16(units).next()?.ok()
 }
 
-/// The number of bytes of a float segment that a program builds, as a small
+/// The number of bits of a float segment that a program builds, as a small
 /// integer.
 #[no_mangle]
-pub extern "C" fn mana_rt_float_segment_bytes(ctx: *mut ProcCtx, size: u64, unit: u64) -> u64 {
+pub extern "C" fn mana_rt_float_segment_bits(ctx: *mut ProcCtx, size: u64, unit: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     match mana_rt_float_segment_match(size, unit) {
-        nbytes @ 1.. => (nbytes as u64) << 3 | TAG_SMALL,
+        nbits @ 1.. => (nbits as u64) << 3 | TAG_SMALL,
         // No memory holds this size, which counts before the check of the size.
         _ if positive_int(size) && small_int(size).is_none_or(|size| size >= 1 << 58) => {
             raise_atom(ctx, b"system_limit")
@@ -134,12 +139,12 @@ fn positive_int(t: u64) -> bool {
     int_mag(t).is_some_and(|(negative, _)| !negative)
 }
 
-/// The number of bytes of a float segment in a pattern, or -1 for a size that
+/// The number of bits of a float segment in a pattern, or -1 for a size that
 /// matches nothing.
 #[no_mangle]
 pub extern "C" fn mana_rt_float_segment_match(size: u64, unit: u64) -> i64 {
     match small_int(size).and_then(|size| size.checked_mul(unit as i64)) {
-        Some(bits @ (0 | 16 | 32 | 64)) => bits / 8,
+        Some(bits @ (0 | 16 | 32 | 64)) => bits,
         _ => -1,
     }
 }
@@ -150,22 +155,19 @@ pub extern "C" fn mana_rt_bin_read_float(
     ctx: *mut ProcCtx,
     bin: u64,
     off: u64,
-    nbytes: u64,
+    nbits: u64,
     little: u64,
 ) -> u64 {
-    let Some(segment) = bytes_from(bin, off).and_then(|b| b.get(..nbytes as usize)) else {
+    let Some((p, _)) = bin_parts(bin).filter(|&(_, len)| off + nbits <= 8 * len as u64) else {
         return EXC_SENTINEL;
     };
-    let mut bits = 0;
-    let push = |byte: &u8| bits = bits << 8 | *byte as u64;
-    if little != 0 {
-        segment.iter().rev().for_each(push);
-    } else {
-        segment.iter().for_each(push);
+    let mut bits = unsafe { read_bits(p, off as usize, nbits as usize) };
+    if little != 0 && nbits > 0 {
+        bits = bits.swap_bytes() >> (64 - nbits);
     }
-    let x = match nbytes {
-        2 => f16_to_f64(bits as u16),
-        4 => f32::from_bits(bits as u32) as f64,
+    let x = match nbits {
+        16 => f16_to_f64(bits as u16),
+        32 => f32::from_bits(bits as u32) as f64,
         _ => f64::from_bits(bits),
     };
     if !x.is_finite() {
@@ -181,22 +183,23 @@ pub extern "C" fn mana_rt_bin_write_float(
     bin: u64,
     off: u64,
     val: u64,
-    nbytes: u64,
+    nbits: u64,
     little: u64,
 ) -> u64 {
     let Some((x, _)) = num_of(val).filter(|(x, _)| x.is_finite()) else {
         return raise_badarg(unsafe { &mut *ctx });
     };
-    let bits = match nbytes {
-        2 => f16_bits(x) as u64,
-        4 => (x as f32).to_bits() as u64,
+    let bits = match nbits {
+        16 => f16_bits(x) as u64,
+        32 => (x as f32).to_bits() as u64,
         _ => x.to_bits(),
     };
-    let out = unsafe { segment_mut(bin, off, nbytes as usize) };
-    out.copy_from_slice(&bits.to_le_bytes()[..nbytes as usize]);
+    let mut bytes = bits.to_le_bytes();
+    let bytes = &mut bytes[..nbits as usize / 8];
     if little == 0 {
-        out.reverse();
+        bytes.reverse();
     }
+    write_segment(bin, off, bytes);
     0
 }
 

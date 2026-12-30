@@ -1,4 +1,5 @@
-//! Sub-byte bitstrings are TODO(bitstring).
+//! A binary holds whole bytes (`TODO(bitstring)`). The offsets and the sizes of
+//! its segments are in bits.
 
 use super::*;
 
@@ -150,55 +151,34 @@ pub extern "C" fn mana_rt_bin_alloc_reason(ctx: *mut ProcCtx, nbytes: u64) -> u6
     p as u64
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_bin_len_check(t: u64, n: u64, at_least: u64) -> u64 {
-    match bin_parts(t) {
-        Some((_, len)) => {
-            (if at_least != 0 {
-                len >= n as usize
-            } else {
-                len == n as usize
-            }) as u64
-        }
-        None => 0,
-    }
-}
-
+/// The integer of `nbits` bits at the bit `off`, or the sentinel. `flags` is 1 for
+/// little-endian and 2 for signed.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_read_int(
     ctx: *mut ProcCtx,
     bin: u64,
     off: u64,
-    nbytes: u64,
+    nbits: u64,
     flags: u64,
 ) -> u64 {
     let Some((p, len)) = bin_parts(bin) else {
         return EXC_SENTINEL;
     };
-    let (off, nbytes) = (off as usize, nbytes as usize);
-    if off + nbytes > len {
+    let (off, nbits) = (off as usize, nbits as usize);
+    if off + nbits > 8 * len {
         return EXC_SENTINEL;
     }
     let (little, signed) = (flags & 1 != 0, flags & 2 != 0);
-    if nbytes > 8 {
-        let bytes = unsafe { std::slice::from_raw_parts(p.add(off), nbytes) };
-        return read_wide_int(unsafe { &mut *ctx }, bytes, little, signed);
+    if nbits > 64 {
+        return read_wide_int(unsafe { &mut *ctx }, (p, off, nbits), little, signed);
     }
-    let mut v: u64 = 0;
-    unsafe {
-        if little {
-            for i in (0..nbytes).rev() {
-                v = (v << 8) | *p.add(off + i) as u64;
-            }
-        } else {
-            for i in 0..nbytes {
-                v = (v << 8) | *p.add(off + i) as u64;
-            }
-        }
+    let mut v = unsafe { read_bits(p, off, nbits) };
+    if little {
+        v = swap_segment(v, nbits);
     }
     let mut negative = false;
-    if signed && nbytes > 0 {
-        let shift = 64 - 8 * nbytes as u32;
+    if signed && nbits > 0 {
+        let shift = 64 - nbits as u32;
         let sv = ((v << shift) as i64) >> shift;
         negative = sv < 0;
         v = sv as u64;
@@ -211,13 +191,103 @@ pub extern "C" fn mana_rt_bin_read_int(
     make_int_mag(unsafe { &mut *ctx }, negative, &[mag])
 }
 
-fn read_wide_int(ctx: &mut ProcCtx, bytes: &[u8], little: bool, signed: bool) -> u64 {
-    let mut le = bytes.to_vec();
-    if !little {
+/// The big-endian number of at most 64 bits at the bit `off`.
+///
+/// # Safety
+/// `p` must have `off + nbits` bits.
+pub(crate) unsafe fn read_bits(p: *const u8, off: usize, nbits: usize) -> u64 {
+    let skip = off % 8;
+    let span = (skip + nbits).div_ceil(8);
+    let p = unsafe { p.add(off / 8) };
+    if span <= 8 {
+        let mut acc = 0u64;
+        for i in 0..span {
+            acc = acc << 8 | unsafe { *p.add(i) } as u64;
+        }
+        if nbits == 0 {
+            return 0;
+        }
+        return (acc >> (8 * span - skip - nbits)) & (u64::MAX >> (64 - nbits));
+    }
+    // Nine bytes, so the first one has less than 8 bits of the number.
+    let high = unsafe { read_bits(p, skip, 8 - skip) };
+    let low = unsafe { read_bits(p, 8, nbits + skip - 8) };
+    high << (nbits + skip - 8) | low
+}
+
+/// Converts the number of a segment of at most 64 bits between the two byte
+/// orders. In a little-endian segment, the last byte is the one with fewer bits.
+fn swap_segment(v: u64, nbits: usize) -> u64 {
+    if nbits <= 8 {
+        return v;
+    }
+    let mut bytes = (v << (64 - nbits)).to_be_bytes();
+    let pad = nbits.next_multiple_of(8) - nbits;
+    bytes[nbits / 8 - (pad == 0) as usize] >>= pad;
+    u64::from_le_bytes(bytes)
+}
+
+/// Copies `nbits` bits. The bits around them in `dst` keep their value.
+///
+/// # Safety
+/// `src` must have `src_off + nbits` bits and `dst` must have `dst_off + nbits`,
+/// and they must not overlap.
+pub(crate) unsafe fn copy_bits(
+    dst: *mut u8,
+    dst_off: usize,
+    src: *const u8,
+    src_off: usize,
+    nbits: usize,
+) {
+    let put = |off: usize, n: usize, from: usize| unsafe {
+        let b = dst.add(off / 8);
+        let shift = 8 - off % 8 - n;
+        let mask = ((1u32 << n) - 1) << shift;
+        let bits = (read_bits(src, from, n) as u32) << shift;
+        *b = (*b as u32 & !mask | bits) as u8;
+    };
+    let head = nbits.min((8 - dst_off % 8) % 8);
+    if head > 0 {
+        put(dst_off, head, src_off);
+    }
+    let (to, from) = (dst_off + head, src_off + head);
+    let whole = (nbits - head) / 8;
+    unsafe {
+        let out = dst.add(to / 8);
+        let src = src.add(from / 8);
+        let shift = from % 8;
+        if shift == 0 {
+            std::ptr::copy_nonoverlapping(src, out, whole);
+        } else {
+            for i in 0..whole {
+                *out.add(i) = *src.add(i) << shift | *src.add(i + 1) >> (8 - shift);
+            }
+        }
+    }
+    let tail = (nbits - head) % 8;
+    if tail > 0 {
+        put(to + 8 * whole, tail, from + 8 * whole);
+    }
+}
+
+fn read_wide_int(
+    ctx: &mut ProcCtx,
+    (p, off, nbits): (*const u8, usize, usize),
+    little: bool,
+    signed: bool,
+) -> u64 {
+    let mut le = vec![0; nbits.div_ceil(8)];
+    let pad = 8 * le.len() - nbits;
+    unsafe { copy_bits(le.as_mut_ptr(), if little { 0 } else { pad }, p, off, nbits) };
+    let last = le.len() - 1;
+    if little {
+        le[last] >>= pad;
+    } else {
         le.reverse();
     }
-    let negative = signed && le.last().is_some_and(|&b| b >= 0x80);
+    let negative = signed && le[last] >> (7 - pad) != 0;
     if negative {
+        le[last] |= !(0xff >> pad);
         negate_le(&mut le);
     }
     make_int_mag(ctx, negative, &bigint::mag_from_bytes_le(&le))
@@ -284,20 +354,44 @@ pub extern "C" fn mana_rt_bin_slice(ctx: *mut ProcCtx, bin: u64, off: u64, len: 
     vp as u64
 }
 
+/// The binary of `nbits` bits, a whole number of bytes, at the bit `off`, or the
+/// sentinel.
 #[no_mangle]
-pub extern "C" fn mana_rt_bin_write_bytes(bin: u64, off: u64, ptr: *const u8, len: u64) {
-    let (p, _) = bin_parts(bin).unwrap();
-    unsafe {
-        std::ptr::copy_nonoverlapping(ptr, (p as *mut u8).add(off as usize), len as usize);
+pub extern "C" fn mana_rt_bin_segment(ctx: *mut ProcCtx, bin: u64, off: u64, nbits: u64) -> u64 {
+    let nbytes = nbits / 8;
+    if off.is_multiple_of(8) {
+        return mana_rt_bin_slice(ctx, bin, off / 8, nbytes as i64);
     }
+    if bin_parts(bin).is_none_or(|(_, len)| off + nbits > 8 * len as u64) {
+        return EXC_SENTINEL;
+    }
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let bin = roots.push(bin);
+    let copy = alloc_bin(roots.ctx, nbytes as usize);
+    let (p, _) = bin_parts(roots.get(bin)).expect("a binary");
+    unsafe { copy_bits(copy.add(1).cast(), 0, p, off as usize, nbits as usize) };
+    copy as u64
 }
 
+/// The bytes of a binary that no other code has seen yet.
+pub(crate) fn new_bin_bytes(bin: u64) -> *mut u8 {
+    bin_parts(bin).expect("the binary under construction").0 as *mut u8
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_bin_write_bytes(bin: u64, off: u64, ptr: *const u8, len: u64) -> u64 {
+    unsafe { copy_bits(new_bin_bytes(bin), off as usize, ptr, 0, 8 * len as usize) };
+    0
+}
+
+/// Whether the `len` bytes at the bit `off`, at the start of a byte, are those of
+/// `ptr`.
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_match_bytes(bin: u64, off: u64, ptr: *const u8, len: u64) -> u64 {
     let Some((p, total)) = bin_parts(bin) else {
         return 0;
     };
-    let (off, len) = (off as usize, len as usize);
+    let (off, len) = (off as usize / 8, len as usize);
     if off + len > total {
         return 0;
     }
@@ -312,34 +406,91 @@ pub extern "C" fn mana_rt_bin_write_int(
     bin: u64,
     off: u64,
     val: u64,
-    nbytes: u64,
+    nbits: u64,
     little: u64,
 ) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let (p, _) = bin_parts(bin).unwrap();
-    let (off, nbytes) = (off as usize, nbytes as usize);
-    let out = unsafe { std::slice::from_raw_parts_mut((p as *mut u8).add(off), nbytes) };
+    let (off, nbits) = (off as usize, nbits as usize);
+    let nbytes = nbits.div_ceil(8);
+    let out = new_bin_bytes(bin);
+    if off.is_multiple_of(8) && nbits.is_multiple_of(8) {
+        let out = unsafe { std::slice::from_raw_parts_mut(out.add(off / 8), nbytes) };
+        if !int_to_le(val, out) {
+            return raise_badarg(unsafe { &mut *ctx });
+        }
+        if little == 0 {
+            out.reverse();
+        }
+        return 0;
+    }
+    let mut short = [0; 16];
+    let mut long = Vec::new();
+    let bytes = if nbytes <= short.len() {
+        &mut short[..nbytes]
+    } else {
+        long.resize(nbytes, 0);
+        &mut long[..]
+    };
+    if !int_to_le(val, bytes) {
+        return raise_badarg(unsafe { &mut *ctx });
+    }
+    // The byte with fewer bits is the first one of a big-endian segment, and the
+    // last one of a little-endian segment.
+    let pad = 8 * nbytes - nbits;
+    let mut from = pad;
+    if little == 0 {
+        bytes.reverse();
+    } else {
+        from = 0;
+        if let Some(last) = bytes.last_mut() {
+            *last <<= pad;
+        }
+    }
+    unsafe { copy_bits(out, off, bytes.as_ptr(), from, nbits) };
+    0
+}
+
+/// Writes the low bytes of the integer `val` in two's complement. False for
+/// another term.
+fn int_to_le(val: u64, out: &mut [u8]) -> bool {
     if val & TAG_MASK == TAG_SMALL {
         let v = val as i64 >> 3;
         for (i, b) in out.iter_mut().enumerate() {
             *b = (v >> (8 * i).min(63)) as u8;
         }
-    } else if let Some((negative, mag)) = bignum_parts(val) {
-        for (i, b) in out.iter_mut().enumerate() {
-            *b = mag
-                .get(i / 8)
-                .map_or(0, |limb| (limb >> (8 * (i % 8))) as u8);
-        }
-        if negative {
-            negate_le(out);
-        }
-    } else {
-        return raise_badarg(ctx);
+        return true;
     }
-    if little == 0 {
-        out.reverse();
+    let Some((negative, mag)) = bignum_parts(val) else {
+        return false;
+    };
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = mag
+            .get(i / 8)
+            .map_or(0, |limb| (limb >> (8 * (i % 8))) as u8);
     }
-    0
+    if negative {
+        negate_le(out);
+    }
+    true
+}
+
+/// The low `nbits` bits, at most 60, of an integer, as a small integer.
+#[no_mangle]
+pub extern "C" fn mana_rt_low_bits(ctx: *mut ProcCtx, val: u64, nbits: u64) -> u64 {
+    let mut le = [0; 8];
+    if !int_to_le(val, &mut le) {
+        return raise_badarg(unsafe { &mut *ctx });
+    }
+    (u64::from_le_bytes(le) & ((1 << nbits) - 1)) << 3 | TAG_SMALL
+}
+
+/// The number of bytes of a binary of `nbits` bits, as a small integer.
+#[no_mangle]
+pub extern "C" fn mana_rt_whole_bytes(ctx: *mut ProcCtx, nbits: u64) -> u64 {
+    if !nbits.is_multiple_of(8) {
+        let message = format!("a binary of {nbits} bits");
+        return raise_unsupported(unsafe { &mut *ctx }, message.as_bytes());
+    }
+    (nbits / 8) << 3 | TAG_SMALL
 }
 
 #[no_mangle]
@@ -348,23 +499,17 @@ pub extern "C" fn mana_rt_bin_write_bin(
     bin: u64,
     off: u64,
     src: u64,
-    len: i64,
+    nbits: u64,
 ) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Some((sp, sn)) = bin_parts(src) else {
-        return raise_badarg(ctx);
+    let Some((from, len)) = bin_parts(src) else {
+        return raise_badarg(unsafe { &mut *ctx });
     };
-    let n = if len == WHOLE_BINARY as i64 {
-        sn
-    } else if (len as usize) <= sn {
-        len as usize
-    } else {
-        return raise_badarg(ctx);
-    };
-    let (p, _) = bin_parts(bin).unwrap();
-    unsafe {
-        std::ptr::copy_nonoverlapping(sp, (p as *mut u8).add(off as usize), n);
+    let whole = 8 * len as u64;
+    let nbits = if nbits == WHOLE_BINARY { whole } else { nbits };
+    if nbits > whole {
+        return raise_badarg(unsafe { &mut *ctx });
     }
+    unsafe { copy_bits(new_bin_bytes(bin), off as usize, from, 0, nbits as usize) };
     0
 }
 
@@ -964,5 +1109,49 @@ pub extern "C" fn mana_rt_binary_part2(ctx: *mut ProcCtx, bin: u64, part: u64) -
     match tuple_elems(part) {
         Some(&[pos, len]) => mana_rt_binary_part(ctx, bin, pos, len),
         _ => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bit(bytes: &[u8], i: usize) -> u64 {
+        (bytes[i / 8] >> (7 - i % 8)) as u64 & 1
+    }
+
+    const SOURCE: [u8; 12] = [
+        0x9c, 0x31, 0xf0, 0x5a, 0xa7, 0x0e, 0xd3, 0x68, 0xb5, 0x4f, 0x82, 0xe9,
+    ];
+
+    #[test]
+    fn read_bits_at_every_offset() {
+        for off in 0..16 {
+            for nbits in 0..=64 {
+                let want = (off..off + nbits).fold(0, |v, i| v << 1 | bit(&SOURCE, i));
+                let got = unsafe { read_bits(SOURCE.as_ptr(), off, nbits) };
+                assert_eq!(got, want, "{nbits} bits at {off}");
+            }
+        }
+    }
+
+    #[test]
+    fn copy_bits_at_every_offset() {
+        for (to, from) in (0..9).flat_map(|to| (0..9).map(move |from| (to, from))) {
+            for nbits in 0..=80 {
+                for fill in [0x00, 0xff] {
+                    let mut out = [fill; 12];
+                    unsafe { copy_bits(out.as_mut_ptr(), to, SOURCE.as_ptr(), from, nbits) };
+                    for i in 0..96 {
+                        let want = if (to..to + nbits).contains(&i) {
+                            bit(&SOURCE, i - to + from)
+                        } else {
+                            fill as u64 & 1
+                        };
+                        assert_eq!(bit(&out, i), want, "{nbits} bits from {from} to {to}");
+                    }
+                }
+            }
+        }
     }
 }

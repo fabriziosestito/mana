@@ -7,7 +7,7 @@ defmodule UnalignedSegment do
     case System.get_env("SEGMENT_MODE") do
       "match" ->
         case <<1, 2, 3>> do
-          <<x::size(bits), _::binary>> -> IO.inspect(x)
+          <<x::size(^bits), rest::bitstring>> -> IO.inspect({x, rest})
           _ -> IO.puts("no match")
         end
 

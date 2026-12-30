@@ -9,12 +9,21 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         symbol: &str,
         argv: &[IntValue<'ctx>],
     ) -> CgResult<IntValue<'ctx>> {
+        let v = self.call_ctx(symbol, argv)?;
+        self.check_exc(f, v)
+    }
+
+    /// `call_runtime` without the check for an exception.
+    pub(crate) fn call_ctx(
+        &self,
+        symbol: &str,
+        argv: &[IntValue<'ctx>],
+    ) -> CgResult<IntValue<'ctx>> {
         let callee = self.rt_fn(symbol, || self.c_fn_type(argv.len()));
         let mut cargs: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
         cargs.extend(argv.iter().map(|&a| BasicMetadataValueEnum::from(a)));
         let call = self.builder.build_call(callee, &cargs, "rt").map_err(be)?;
-        let v = call_result(call)?.into_int_value();
-        self.check_exc(f, v)
+        Ok(call_result(call)?.into_int_value())
     }
 
     pub(crate) fn compile_bif(
