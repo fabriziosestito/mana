@@ -62,6 +62,15 @@ enum Kind {
     Linger,
 }
 
+impl Kind {
+    fn size(self) -> usize {
+        match self {
+            Kind::Bool | Kind::Int => size_of::<i32>(),
+            Kind::Linger => size_of::<libc::linger>(),
+        }
+    }
+}
+
 /// An option that the kernel keeps.
 pub(crate) struct KernelOpt {
     name: &'static [u8],
@@ -109,13 +118,15 @@ const KEEPALIVE: KernelOpt = kernel(
 const RECBUF: KernelOpt = kernel(b"recbuf", Kind::Int, libc::SOL_SOCKET, libc::SO_RCVBUF);
 const TOS: KernelOpt = strict(kernel(b"tos", Kind::Int, libc::IPPROTO_IP, libc::IP_TOS));
 
+const LINGER: KernelOpt = kernel(b"linger", Kind::Linger, libc::SOL_SOCKET, libc::SO_LINGER);
+
 static KERNEL_OPTS: &[KernelOpt] = &[
     NODELAY,
     KEEPALIVE,
     RECBUF,
     TOS,
     kernel(b"sndbuf", Kind::Int, libc::SOL_SOCKET, libc::SO_SNDBUF),
-    kernel(b"linger", Kind::Linger, libc::SOL_SOCKET, libc::SO_LINGER),
+    LINGER,
     kernel(
         b"reuseaddr",
         Kind::Bool,
@@ -374,6 +385,7 @@ pub(crate) fn parse_opts(items: &[u64]) -> Result<Vec<SockOpt>, OptError> {
 pub(crate) enum Family {
     V4,
     V6,
+    Local,
 }
 
 impl Family {
@@ -386,12 +398,27 @@ impl Family {
     }
 }
 
+/// The address in the option `ip` or `ifaddr`.
+pub(crate) enum LocalAddr {
+    Ip(IpAddr),
+    /// The kernel rejects an empty path.
+    Path(Vec<u8>),
+}
+
+impl LocalAddr {
+    fn family(&self) -> Family {
+        match self {
+            LocalAddr::Ip(ip) => Family::of(*ip),
+            LocalAddr::Path(_) => Family::Local,
+        }
+    }
+}
+
 /// The options of `gen_tcp:connect/3` or `gen_tcp:listen/2`.
 pub(crate) struct OpenOpts {
-    /// None if the program does not ask for one.
+    /// None if neither the options nor the address name one.
     pub(crate) family: Option<Family>,
-    /// The local address.
-    pub(crate) ip: Option<IpAddr>,
+    pub(crate) addr: Option<LocalAddr>,
     pub(crate) port: u16,
     pub(crate) backlog: i32,
     pub(crate) opts: Vec<SockOpt>,
@@ -400,7 +427,7 @@ pub(crate) struct OpenOpts {
 pub(crate) fn parse_open_opts(list: u64, listen: bool) -> Result<OpenOpts, OptError> {
     let mut open = OpenOpts {
         family: None,
-        ip: None,
+        addr: None,
         port: 0,
         backlog: 5,
         opts: Vec::new(),
@@ -410,7 +437,7 @@ pub(crate) fn parse_open_opts(list: u64, listen: bool) -> Result<OpenOpts, OptEr
         match atom_name(t) {
             Some(b"inet") => open.family = Some(Family::V4),
             Some(b"inet6") => open.family = Some(Family::V6),
-            Some(b"local") => return Err(OptError::Unsupported(t)),
+            Some(b"local") => open.family = Some(Family::Local),
             _ => match option_pair(t) {
                 Some((b"ip" | b"ifaddr", value)) => ip = Some(value),
                 Some((b"port", value)) => {
@@ -423,6 +450,7 @@ pub(crate) fn parse_open_opts(list: u64, listen: bool) -> Result<OpenOpts, OptEr
                 Some((b"tcp_module", value)) => match atom_name(value) {
                     Some(b"inet_tcp") => open.family = Some(Family::V4),
                     Some(b"inet6_tcp") => open.family = Some(Family::V6),
+                    Some(b"local_tcp") => open.family = Some(Family::Local),
                     _ => return Err(OptError::Unsupported(t)),
                 },
                 Some((b"inet_backend", value)) => {
@@ -434,25 +462,33 @@ pub(crate) fn parse_open_opts(list: u64, listen: bool) -> Result<OpenOpts, OptEr
             },
         }
     }
-    open.ip = match ip {
-        Some(t) => Some(local_ip(t, open.family)?),
+    open.addr = match ip {
+        Some(t) => Some(local_addr(t, open.family)?),
         None => None,
     };
+    let family = open.addr.as_ref().map(LocalAddr::family);
+    let local = |f: Option<Family>| f == Some(Family::Local);
+    let mixed = family.is_some() && open.family.is_some() && local(family) != local(open.family);
+    open.family = open.family.or(family);
+    if mixed || (local(open.family) && open.port != 0) {
+        return Err(OptError::Invalid);
+    }
     Ok(open)
 }
 
-fn local_ip(t: u64, family: Option<Family>) -> Result<IpAddr, OptError> {
-    if let Some((b"local", _)) = option_pair(t) {
-        return Err(OptError::Unsupported(t));
+fn local_addr(t: u64, family: Option<Family>) -> Result<LocalAddr, OptError> {
+    if let Some(path) = local_path(t) {
+        return Ok(LocalAddr::Path(path.unwrap_or_default()));
     }
     let v6 = family == Some(Family::V6);
-    match atom_name(t) {
-        Some(b"any") if v6 => Ok(Ipv6Addr::UNSPECIFIED.into()),
-        Some(b"any") => Ok(Ipv4Addr::UNSPECIFIED.into()),
-        Some(b"loopback") if v6 => Ok(Ipv6Addr::LOCALHOST.into()),
-        Some(b"loopback") => Ok(Ipv4Addr::LOCALHOST.into()),
-        _ => ip_of(t).ok_or(OptError::Invalid),
-    }
+    let ip = match atom_name(t) {
+        Some(b"any") if v6 => Some(Ipv6Addr::UNSPECIFIED.into()),
+        Some(b"any") => Some(Ipv4Addr::UNSPECIFIED.into()),
+        Some(b"loopback") if v6 => Some(Ipv6Addr::LOCALHOST.into()),
+        Some(b"loopback") => Some(Ipv4Addr::LOCALHOST.into()),
+        _ => ip_of(t),
+    };
+    ip.map(LocalAddr::Ip).ok_or(OptError::Invalid)
 }
 
 /// The address in a tuple of 4 bytes or of 8 numbers of 16 bits.
@@ -637,15 +673,12 @@ impl SockOpts {
     }
 }
 
-fn small_term(v: i64) -> u64 {
+pub(crate) fn small_term(v: i64) -> u64 {
     ((v << 3) as u64) | TAG_SMALL
 }
 
 fn kernel_answer(ctx: &mut ProcCtx, fd: RawFd, opt: &KernelOpt) -> Option<Promoted> {
-    let size = match opt.kind {
-        Kind::Linger => std::mem::size_of::<libc::linger>(),
-        _ => 4,
-    };
+    let size = opt.kind.size();
     let bytes = match opt.id {
         Some(id) => get_kernel(fd, id, size).filter(|b| b.len() == size)?,
         None => vec![0; size],
@@ -665,7 +698,7 @@ fn kernel_answer(ctx: &mut ProcCtx, fd: RawFd, opt: &KernelOpt) -> Option<Promot
 pub(crate) fn inherit_kernel_opts(listener: RawFd, accepted: RawFd) {
     for opt in [NODELAY, KEEPALIVE, TOS] {
         let id = opt.id.expect("an option of every system");
-        if let Some(value) = get_kernel(listener, id, 4) {
+        if let Some(value) = get_kernel(listener, id, opt.kind.size()) {
             set_kernel(accepted, id, &value);
         }
     }

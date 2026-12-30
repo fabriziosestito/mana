@@ -1,6 +1,6 @@
 use super::*;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 pub(crate) fn sock_handle(ctx: &mut ProcCtx, idx: usize) -> u64 {
     let p = alloc_nursery(ctx, 3);
@@ -115,100 +115,92 @@ fn resolve(
     }
 }
 
+fn check(status: i32) -> Result<i32, std::io::Error> {
+    match status {
+        -1 => Err(std::io::Error::last_os_error()),
+        status => Ok(status),
+    }
+}
+
+/// Takes a new socket and makes it nonblocking.
+unsafe fn own_socket(fd: RawFd) -> Result<OwnedFd, std::io::Error> {
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    unsafe {
+        check(libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC))?;
+        check(libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK))?;
+    }
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        let on: i32 = 1;
+        // It fails for an accepted socket whose peer is gone. Such a socket has
+        // the option from the listener.
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const on).cast(),
+            size_of_val(&on) as libc::socklen_t,
+        );
+    }
+    Ok(fd)
+}
+
 /// A nonblocking socket with the options and the local address of `open`.
 fn open_socket(
     family: Family,
     open: &OpenOpts,
 ) -> Result<(OwnedFd, SockOpts, Applied), std::io::Error> {
-    let domain = match family {
-        Family::V4 => libc::AF_INET,
-        Family::V6 => libc::AF_INET6,
+    let (domain, any) = match family {
+        Family::V4 => (libc::AF_INET, Some(Ipv4Addr::UNSPECIFIED.into())),
+        Family::V6 => (libc::AF_INET6, Some(Ipv6Addr::UNSPECIFIED.into())),
+        Family::Local => (libc::AF_UNIX, None),
     };
-    let check = |status: i32| match status {
-        -1 => Err(std::io::Error::last_os_error()),
-        status => Ok(status),
-    };
-    let fd = unsafe {
-        let fd = check(libc::socket(domain, libc::SOCK_STREAM, 0))?;
-        let fd = OwnedFd::from_raw_fd(fd);
-        check(libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC))?;
-        check(libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK))?;
-        fd
-    };
-    #[cfg(target_vendor = "apple")]
-    unsafe {
-        let on: i32 = 1;
-        let (p, len) = (&raw const on, std::mem::size_of::<i32>());
-        check(libc::setsockopt(
-            fd.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_NOSIGPIPE,
-            p.cast(),
-            len as libc::socklen_t,
-        ))?;
-    }
+    let fd = unsafe { own_socket(check(libc::socket(domain, libc::SOCK_STREAM, 0))?)? };
     let mut opts = SockOpts::default();
     let applied = opts
         .apply(fd.as_raw_fd(), &open.opts)
         .map_err(|()| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    if open.ip.is_some() || open.port != 0 {
-        let any = match family {
-            Family::V4 => Ipv4Addr::UNSPECIFIED.into(),
-            Family::V6 => Ipv6Addr::UNSPECIFIED.into(),
-        };
-        let local = SocketAddr::new(open.ip.unwrap_or(any), open.port);
-        with_sockaddr(local, |addr, len| unsafe {
-            check(libc::bind(fd.as_raw_fd(), addr, len))
-        })?;
+    let local = match &open.addr {
+        Some(LocalAddr::Path(path)) => Some(EndPoint::Local(path.clone())),
+        Some(LocalAddr::Ip(ip)) => Some(EndPoint::Inet((*ip, open.port).into())),
+        None => any
+            .filter(|_| open.port != 0)
+            .map(|ip: IpAddr| EndPoint::Inet((ip, open.port).into())),
+    };
+    if let Some(local) = local {
+        local.with_raw(|addr, len| unsafe { libc::bind(fd.as_raw_fd(), addr, len) })?;
     }
     Ok((fd, opts, applied))
 }
 
-fn with_sockaddr<R>(
-    addr: SocketAddr,
-    f: impl FnOnce(*const libc::sockaddr, libc::socklen_t) -> R,
-) -> R {
-    match addr {
-        SocketAddr::V4(a) => {
-            let mut raw: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            raw.sin_family = libc::AF_INET as libc::sa_family_t;
-            raw.sin_port = a.port().to_be();
-            raw.sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
-            let len = std::mem::size_of_val(&raw) as libc::socklen_t;
-            f((&raw const raw).cast(), len)
-        }
-        SocketAddr::V6(a) => {
-            let mut raw: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            raw.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            raw.sin6_port = a.port().to_be();
-            raw.sin6_addr.s6_addr = a.ip().octets();
-            let len = std::mem::size_of_val(&raw) as libc::socklen_t;
-            f((&raw const raw).cast(), len)
-        }
+/// The stream, and whether it is connected.
+fn start_connect(
+    fd: OwnedFd,
+    addr: &EndPoint,
+) -> Result<(mio::net::TcpStream, bool), std::io::Error> {
+    let status = addr.with_raw(|addr, len| unsafe { libc::connect(fd.as_raw_fd(), addr, len) });
+    let connected = status.is_ok();
+    match status {
+        Err(e) if e.raw_os_error() != Some(libc::EINPROGRESS) => return Err(e),
+        _ => {}
     }
-}
-
-fn start_connect(fd: OwnedFd, addr: SocketAddr) -> Result<mio::net::TcpStream, std::io::Error> {
-    let status = with_sockaddr(addr, |addr, len| unsafe {
-        libc::connect(fd.as_raw_fd(), addr, len)
-    });
-    if status == -1 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() != Some(libc::EINPROGRESS) {
-            return Err(e);
-        }
-    }
-    Ok(unsafe { mio::net::TcpStream::from_raw_fd(fd.into_raw_fd()) })
+    let stream = unsafe { mio::net::TcpStream::from_raw_fd(fd.into_raw_fd()) };
+    Ok((stream, connected))
 }
 
 fn start_listen(open: &OpenOpts) -> Result<(mio::net::TcpListener, SockOpts), std::io::Error> {
-    let family = open.family.or(open.ip.map(Family::of));
-    let (fd, opts, _) = open_socket(family.unwrap_or(Family::V4), open)?;
-    if unsafe { libc::listen(fd.as_raw_fd(), open.backlog) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
+    let (fd, opts, _) = open_socket(open.family.unwrap_or(Family::V4), open)?;
+    check(unsafe { libc::listen(fd.as_raw_fd(), open.backlog) })?;
     let listener = unsafe { mio::net::TcpListener::from_raw_fd(fd.into_raw_fd()) };
     Ok((listener, opts))
+}
+
+/// The `accept` of mio rejects the address of a local socket.
+fn accept_stream(listener: RawFd) -> Result<mio::net::TcpStream, std::io::Error> {
+    let none = std::ptr::null_mut();
+    let fd = unsafe { own_socket(check(libc::accept(listener, none, none.cast()))?)? };
+    inherit_kernel_opts(listener, fd.as_raw_fd());
+    Ok(unsafe { mio::net::TcpStream::from_raw_fd(fd.into_raw_fd()) })
 }
 
 fn port_of(t: u64) -> Option<u16> {
@@ -220,6 +212,23 @@ fn exit_badarg(ctx: &mut ProcCtx) -> u64 {
     ctx.exc_class = atom_intern(b"exit");
     ctx.exc_reason = known().badarg;
     EXC_SENTINEL
+}
+
+/// What the call of a function of the internet modules without a clause for its
+/// arguments becomes in `gen_tcp:connect/3`.
+fn exit_function_clause(ctx: &mut ProcCtx) -> u64 {
+    let reason = [atom_intern(b"function_clause"), NIL].map(Promoted::immediate);
+    ctx.exc_class = atom_intern(b"exit");
+    ctx.exc_reason = shared_tuple(ctx, &reason).term();
+    EXC_SENTINEL
+}
+
+fn raise_function_clause(ctx: &mut ProcCtx) -> u64 {
+    raise_atom(ctx, b"function_clause")
+}
+
+fn sock_err(ctx: &mut ProcCtx, reason: &[u8]) -> u64 {
+    pair_term(ctx, b"error", atom_intern(reason))
 }
 
 /// The result of `connect` and `listen` for a list with a bad option.
@@ -472,27 +481,41 @@ fn send_file(
     Ok(sent)
 }
 
-/// `{Address, Port}`
-fn addr_tuple(ctx: &mut ProcCtx, addr: SocketAddr) -> u64 {
-    let small = |v: u16| Promoted::immediate(((v as u64) << 3) | TAG_SMALL);
-    let ip: Vec<Promoted> = match addr.ip() {
-        IpAddr::V4(ip) => ip.octets().iter().map(|&o| small(o as u16)).collect(),
-        IpAddr::V6(ip) => ip.segments().iter().map(|&s| small(s)).collect(),
+fn connect_host(
+    ctx: &mut ProcCtx,
+    host: Host,
+    port: u16,
+    open: &OpenOpts,
+    deadline: Option<Instant>,
+) -> u64 {
+    let addresses = match addresses(ctx, host, open.family, deadline) {
+        Ok(addresses) => addresses,
+        Err(reason) => return sock_err(ctx, reason),
     };
-    let ip = shared_tuple(ctx, &ip);
-    shared_tuple(ctx, &[ip, small(addr.port())]).term()
+    let mut failure = NIL;
+    for ip in addresses {
+        match connect_to(ctx, &EndPoint::Inet((ip, port).into()), open, deadline) {
+            Ok(connected) => return connected,
+            Err(error) => failure = error,
+        }
+    }
+    failure
 }
 
 /// Returns `{ok, Socket}` or an `{error, Reason}`.
 fn connect_to(
     ctx: &mut ProcCtx,
-    addr: SocketAddr,
+    addr: &EndPoint,
     open: &OpenOpts,
     deadline: Option<Instant>,
 ) -> Result<u64, u64> {
-    let opened = open_socket(Family::of(addr.ip()), open)
+    let family = match addr {
+        EndPoint::Inet(addr) => Family::of(addr.ip()),
+        EndPoint::Local(_) => Family::Local,
+    };
+    let opened = open_socket(family, open)
         .and_then(|(fd, opts, applied)| Ok((start_connect(fd, addr)?, opts, applied)));
-    let (stream, mut opts, applied) = match opened {
+    let ((stream, connected), mut opts, applied) = match opened {
         Ok(opened) => opened,
         Err(e) => return Err(err_tuple(ctx, &e)),
     };
@@ -511,8 +534,12 @@ fn connect_to(
                 drop(tab);
                 return Err(closed_err(ctx));
             };
-            match s.peer_addr() {
-                Ok(_) => {
+            let state = match connected {
+                true => Ok(()),
+                false => EndPoint::of_peer(s.as_raw_fd()).map(drop),
+            };
+            match state {
+                Ok(()) => {
                     entry.opts.active = active;
                     entry.write_waiters.clear();
                     drop(tab);
@@ -566,9 +593,11 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
     let ctx = unsafe { &mut *ctx };
     match op {
         T_CONNECT => {
-            let Some(host) = host_of(a) else {
+            let path = local_path(a);
+            let host = host_of(a);
+            if path.is_none() && host.is_none() {
                 return exit_badarg(ctx);
-            };
+            }
             let Some(port) = port_of(b) else {
                 return exit_badarg(ctx);
             };
@@ -579,19 +608,19 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             let Ok(deadline) = timeout_deadline(d) else {
                 return raise_badarg(ctx);
             };
-            let family = open.family.or(open.ip.map(Family::of));
-            let addresses = match addresses(ctx, host, family, deadline) {
-                Ok(addresses) => addresses,
-                Err(reason) => return pair_term(ctx, b"error", atom_intern(reason)),
-            };
-            let mut failure = NIL;
-            for ip in addresses {
-                match connect_to(ctx, SocketAddr::new(ip, port), &open, deadline) {
-                    Ok(connected) => return connected,
-                    Err(error) => failure = error,
+            let path = match (path, host) {
+                (Some(path), _) if port == 0 => path.unwrap_or_default(),
+                (None, Some(host)) if open.family != Some(Family::Local) => {
+                    return connect_host(ctx, host, port, &open, deadline);
                 }
+                _ => return exit_function_clause(ctx),
+            };
+            let addr = EndPoint::Local(path);
+            let internet = !matches!(open.family, None | Some(Family::Local));
+            if internet || addr.with_raw(|_, _| 0).is_err() {
+                return exit_badarg(ctx);
             }
-            failure
+            connect_to(ctx, &addr, &open, deadline).unwrap_or_else(|error| error)
         }
         T_LISTEN => {
             let Some(port) = port_of(a) else {
@@ -602,6 +631,9 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 Err(e) => return bad_open_option(ctx, e),
             };
             if port != 0 {
+                if open.family == Some(Family::Local) {
+                    return raise_function_clause(ctx);
+                }
                 open.port = port;
             }
             match start_listen(&open) {
@@ -628,13 +660,12 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                         return closed_err(ctx);
                     };
                     let opts = entry.opts.clone();
-                    let SockSource::Listener(l) = &mut entry.source else {
+                    let SockSource::Listener(l) = &entry.source else {
                         drop(tab);
-                        return raise_badarg(ctx);
+                        return sock_err(ctx, b"einval");
                     };
-                    match l.accept() {
-                        Ok((stream, _)) => {
-                            inherit_kernel_opts(l.as_raw_fd(), stream.as_raw_fd());
+                    match accept_stream(l.as_raw_fd()) {
+                        Ok(stream) => {
                             drop(tab);
                             let i = insert_socket(ctx, SockSource::Stream(stream), opts);
                             Ok(Ok(i))
@@ -884,32 +915,23 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 return raise_badarg(ctx);
             };
             let addr = {
-                let mut tab = SOCKETS.lock().unwrap();
-                let Some(entry) = tab.get_mut(idx) else {
-                    drop(tab);
-                    return closed_err(ctx);
-                };
-                match (&entry.source, op) {
-                    (SockSource::Stream(s), T_PEERNAME) => s.peer_addr(),
-                    (SockSource::Stream(s), _) => s.local_addr(),
-                    (SockSource::Listener(_), T_PEERNAME) => {
-                        drop(tab);
-                        return raise_badarg(ctx);
-                    }
-                    (SockSource::Listener(l), _) => l.local_addr(),
-                }
+                let tab = SOCKETS.lock().unwrap();
+                tab.get(idx).map(|entry| match (&entry.source, op) {
+                    (source, T_PEERNAME) => EndPoint::of_peer(source.fd()),
+                    (source, _) => EndPoint::of_socket(source.fd()),
+                })
             };
             match addr {
-                Ok(sa) => {
-                    if op == T_PORT {
-                        let small = ((sa.port() as i64) << 3) as u64 | TAG_SMALL;
-                        pair_term(ctx, b"ok", small)
-                    } else {
-                        let t = addr_tuple(ctx, sa);
-                        pair_term(ctx, b"ok", t)
-                    }
+                Some(Ok(addr)) => {
+                    let parts = addr.parts(ctx);
+                    let result = match op {
+                        T_PORT => parts[1],
+                        _ => shared_tuple(ctx, &parts),
+                    };
+                    pair_term(ctx, b"ok", result.term())
                 }
-                Err(e) => err_tuple(ctx, &e),
+                Some(Err(e)) => err_tuple(ctx, &e),
+                None => sock_err(ctx, b"einval"),
             }
         }
         T_GETSTAT => {

@@ -46,6 +46,13 @@ pub(crate) fn posix_atom(e: &std::io::Error) -> u64 {
             libc::EHOSTUNREACH => b"ehostunreach",
             libc::ENETUNREACH => b"enetunreach",
             libc::ETIMEDOUT => b"etimedout",
+            libc::ENOTCONN => b"enotconn",
+            libc::ECONNABORTED => b"econnaborted",
+            libc::ENOTSOCK => b"enotsock",
+            libc::EPROTOTYPE => b"eprototype",
+            libc::EAGAIN => b"eagain",
+            libc::ELOOP => b"eloop",
+            libc::EROFS => b"erofs",
             _ => b"einval",
         },
         None => match e.kind() {

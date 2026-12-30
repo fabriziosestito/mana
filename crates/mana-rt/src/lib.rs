@@ -88,8 +88,8 @@
 //!   `segment.rs` holds the float and utf segments of a binary.
 //!   `maps.rs`, `binary.rs`, `convert.rs`, `io.rs`, `etf.rs`, `re.rs`,
 //!   `crypto.rs`, and `codec.rs` (zlib) hold the other data BIFs.
-//! * `reactor.rs` holds the mio thread. `tcp.rs` and `inet_opts.rs` hold
-//!   sockets and their options. `file.rs`, `prim_file.rs`, and
+//! * `reactor.rs` holds the mio thread. `tcp.rs`, `inet_opts.rs`, and
+//!   `sockaddr.rs` hold sockets, their options, and their addresses. `file.rs`, `prim_file.rs`, and
 //!   `decode_packet.rs` hold files and packet decoding.
 //! * `port.rs` holds the ports, which run external programs, and
 //!   `ram_file.rs` the driver of the files in memory.
@@ -160,6 +160,7 @@ mod reactor;
 mod sched;
 mod segment;
 mod signals;
+mod sockaddr;
 mod stacktrace;
 mod stats;
 mod system;
@@ -200,6 +201,7 @@ pub(crate) use ram_file::*;
 pub(crate) use reactor::*;
 pub(crate) use sched::*;
 pub(crate) use signals::*;
+pub(crate) use sockaddr::*;
 pub(crate) use stacktrace::*;
 pub(crate) use stats::*;
 pub(crate) use system::*;
