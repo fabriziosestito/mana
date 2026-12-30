@@ -32,7 +32,8 @@ A manifest records the final module list, so the next build starts with all modu
 manac compiles only the functions that the entry point can reach. Calls through atoms are invisible to a plain call graph, so the analysis adds roots:
 
 - When a reachable function calls a function whose name is a literal on a module known only at run time, every module that reachable code names keeps its export with that name and arity.
-- When a reachable function calls a function whose name is also unknown, every module of Elixir, of the project, and of its dependencies that the calling module names keeps all its exports.
+- When a reachable function calls a function whose name is also unknown, every module of Elixir, of the project, and of its dependencies that the calling module names keeps all its exports. If the caller belongs to the project or a dependency, so does every module of OTP that it names.
+- When the module is a literal and only the name is unknown, that module keeps its exports with the arity of the call. A callback module that a call of `xmerl:export` names keeps all of them.
 - A literal `{Module, Function, Args}` tuple keeps that function at every arity, because callers extend the argument list before they apply it.
 - A module given with `--seed-exports` keeps every export once reachable code touches it. The task passes the modules of the project and of its path dependencies, because configuration and templates call them through atoms.
 
@@ -99,7 +100,7 @@ Each scheduler owns a nursery. All schedulers share one old space. A minor colle
 
 - There is no remembered set. An old object must never point at a young object, so the runtime promotes a term before it stores it into the old space or into another process. Terms are immutable, so no other store can create such a pointer.
 - A minor collection scans a parked process only if it ran or received a message since the last one.
-- Exception reasons live in memory that never moves. A minor collection scans each one once, because nothing writes to it after construction. A major collection scans all of them.
+- An exception reason is allocated in the old space. The next minor collection reads its fields once, because nothing writes to it after construction. A major collection frees it like any other term there.
 - A row of ETS, a persistent term, a value in the environment of an application, and the message of a timer each live in a block of their own. A block holds a complete copy of the term and never moves. A collection does not trace the blocks that belong to a table, so a large table does not make a pause longer.
 - When a table drops a block, a process can still hold a pointer into it, so the runtime retires the block and does not free it. A major collection sorts the retired blocks by address before it stops the schedulers. For each live pointer that leads out of the old space, it looks for the retired block around the address. After the trace it frees the blocks that it did not find. The size of the retired blocks counts toward the limit that starts a major collection.
 
@@ -243,6 +244,8 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 
 - The keys of a map are always in term order. BEAM uses another order for atom keys and for maps of more than 32 keys.
 - If several keys of a `:=` update are missing, `{badkey, K}` names the first one in the source. The key that BEAM names depends on its atom table.
+- `module_info(attributes)` has no `vsn`, unless the source gives one, and lacks an attribute with a map or a large integer. `module_info(md5)` raises `badarg`.
+- A function of OTP or Elixir is missing if no rule of [Reachability](#reachability) finds it, for example when both its module and its name come from input. The call raises `undef`.
 - `is_port/1` returns false for a socket handle.
 - `open_port/2` does not support `{fd, In, Out}`, `{packet, N}`, and `nouse_stdio`. It raises an error that names the option.
 - `file:open/2` does not support the mode `compressed`, and `zlib:inflateInit/2` does not support gzip data.
