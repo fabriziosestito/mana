@@ -1,4 +1,5 @@
 pub mod ast;
+mod byte_guard;
 pub mod lexer;
 pub mod parser;
 mod receive;

@@ -1,4 +1,5 @@
 use crate::ast::*;
+use crate::byte_guard::move_into_pattern;
 use crate::lexer::{tokenize, Tok};
 use crate::receive::start_receive;
 
@@ -459,6 +460,7 @@ impl Parser {
                     let (clause, next) = clauses.split_at_mut(i);
                     join_split_pattern(&mut clause[i - 1], &next[0]);
                 }
+                clauses.iter_mut().for_each(move_into_pattern);
                 Ok(Expr::Case {
                     arg: Box::new(arg),
                     clauses,
@@ -933,7 +935,7 @@ fn split_segments<'a>(
     }
 }
 
-fn mentions(e: &Expr, name: &str) -> bool {
+pub(crate) fn mentions(e: &Expr, name: &str) -> bool {
     let mut found = match e {
         Expr::Var(v) => v == name,
         Expr::Apply {
