@@ -317,6 +317,7 @@ pub(crate) fn raise_badarg(ctx: &mut ProcCtx) -> u64 {
             std::backtrace::Backtrace::force_capture()
         );
     }
+    ctx.error_site = None;
     ctx.exc_class = atom_error();
     ctx.exc_reason = known().badarg;
     EXC_SENTINEL
@@ -327,6 +328,8 @@ pub(crate) fn raise_atom(ctx: &mut ProcCtx, reason: &[u8]) -> u64 {
     if reason == b"badarg" {
         return raise_badarg(ctx);
     }
+    // An atom does not tell this error from an earlier one with a known function.
+    ctx.error_site = None;
     ctx.exc_class = atom_error();
     ctx.exc_reason = atom_intern(reason);
     EXC_SENTINEL

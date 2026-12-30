@@ -18,6 +18,19 @@ defmodule Conf.Missing do
       _ in UndefinedFunctionError -> IO.puts("rescued")
     end
 
+    # The error of the second call must not name the function of the first.
+    try do
+      unknown(:nomod)
+    rescue
+      _ in UndefinedFunctionError -> :ok
+    end
+
+    try do
+      Conf.NoSuchModule.run()
+    rescue
+      e in UndefinedFunctionError -> IO.inspect(Exception.message(e) =~ "zork")
+    end
+
     IO.inspect(contained())
     external = &Conf.NoSuchModule.run/1
     IO.inspect(attempt(fn -> :lists.map(external, [1]) end))
@@ -35,6 +48,8 @@ defmodule Conf.Missing do
   catch
     _, _ -> :contained
   end
+
+  defp unknown(module), do: module.zork(1)
 
   defp plain, do: Conf.NoSuchModule.other()
 
