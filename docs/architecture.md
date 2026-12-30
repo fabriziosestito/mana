@@ -34,7 +34,7 @@ manac compiles only the functions that the entry point can reach. Calls through 
 - When a reachable function calls a function whose name is a literal on a module known only at run time, every module that reachable code names keeps its export with that name and arity.
 - When a reachable function calls a function whose name is also unknown, every module of Elixir, of the project, and of its dependencies that the calling module names keeps all its exports. If the caller belongs to the project or a dependency, so does every module of OTP that it names.
 - When the module is a literal and only the name is unknown, that module keeps its exports with the arity of the call. A callback module that a call of `xmerl:export` names keeps all of them.
-- A literal `{Module, Function, Args}` tuple keeps that function at every arity, because callers extend the argument list before they apply it.
+- A literal `{Module, Function, Args}` tuple keeps that function at every arity, because callers extend the argument list before they apply it. If only the module is unknown, every module that reachable code names keeps the function.
 - A module given with `--seed-exports` keeps every export once reachable code touches it. The task passes the modules of the project and of its path dependencies, because configuration and templates call them through atoms.
 
 ## Frames

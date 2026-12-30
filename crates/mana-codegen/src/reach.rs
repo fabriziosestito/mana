@@ -807,12 +807,18 @@ pub(crate) fn collect_dyn_names(
             // The args list is often extended at apply time. For example, the
             // banner {M, F, []} of Plug.Debugger is called with arity 5.
             if items.len() == 3 {
-                if let (Expr::Lit(Literal::Atom(m)), Expr::Lit(Literal::Atom(fa))) =
-                    (&items[0], &items[1])
+                if let (m, Expr::Lit(Literal::Atom(fa)), Some(_)) =
+                    (&items[0], &items[1], static_list_len(&items[2]))
                 {
-                    if static_list_len(&items[2]).is_some() {
-                        any_names.insert(fa.clone());
-                        heads.insert(m.clone());
+                    match m {
+                        Expr::Lit(Literal::Atom(m)) => {
+                            any_names.insert(fa.clone());
+                            heads.insert(m.clone());
+                        }
+                        Expr::Var(_) => {
+                            any_names.insert(fa.clone());
+                        }
+                        _ => {}
                     }
                 }
             }
