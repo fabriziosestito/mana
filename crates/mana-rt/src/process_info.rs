@@ -233,6 +233,8 @@ fn item_value(
             .parent
             .map_or(Promoted::immediate(known().undefined), pid_term),
         b"status" => match *p.state.lock() {
+            // A message that comes in marks a running process as runnable.
+            _ if pid == ctx.current => atom(b"running"),
             PState::Running => atom(b"running"),
             PState::Runnable => atom(b"runnable"),
             PState::Waiting(_) => atom(b"waiting"),
