@@ -10,7 +10,7 @@ pub extern "C" fn mana_rt_display(term: u64) {
 
 #[no_mangle]
 pub extern "C" fn mana_rt_display_string1(ctx: *mut ProcCtx, text: u64) -> u64 {
-    mana_rt_display_string(ctx, atom_intern(b"stdout"), text)
+    mana_rt_display_string(ctx, atom_intern(b"stderr"), text)
 }
 
 #[no_mangle]
