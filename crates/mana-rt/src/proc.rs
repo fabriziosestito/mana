@@ -473,7 +473,7 @@ pub extern "C" fn mana_rt_recv_wait(ctx: *mut ProcCtx, timeout: u64) -> u64 {
             .ok()
             .filter(|&ms| ms <= MAX_TIMEOUT_MS)
             .map(Some),
-        _ if timeout == atom_intern(b"infinity") => Some(None),
+        _ if timeout == known().infinity => Some(None),
         _ => None,
     };
     let Some(ms) = ms else {

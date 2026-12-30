@@ -108,11 +108,11 @@ impl Origin {
     pub(crate) fn fun(parent: Option<usize>) -> Origin {
         Origin {
             parent,
-            module: atom_intern(b"erlang"),
-            function: atom_intern(b"apply"),
+            module: known().erlang,
+            function: known().apply,
             arity: 2,
             priority: AtomicU64::new(known().normal),
-            message_queue_data: AtomicU64::new(atom_intern(b"on_heap")),
+            message_queue_data: AtomicU64::new(known().on_heap),
             max_heap_size: ProcessLimit::new(HeapLimit::of_system()),
             save_calls: AtomicU64::new(TAG_SMALL),
             group_leader: AtomicU64::new(0),

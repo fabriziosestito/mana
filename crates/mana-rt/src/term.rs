@@ -97,6 +97,10 @@ pub(crate) struct KnownAtoms {
     pub(crate) value: u64,
     pub(crate) undefined: u64,
     pub(crate) badarith: u64,
+    pub(crate) erlang: u64,
+    pub(crate) apply: u64,
+    pub(crate) on_heap: u64,
+    pub(crate) infinity: u64,
 }
 
 pub(crate) static KNOWN: std::sync::OnceLock<KnownAtoms> = std::sync::OnceLock::new();
@@ -149,6 +153,10 @@ pub extern "C" fn mana_rt_register_atoms(
         value,
         undefined,
         badarith,
+        erlang: atom_intern(b"erlang"),
+        apply: atom_intern(b"apply"),
+        on_heap: atom_intern(b"on_heap"),
+        infinity: atom_intern(b"infinity"),
     });
 }
 
