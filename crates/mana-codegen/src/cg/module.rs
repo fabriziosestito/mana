@@ -387,7 +387,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.bind_var(&mut scope, p, v)?;
         }
         self.emit_reduction_check(f)?;
+        self.liveness.replace(Liveness::of(&fun.body));
         let r = self.compile_tail(f, &fun.body, &mut scope);
+        self.liveness.take();
         self.patch_frame();
         r
     }
@@ -547,7 +549,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             scope.funs.extend(l.funs.iter().cloned());
             self.emit_reduction_check(f)?;
+            self.liveness.replace(Liveness::of(&l.body));
             let r = self.compile_tail(f, &l.body, &mut scope);
+            self.liveness.take();
             self.patch_frame();
             r?;
         }

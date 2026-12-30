@@ -227,20 +227,24 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     pub(crate) fn compile_apply(
         &self,
         f: FunctionValue<'ctx>,
-        target: &ApplyTarget,
-        args: &[Expr],
+        e: &Expr,
         scope: &mut Scope<'ctx>,
         tail: bool,
     ) -> CgResult<(CallSiteValue<'ctx>, bool)> {
+        let Expr::Apply { target, args } = e else {
+            unreachable!("the caller matches an apply");
+        };
+        let leave = |scope: &mut Scope<'ctx>| match tail {
+            true => self.pop_frame(),
+            false => self.clear_dead(e, scope),
+        };
         match target {
             ApplyTarget::LocalFun(fname) => {
                 if let Some(LetrecFun { index, closure }) = scope.funs.get(fname).cloned() {
                     let lf = self.lifted.borrow()[index];
                     let mut argv = self.eval_args(f, args, scope)?;
                     argv.push(self.read_var(scope, &closure)?.into());
-                    if tail {
-                        self.pop_frame()?;
-                    }
+                    leave(scope)?;
                     let call = self.call_compiled(lf, &argv, "call", tail)?;
                     Ok((call, true))
                 } else {
@@ -249,9 +253,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .raise_set
                         .contains(&(self.module_name.clone(), fname.clone()));
                     let argv = self.eval_args(f, args, scope)?;
-                    if tail {
-                        self.pop_frame()?;
-                    }
+                    leave(scope)?;
                     let call = self.call_compiled(callee, &argv, "call", false)?;
                     Ok((call, may_raise))
                 }
@@ -259,9 +261,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ApplyTarget::Var(v) => {
                 let argv = self.eval_args(f, args, scope)?;
                 let fun_val = self.read_var(scope, v)?;
-                if tail {
-                    self.pop_frame()?;
-                }
+                leave(scope)?;
                 let call = self.compile_apply_value(f, fun_val, &argv, args.len(), tail)?;
                 Ok((call, true))
             }
@@ -558,6 +558,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let saved_next = self.next_slot.get();
             let saved_alloca = self.frame_alloca.get();
             let saved_peak = self.peak_slot.get();
+            let saved_used = self.used_slot.get();
             let saved_memset = self.frame_memset.get();
             let saved_len_store = self.frame_len_store.get();
             let saved_skip = self.frame_skip.get();
@@ -585,6 +586,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.next_slot.set(saved_next);
             self.frame_alloca.set(saved_alloca);
             self.peak_slot.set(saved_peak);
+            self.used_slot.set(saved_used);
             self.frame_memset.set(saved_memset);
             self.frame_len_store.set(saved_len_store);
             self.frame_skip.set(saved_skip);

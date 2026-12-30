@@ -342,8 +342,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let (next, proven) = self.emit_case_dispatch(f, vals, clauses, &blocks, fail_bb)?;
 
         let wm = self.next_slot.get();
+        let used = self.used_slot.get();
         for (i, clause) in clauses.iter().enumerate() {
             self.next_slot.set(wm);
+            self.used_slot.set(used.max(self.used_slot.get()));
             self.builder.position_at_end(blocks[i]);
             let next = next[i];
             let nvals = match vals {

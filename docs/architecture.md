@@ -37,6 +37,10 @@ manac compiles only the functions that the entry point can reach. Calls through 
 - A literal `{Module, Function, Args}` tuple keeps that function at every arity, because callers extend the argument list before they apply it.
 - A module given with `--seed-exports` keeps every export once reachable code touches it. The task passes the modules of the project and of its path dependencies, because configuration and templates call them through atoms.
 
+## Frames
+
+A function that can collect keeps its variables in a frame, and each slot of the frame is a root. Before a call that is not a tail call, codegen clears the slots that no later code reads (`cg/liveness.rs`). Otherwise a recursion that builds a list would keep every intermediate term until it returns. A cleared variable also leaves the scope of codegen, so an error in the analysis is an error of the build.
+
 ## Term representation
 
 The `mana-abi` crate holds the tags, the object kinds, the `ProcCtx` word offsets, the register count of the calling convention, and the opcode tables of the runtime entry points. The compiler and the runtime both re-export it, so the two sides cannot disagree on a number.

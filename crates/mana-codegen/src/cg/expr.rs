@@ -42,6 +42,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = self.compile_value(f, arg, scope);
                 self.handlers.borrow_mut().pop();
                 let v = v?;
+                let mut hscope = scope.clone();
                 self.bind_var(scope, &vars[0], v)?;
                 self.compile_tail(f, body, scope)?;
 
@@ -49,12 +50,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let ctx = self.ctx_val();
                 let class = self.mem_load(ctx, CTX_EXC_CLASS, MemKind::Ctx)?;
                 let reason = self.mem_load(ctx, CTX_EXC_REASON, MemKind::Ctx)?;
-                let mut hscope = scope.clone();
                 self.bind_try_evars(&mut hscope, evars, class, reason, handler)?;
                 self.compile_tail(f, handler, &mut hscope)
             }
-            Expr::Apply { target, args } => {
-                let (call, _) = self.compile_apply(f, target, args, scope, true)?;
+            Expr::Apply { .. } => {
+                let (call, _) = self.compile_apply(f, e, scope, true)?;
                 self.mark_tail(call);
                 let v = call_result(call)?;
                 self.builder.build_return(Some(&v)).map_err(be)?;
@@ -328,6 +328,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = self.compile_value(f, arg, scope);
                 self.handlers.borrow_mut().pop();
                 let v = v?;
+                let mut hscope = scope.clone();
                 self.bind_var(scope, &vars[0], v)?;
                 let bv = self.compile_value(f, body, scope)?;
                 let body_end = self.builder.get_insert_block().unwrap();
@@ -337,7 +338,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let ctx = self.ctx_val();
                 let class = self.mem_load(ctx, CTX_EXC_CLASS, MemKind::Ctx)?;
                 let reason = self.mem_load(ctx, CTX_EXC_REASON, MemKind::Ctx)?;
-                let mut hscope = scope.clone();
                 self.bind_try_evars(&mut hscope, evars, class, reason, handler)?;
                 let hv = self.compile_value(f, handler, &mut hscope)?;
                 let handler_end = self.builder.get_insert_block().unwrap();
@@ -348,8 +348,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 phi.add_incoming(&[(&bv, body_end), (&hv, handler_end)]);
                 Ok(phi.as_basic_value().into_int_value())
             }
-            Expr::Apply { target, args } => {
-                let (call, may_raise) = self.compile_apply(f, target, args, scope, false)?;
+            Expr::Apply { .. } => {
+                let (call, may_raise) = self.compile_apply(f, e, scope, false)?;
                 let v = call_result(call)?.into_int_value();
                 if may_raise {
                     self.check_exc(f, v)
@@ -394,6 +394,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         },
                     ));
                     let argv = self.eval_args(f, args, scope)?;
+                    self.clear_dead(e, scope)?;
                     let call = self.call_compiled(callee, &argv, "call", false)?;
                     let v = call_result(call)?.into_int_value();
                     if may_raise {
@@ -432,6 +433,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             Expr::PrimOp { name, args } if name == "recv_wait_timeout" && args.len() == 1 => {
                 let t = self.compile_value(f, &args[0], scope)?;
+                self.clear_dead(e, scope)?;
                 let call = self
                     .builder
                     .build_call(

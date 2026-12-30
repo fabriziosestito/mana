@@ -141,6 +141,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         self.next_slot.set(nvars);
         self.peak_slot.set(nvars);
+        self.used_slot.set(nvars);
         self.frame_skip.set(skip);
 
         // The number of slots is known only after the body. `patch_frame` writes
@@ -257,6 +258,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     pub(crate) fn alloc_temp(&self) -> u64 {
         let n = self.next_slot.get();
         self.next_slot.set(n + 1);
+        self.used_slot.set(self.used_slot.get().max(n + 1));
         if n + 1 > self.peak_slot.get() {
             self.peak_slot.set(n + 1);
         }

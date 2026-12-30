@@ -199,6 +199,10 @@ pub(crate) struct Cg<'ctx, 'p> {
     pub(crate) var_slots: RefCell<HashMap<String, u64>>,
     pub(crate) next_slot: Cell<u64>,
     pub(crate) peak_slot: Cell<u64>,
+    /// The end of the temporary slots that can hold a term. It can be too low
+    /// after a branch, which only delays the release of a term.
+    pub(crate) used_slot: Cell<u64>,
+    pub(crate) liveness: RefCell<Liveness>,
     /// The operands that `patch_frame` writes.
     pub(crate) frame_alloca: Cell<Option<InstructionValue<'ctx>>>,
     pub(crate) frame_memset: Cell<Option<InstructionValue<'ctx>>>,
@@ -348,6 +352,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             var_slots: Default::default(),
             next_slot: Cell::new(0),
             peak_slot: Cell::new(0),
+            used_slot: Cell::new(0),
+            liveness: RefCell::default(),
             frame_alloca: Cell::new(None),
             frame_memset: Cell::new(None),
             frame_len_store: Cell::new(None),
