@@ -419,7 +419,8 @@ fn http_length(bytes: &[u8], header: bool, options: &PacketOptions) -> Frame {
         let folds = header && end > 2;
         match bytes.get(end) {
             Some(next) if folds && is_blank(next) => continue,
-            _ if end > limit => return Frame::Invalid,
+            // BEAM does not apply the limit to this input.
+            _ if end > limit && bytes != b"\r\n" => return Frame::Invalid,
             None if header && !without_line_end(bytes).is_empty() => return Frame::More,
             _ => return Frame::known(0, end),
         }

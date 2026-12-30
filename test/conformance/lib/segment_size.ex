@@ -15,6 +15,7 @@ defmodule Conf.SegmentSize do
       3,
       4,
       1 <<< 40,
+      1 <<< 54,
       1 <<< 55,
       1 <<< 57,
       1 <<< 60,

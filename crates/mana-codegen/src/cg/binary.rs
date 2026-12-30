@@ -454,7 +454,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     let size = self.rooted_get(&rooted[2 * i + 1])?;
                     let source = match &spec.kind {
                         SegKind::Bin { .. } => self.rooted_get(value_of(i))?,
-                        _ => self.nil(),
+                        _ => self.i64t.const_zero(),
                     };
                     let unit = self.i64t.const_int(*unit as u64, false);
                     let bytes =

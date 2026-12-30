@@ -267,7 +267,7 @@ fn report_unsupported(msg: &[u8]) {
 }
 
 /// The number of bytes of a segment that a program builds, as a small integer.
-/// `source` is the binary to copy, or `[]` for an integer. The check of its length
+/// `source` is the binary to copy, or 0 for an integer. The check of its length
 /// is here, because the allocation of a huge size would end the program.
 #[no_mangle]
 pub extern "C" fn mana_rt_segment_bytes(
@@ -279,6 +279,7 @@ pub extern "C" fn mana_rt_segment_bytes(
     let ctx = unsafe { &mut *ctx };
     let bits = match small_int(size) {
         Some(size) if size < 0 => return raise_badarg(ctx),
+        Some(size) if unit > 1 && size >= 1 << 52 => None,
         Some(size) => (size as u64).checked_mul(unit),
         None if matches!(bignum_parts(size), Some((false, _))) => None,
         None => return raise_badarg(ctx),
@@ -286,7 +287,7 @@ pub extern "C" fn mana_rt_segment_bytes(
     let Some(bits) = bits.filter(|&bits| bits < 1 << 58) else {
         return raise_atom(ctx, b"system_limit");
     };
-    if source != NIL && bin_parts(source).is_none_or(|(_, len)| bits.div_ceil(8) > len as u64) {
+    if source != 0 && bin_parts(source).is_none_or(|(_, len)| bits.div_ceil(8) > len as u64) {
         return raise_badarg(ctx);
     }
     if bits % 8 != 0 {

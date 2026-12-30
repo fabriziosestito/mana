@@ -157,6 +157,11 @@ defmodule Conf.DecodePacketTypes do
   end
 
   defp limits do
+    for n <- 1..3, ty <- [:http, :http_bin, :httph, :httph_bin], b <- ["\r\n", "\r\na", "\n"] do
+      show(ty, b, packet_size: n)
+      show(ty, b, line_length: n)
+    end
+
     for ty <- [:http_bin, :httph_bin],
         b <- [
           "ab",
