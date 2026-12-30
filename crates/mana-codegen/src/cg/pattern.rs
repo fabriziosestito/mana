@@ -372,7 +372,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         }
                         continue;
                     }
-                    let nbytes = self.seg_bytes(f, size, scope, Some(fail))?;
+                    let nbytes = self.seg_bytes(f, size, scope, fail)?;
                     if let (
                         SegSize::Bytes(n),
                         Pattern::Lit(l @ (Literal::Int(_) | Literal::Big(_))),
@@ -604,7 +604,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     }
                     let len: IntValue<'ctx> = match size {
                         SegSize::All => self.i64t.const_int(WHOLE_BINARY, false),
-                        _ => self.seg_bytes(f, size, scope, Some(fail))?,
+                        _ => self.seg_bytes(f, size, scope, fail)?,
                     };
                     let call = self
                         .builder
@@ -715,7 +715,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         f: FunctionValue<'ctx>,
         size: &SegSize,
         scope: &mut Scope<'ctx>,
-        fail: Option<BasicBlock<'ctx>>,
+        fail: BasicBlock<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
         match size {
             SegSize::Bytes(n) => Ok(self.i64t.const_int(*n, false)),
@@ -723,53 +723,68 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             SegSize::All => Err("internal: seg_bytes on rest segment".into()),
             SegSize::Dyn { size, unit } => {
                 let v = self.compile_value(f, size, scope)?;
-                let tag = self.tag_of(v)?;
-                let is_int = self
-                    .builder
-                    .build_int_compare(
-                        IntPredicate::EQ,
-                        tag,
-                        self.i64t.const_int(TAG_SMALL, false),
-                        "sz.int",
-                    )
-                    .map_err(be)?;
-                match fail {
-                    Some(fail) => self.branch_test(f, is_int, fail)?,
-                    None => self.guard_badarg(f, is_int)?,
-                }
-                let raw = self
-                    .builder
-                    .build_right_shift(v, self.i64t.const_int(3, false), true, "sz.raw")
-                    .map_err(be)?;
-                let bits = self
-                    .builder
-                    .build_int_mul(raw, self.i64t.const_int(*unit as u64, false), "sz.bits")
-                    .map_err(be)?;
-                let low = self
-                    .builder
-                    .build_and(bits, self.i64t.const_int(7, false), "sz.low")
-                    .map_err(be)?;
-                let aligned = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, low, self.i64t.const_zero(), "sz.al")
-                    .map_err(be)?;
-                let nonneg = self
-                    .builder
-                    .build_int_compare(IntPredicate::SGE, bits, self.i64t.const_zero(), "sz.nn")
-                    .map_err(be)?;
-                let ok = self
-                    .builder
-                    .build_and(aligned, nonneg, "sz.ok")
-                    .map_err(be)?;
-                match fail {
-                    Some(fail) => self.branch_test(f, ok, fail)?,
-                    None => self.guard_badarg(f, ok)?,
-                }
-                self.builder
-                    .build_right_shift(bits, self.i64t.const_int(3, false), false, "sz.bytes")
-                    .map_err(be)
+                self.dyn_seg_bytes(f, v, *unit as u64, Some(fail))
             }
         }
+    }
+
+    /// The bytes of a segment of `size` units. A size that is not valid goes to
+    /// `fail`, or raises badarg without it. A size that is not a whole number of
+    /// bytes is valid on BEAM, so it ends the program with a message.
+    pub(crate) fn dyn_seg_bytes(
+        &self,
+        f: FunctionValue<'ctx>,
+        size: IntValue<'ctx>,
+        unit: u64,
+        fail: Option<BasicBlock<'ctx>>,
+    ) -> CgResult<IntValue<'ctx>> {
+        let check = |ok| match fail {
+            Some(fail) => self.branch_test(f, ok, fail),
+            None => self.guard_badarg(f, ok),
+        };
+        let tag = self.tag_of(size)?;
+        let small = self.i64t.const_int(TAG_SMALL, false);
+        let is_int = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, tag, small, "sz.int")
+            .map_err(be)?;
+        check(is_int)?;
+        let raw = self.untag_int(size)?;
+        let bits = self
+            .builder
+            .build_int_mul(raw, self.i64t.const_int(unit, false), "sz.bits")
+            .map_err(be)?;
+        let nonneg = self
+            .builder
+            .build_int_compare(IntPredicate::SGE, bits, self.i64t.const_zero(), "sz.nn")
+            .map_err(be)?;
+        check(nonneg)?;
+        if unit % 8 != 0 {
+            let low = self
+                .builder
+                .build_and(bits, self.i64t.const_int(7, false), "sz.low")
+                .map_err(be)?;
+            let aligned = self
+                .builder
+                .build_int_compare(IntPredicate::EQ, low, self.i64t.const_zero(), "sz.al")
+                .map_err(be)?;
+            let unaligned = self.ctx.append_basic_block(f, "sz.unaligned");
+            self.branch_test(f, aligned, unaligned)?;
+            let cont = self.builder.get_insert_block().unwrap();
+            self.builder.position_at_end(unaligned);
+            let callee = self.rt_fn("mana_rt_unaligned_segment", || {
+                let bits = BasicMetadataTypeEnum::IntType(self.i64t);
+                self.ctx.void_type().fn_type(&[bits], false)
+            });
+            self.builder
+                .build_call(callee, &[bits.into()], "")
+                .map_err(be)?;
+            self.builder.build_unreachable().map_err(be)?;
+            self.builder.position_at_end(cont);
+        }
+        self.builder
+            .build_right_shift(bits, self.i64t.const_int(3, false), false, "sz.bytes")
+            .map_err(be)
     }
 
     pub(crate) fn branch_test(

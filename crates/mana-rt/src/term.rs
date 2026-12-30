@@ -240,6 +240,13 @@ pub extern "C" fn mana_rt_unsupported(msg: *const u8, len: u64) -> ! {
     std::process::exit(1)
 }
 
+/// TODO(bitstring): a segment of `bits` bits, which is not a whole number of bytes.
+#[no_mangle]
+pub extern "C" fn mana_rt_unaligned_segment(bits: u64) -> ! {
+    let message = format!("a binary segment of {bits} bits");
+    mana_rt_unsupported(message.as_ptr(), message.len() as u64)
+}
+
 pub(crate) fn raise_badarg(ctx: &mut ProcCtx) -> u64 {
     if std::env::var_os("MANA_DEBUG_BADARG").is_some() {
         eprintln!(

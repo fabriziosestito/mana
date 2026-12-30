@@ -73,7 +73,7 @@ A binary is a boxed object with its bytes inline. A view is an object that holds
 
 The parent is stored as a term, because it moves during collections. No code may keep the data pointer across an allocation. The runtime reads both kinds through `bin_parts`.
 
-Segments must be byte-aligned (`TODO(bitstring)`).
+Segments must be byte-aligned (`TODO(bitstring)`). A function with another segment ends the program with a message when it runs. So does a segment whose size at run time is not a whole number of bytes.
 
 ## Processes and schedulers
 
@@ -248,7 +248,8 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - `file:open/2` does not support the mode `compressed`, and `zlib:inflateInit/2` does not support gzip data.
 - Standard input cannot be read.
 - `init:get_argument/1` knows `home`, `progname`, and `root`. `progname` is the name of the binary, and `root` is `/mana`, a directory that does not exist.
-- `inet` supports addresses and `gethostname/0`, but no lookup of a host.
+- `inet` supports addresses and `gethostname/0`, but no lookup of a host. There is no `gen_udp`.
+- Pattern matching and construction do not support segments that are not a whole number of bytes (see [Binaries](#binaries)).
 - `crypto` supports hashes, HMAC, and PBKDF2. Another algorithm raises an error that names it.
 - The memory of `atomics`, `counters`, and compiled regular expressions is never freed (`TODO(resources)`). A program compiles each different pattern once.
 - The hooks of `System.at_exit/1` do not run if a signal kills the main process.

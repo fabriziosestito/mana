@@ -412,13 +412,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     )
                 }
                 SegKind::Bin {
-                    size: sz @ SegSize::Dyn { .. },
+                    size: SegSize::Dyn { unit, .. },
                 }
                 | SegKind::Int {
-                    size: sz @ SegSize::Dyn { .. },
+                    size: SegSize::Dyn { unit, .. },
                 } => {
                     let szv = self.rooted_get(&rooted[2 * i + 1])?;
-                    Some(self.seg_bytes_from_value(f, szv, sz)?)
+                    Some(self.dyn_seg_bytes(f, szv, *unit as u64, None)?)
                 }
                 SegKind::Utf8 => {
                     let v = self.rooted_get(value_of(i))?;
@@ -624,56 +624,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             i += 1;
         }
         Ok(bin)
-    }
-
-    pub(crate) fn seg_bytes_from_value(
-        &self,
-        f: FunctionValue<'ctx>,
-        szv: IntValue<'ctx>,
-        size: &SegSize,
-    ) -> CgResult<IntValue<'ctx>> {
-        let SegSize::Dyn { unit, .. } = size else {
-            return Err("internal: seg_bytes_from_value on const size".into());
-        };
-        let tag = self.tag_of(szv)?;
-        let is_int = self
-            .builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                tag,
-                self.i64t.const_int(TAG_SMALL, false),
-                "sz.int",
-            )
-            .map_err(be)?;
-        self.guard_badarg(f, is_int)?;
-        let raw = self
-            .builder
-            .build_right_shift(szv, self.i64t.const_int(3, false), true, "sz.raw")
-            .map_err(be)?;
-        let bits = self
-            .builder
-            .build_int_mul(raw, self.i64t.const_int(*unit as u64, false), "sz.bits")
-            .map_err(be)?;
-        let low = self
-            .builder
-            .build_and(bits, self.i64t.const_int(7, false), "sz.low")
-            .map_err(be)?;
-        let aligned = self
-            .builder
-            .build_int_compare(IntPredicate::EQ, low, self.i64t.const_zero(), "sz.al")
-            .map_err(be)?;
-        let nonneg = self
-            .builder
-            .build_int_compare(IntPredicate::SGE, bits, self.i64t.const_zero(), "sz.nn")
-            .map_err(be)?;
-        let ok = self
-            .builder
-            .build_and(aligned, nonneg, "sz.ok")
-            .map_err(be)?;
-        self.guard_badarg(f, ok)?;
-        self.builder
-            .build_right_shift(bits, self.i64t.const_int(3, false), false, "sz.bytes")
-            .map_err(be)
     }
 
     pub(crate) fn compile_binary_const_term(
