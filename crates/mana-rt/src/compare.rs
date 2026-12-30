@@ -12,23 +12,95 @@ pub extern "C" fn mana_rt_cmp_term(_ctx: *mut ProcCtx, a: u64, b: u64) -> u64 {
     ((compare_terms(a, b, true) as i64) << 3) as u64 | TAG_SMALL
 }
 
+/// Words of two terms that a comparison still has to visit, in this order.
+struct Pending {
+    a: *const u64,
+    b: *const u64,
+    len: usize,
+    exact: bool,
+}
+
+/// The depth of a comparison is the depth of the terms, so it must not be on the
+/// stack of the process.
+struct Walk {
+    now: Pending,
+    later: smallvec::SmallVec<[Pending; 8]>,
+}
+
+impl Walk {
+    fn new(a: &u64, b: &u64, exact: bool) -> Walk {
+        Walk {
+            now: Pending {
+                a,
+                b,
+                len: 1,
+                exact,
+            },
+            later: smallvec::SmallVec::new(),
+        }
+    }
+
+    /// The next two words that are not the same.
+    #[inline]
+    fn next(&mut self) -> Option<(u64, u64)> {
+        loop {
+            while self.now.len > 0 {
+                let now = &mut self.now;
+                let (a, b) = unsafe { (*now.a, *now.b) };
+                (now.a, now.b) = unsafe { (now.a.add(1), now.b.add(1)) };
+                now.len -= 1;
+                if a != b {
+                    return Some((a, b));
+                }
+            }
+            self.now = self.later.pop()?;
+        }
+    }
+
+    /// Visits `len` words at `a` and `b` before the rest.
+    #[inline]
+    fn enter(&mut self, a: *const u64, b: *const u64, len: usize, exact: bool) {
+        let next = Pending { a, b, len, exact };
+        if self.now.len > 0 {
+            self.later.push(std::mem::replace(&mut self.now, next));
+        } else {
+            self.now = next;
+        }
+    }
+}
+
 /// The term order. With `exact`, it is the order of map keys: an integer sorts
 /// before every float, at any depth, so `Equal` means `=:=`.
 pub(crate) fn compare_terms(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
+    let mut walk = Walk::new(&a, &b, exact);
+    while let Some((a, b)) = walk.next() {
+        let c = compare_heads(a, b, &mut walk);
+        if c.is_ne() {
+            return c;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Compares what `a` and `b` hold themselves. `walk` gets the terms in them.
+#[inline]
+fn compare_heads(a: u64, b: u64, walk: &mut Walk) -> std::cmp::Ordering {
     use std::cmp::Ordering::Equal;
-    if a == b {
+    if (a & TAG_MASK, b & TAG_MASK) == (TAG_CONS, TAG_CONS) {
+        let (pa, pb) = ((a & !TAG_MASK) as *const u64, (b & !TAG_MASK) as *const u64);
+        walk.enter(pa, pb, 2, walk.now.exact);
         return Equal;
     }
     let (ra, rb) = (type_rank(a), type_rank(b));
     if ra != rb {
         return ra.cmp(&rb);
     }
-    let words = |pa: *const u64, pb: *const u64, n: usize, exact: bool| {
-        (0..n)
-            .map(|i| unsafe { compare_terms(*pa.add(i), *pb.add(i), exact) })
-            .find(|c| c.is_ne())
-            .unwrap_or(Equal)
+    let exact = walk.now.exact;
+    let mut enter = |a: *const u64, b: *const u64, len: usize, exact: bool| {
+        walk.enter(a, b, len, exact);
+        Equal
     };
+    let (pa, pb) = ((a & !TAG_MASK) as *const u64, (b & !TAG_MASK) as *const u64);
     match ra {
         0 => compare_numbers(a, b, exact),
         1 => atom_bytes(a).cmp(atom_bytes(b)),
@@ -36,45 +108,28 @@ pub(crate) fn compare_terms(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
         // The code address and the captures identify a fun. The address of the
         // closure does not: the GC moves it.
         3 => unsafe {
-            let (pa, pb) = (a as *const u64, b as *const u64);
             match (*pa & FUN_EXTERNAL != 0, *pb & FUN_EXTERNAL != 0) {
-                (true, true) => words(pa.add(2), pb.add(2), 2, exact).then((*pa).cmp(&*pb)),
+                (true, true) => {
+                    let names = |p: *const u64| (atom_bytes(*p.add(2)), atom_bytes(*p.add(3)));
+                    names(pa).cmp(&names(pb)).then((*pa).cmp(&*pb))
+                }
                 (false, false) => (*pa.add(1), *pa)
                     .cmp(&(*pb.add(1), *pb))
-                    .then_with(|| words(pa.add(2), pb.add(2), fun_captures(*pa), exact)),
+                    .then_with(|| enter(pa.add(2), pb.add(2), fun_captures(*pa), exact)),
                 (x, y) => x.cmp(&y),
             }
         },
         5 => unsafe {
-            let (pa, pb) = (a as *const u64, b as *const u64);
             let (na, nb) = ((*pa >> 8) as usize, (*pb >> 8) as usize);
             na.cmp(&nb)
-                .then_with(|| words(pa.add(1), pb.add(1), na, exact))
+                .then_with(|| enter(pa.add(1), pb.add(1), na, exact))
         },
         6 => unsafe {
-            let (pa, pb) = (a as *const u64, b as *const u64);
             let (na, nb) = ((*pa >> 8) as usize, (*pb >> 8) as usize);
-            na.cmp(&nb)
-                .then_with(|| words(pa.add(1), pb.add(1), na, true))
-                .then_with(|| words(pa.add(1 + na), pb.add(1 + na), na, exact))
-        },
-        8 => unsafe {
-            let (mut x, mut y) = (a, b);
-            loop {
-                let (px, py) = ((x & !TAG_MASK) as *const u64, (y & !TAG_MASK) as *const u64);
-                let c = compare_terms(*px, *py, exact);
-                if c.is_ne() {
-                    return c;
-                }
-                x = *px.add(1);
-                y = *py.add(1);
-                if x == y {
-                    return Equal;
-                }
-                if x & TAG_MASK != TAG_CONS || y & TAG_MASK != TAG_CONS {
-                    return compare_terms(x, y, exact);
-                }
-            }
+            na.cmp(&nb).then_with(|| {
+                enter(pa.add(1 + na), pb.add(1 + na), na, exact);
+                enter(pa.add(1), pb.add(1), na, true)
+            })
         },
         9 => unsafe { bin_bytes_unguarded(a).cmp(bin_bytes_unguarded(b)) },
         _ => Equal,
@@ -118,81 +173,64 @@ pub extern "C" fn mana_rt_eq_exact(a: u64, b: u64) -> i64 {
     if a == b {
         return 1;
     }
-    let (ta, tb) = (a & TAG_MASK, b & TAG_MASK);
-    if ta != tb {
+    if !may_hold_same(a, b) {
         return 0;
     }
-    match ta {
-        TAG_SMALL | TAG_ATOM | TAG_PID => 0,
-        _ if a == NIL || b == NIL => 0,
-        TAG_CONS => unsafe {
-            let (mut x, mut y) = (a, b);
-            loop {
-                let (px, py) = ((x & !TAG_MASK) as *const u64, (y & !TAG_MASK) as *const u64);
-                if mana_rt_eq_exact(*px, *py) == 0 {
-                    return 0;
-                }
-                x = *px.add(1);
-                y = *py.add(1);
-                if x == y {
-                    return 1;
-                }
-                if x & TAG_MASK != TAG_CONS || y & TAG_MASK != TAG_CONS {
-                    return mana_rt_eq_exact(x, y);
-                }
+    let mut walk = Walk::new(&a, &b, true);
+    while let Some((a, b)) = walk.next() {
+        if !equal_heads(a, b, &mut walk) {
+            return 0;
+        }
+    }
+    1
+}
+
+/// False for two different words if one is an immediate or the tags differ.
+#[inline]
+fn may_hold_same(a: u64, b: u64) -> bool {
+    let tag = a & TAG_MASK;
+    tag == b & TAG_MASK && matches!(tag, TAG_CONS | TAG_BOXED)
+}
+
+/// Whether `a` and `b` hold the same themselves. `walk` gets the terms in them.
+fn equal_heads(a: u64, b: u64, walk: &mut Walk) -> bool {
+    if !may_hold_same(a, b) {
+        return false;
+    }
+    let (pa, pb) = ((a & !TAG_MASK) as *const u64, (b & !TAG_MASK) as *const u64);
+    let mut enter = |first: usize, len: usize| {
+        walk.enter(
+            unsafe { pa.add(first) },
+            unsafe { pb.add(first) },
+            len,
+            true,
+        );
+        true
+    };
+    if a & TAG_MASK == TAG_CONS {
+        return enter(0, 2);
+    }
+    unsafe {
+        let (ha, hb) = (*pa, *pb);
+        let bin_kind = |h: u64| matches!(h & 0xff, KIND_BIN | KIND_SUBBIN);
+        if bin_kind(ha) || bin_kind(hb) {
+            return bin_kind(ha)
+                && bin_kind(hb)
+                && bin_bytes_unguarded(a) == bin_bytes_unguarded(b);
+        }
+        if ha != hb {
+            return false;
+        }
+        match ha & 0xff {
+            KIND_FLOAT => *pa.add(1) == *pb.add(1),
+            KIND_TUPLE => enter(1, (ha >> 8) as usize),
+            KIND_MAP => enter(1, 2 * (ha >> 8) as usize),
+            KIND_FUN => {
+                (ha & FUN_EXTERNAL != 0 || *pa.add(1) == *pb.add(1)) && enter(2, fun_captures(ha))
             }
-        },
-        TAG_BOXED => unsafe {
-            let (pa, pb) = (a as *const u64, b as *const u64);
-            let (ha, hb) = (*pa, *pb);
-            let bin_kind = |h: u64| matches!(h & 0xff, KIND_BIN | KIND_SUBBIN);
-            if bin_kind(ha) || bin_kind(hb) {
-                return (bin_kind(ha)
-                    && bin_kind(hb)
-                    && bin_bytes_unguarded(a) == bin_bytes_unguarded(b))
-                    as i64;
-            }
-            if ha != hb {
-                return 0;
-            }
-            match ha & 0xff {
-                KIND_FLOAT => (*pa.add(1) == *pb.add(1)) as i64,
-                KIND_TUPLE => {
-                    for i in 0..(ha >> 8) as usize {
-                        if mana_rt_eq_exact(*pa.add(1 + i), *pb.add(1 + i)) == 0 {
-                            return 0;
-                        }
-                    }
-                    1
-                }
-                KIND_MAP => {
-                    for i in 0..2 * (ha >> 8) as usize {
-                        if mana_rt_eq_exact(*pa.add(1 + i), *pb.add(1 + i)) == 0 {
-                            return 0;
-                        }
-                    }
-                    1
-                }
-                KIND_FUN => {
-                    if ha & FUN_EXTERNAL == 0 && *pa.add(1) != *pb.add(1) {
-                        return 0;
-                    }
-                    (0..fun_captures(ha))
-                        .all(|i| mana_rt_eq_exact(*pa.add(2 + i), *pb.add(2 + i)) == 1)
-                        as i64
-                }
-                KIND_BIGNUM => {
-                    for i in 0..(ha >> 9) as usize {
-                        if *pa.add(1 + i) != *pb.add(1 + i) {
-                            return 0;
-                        }
-                    }
-                    1
-                }
-                _ => 0,
-            }
-        },
-        _ => 0,
+            KIND_BIGNUM => (1..=(ha >> 9) as usize).all(|i| *pa.add(i) == *pb.add(i)),
+            _ => false,
+        }
     }
 }
 

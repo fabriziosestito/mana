@@ -32,8 +32,59 @@ const SMALL_ATOM_UTF8_EXT: u8 = 119;
 /// The creation of a node without distribution.
 const CREATION: u32 = 0;
 
+/// The terms that the encoder still has to write.
+enum Rest {
+    Term(u64),
+    /// The rest of a list. The tail that ends it is a term.
+    List(u64),
+    Words(*const u64, usize),
+    /// The words of the keys, the number of pairs, and the next pair.
+    Pairs(*const u64, usize, usize),
+}
+
+fn encode_atom(t: u64, out: &mut Vec<u8>) {
+    let b = atom_bytes(t);
+    if b.len() <= 255 {
+        out.push(SMALL_ATOM_UTF8_EXT);
+        out.push(b.len() as u8);
+    } else {
+        out.push(ATOM_UTF8_EXT);
+        out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(b);
+}
+
 /// The error is the local fun that has no encoding.
 pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(), u64> {
+    let mut rest = vec![Rest::Term(t)];
+    while let Some(next) = rest.pop() {
+        let t = match next {
+            Rest::Term(t) => t,
+            Rest::List(cell) if cell & TAG_MASK == TAG_CONS => {
+                let p = (cell & !TAG_MASK) as *const u64;
+                rest.push(Rest::List(unsafe { *p.add(1) }));
+                unsafe { *p }
+            }
+            Rest::List(tail) => tail,
+            Rest::Words(_, 0) => continue,
+            Rest::Words(p, n) => {
+                rest.push(Rest::Words(unsafe { p.add(1) }, n - 1));
+                unsafe { *p }
+            }
+            Rest::Pairs(_, n, i) if i == n => continue,
+            Rest::Pairs(p, n, i) => {
+                rest.push(Rest::Pairs(p, n, i + 1));
+                rest.push(Rest::Term(unsafe { *p.add(n + i) }));
+                unsafe { *p.add(i) }
+            }
+        };
+        encode_one(ctx, t, out, &mut rest)?;
+    }
+    Ok(())
+}
+
+/// Writes `t` without the terms in it, which go to `rest`.
+fn encode_one(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>, rest: &mut Vec<Rest>) -> Result<(), u64> {
     match t & TAG_MASK {
         TAG_SMALL => {
             let v = t as i64 >> 3;
@@ -57,17 +108,7 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                 out.extend_from_slice(&bytes[..n]);
             }
         }
-        TAG_ATOM => {
-            let b = atom_bytes(t);
-            if b.len() <= 255 {
-                out.push(SMALL_ATOM_UTF8_EXT);
-                out.push(b.len() as u8);
-            } else {
-                out.push(ATOM_UTF8_EXT);
-                out.extend_from_slice(&(b.len() as u16).to_be_bytes());
-            }
-            out.extend_from_slice(b);
-        }
+        TAG_ATOM => encode_atom(t, out),
         _ if t == NIL => out.push(NIL_EXT),
         TAG_CONS => {
             // A proper byte list of length ≤ 65535 encodes as STRING_EXT, as on
@@ -95,13 +136,7 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
             }
             out.push(LIST_EXT);
             out.extend_from_slice(&(len as u32).to_be_bytes());
-            let mut cur = t;
-            while cur & TAG_MASK == TAG_CONS {
-                let p = (cur & !TAG_MASK) as *const u64;
-                etf_encode(ctx, unsafe { *p }, out)?;
-                cur = unsafe { *p.add(1) };
-            }
-            etf_encode(ctx, cur, out)?;
+            rest.push(Rest::List(t));
         }
         TAG_BOXED if t != 0 => unsafe {
             let p = t as *const u64;
@@ -115,18 +150,13 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                         out.push(LARGE_TUPLE_EXT);
                         out.extend_from_slice(&(n as u32).to_be_bytes());
                     }
-                    for i in 1..=n {
-                        etf_encode(ctx, *p.add(i), out)?;
-                    }
+                    rest.push(Rest::Words(p.add(1), n));
                 }
                 KIND_MAP => {
                     let n = (*p >> 8) as usize;
                     out.push(MAP_EXT);
                     out.extend_from_slice(&(n as u32).to_be_bytes());
-                    for i in 0..n {
-                        etf_encode(ctx, *p.add(1 + i), out)?;
-                        etf_encode(ctx, *p.add(1 + n + i), out)?;
-                    }
+                    rest.push(Rest::Pairs(p.add(1), n, 0));
                 }
                 KIND_FLOAT => {
                     out.push(NEW_FLOAT_EXT);
@@ -155,8 +185,8 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                 KIND_FUN => {
                     let (module, name) = external_fun(t).ok_or(t)?;
                     out.push(EXPORT_EXT);
-                    etf_encode(ctx, module, out)?;
-                    etf_encode(ctx, name, out)?;
+                    encode_atom(module, out);
+                    encode_atom(name, out);
                     out.push(SMALL_INTEGER_EXT);
                     out.push((*p >> 8) as u8);
                 }
@@ -167,7 +197,7 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
             let (id, high) = ((t >> 4) as u32, (t >> 36) as u32);
             if t & 0xF == PID_TAG4 {
                 out.push(NEW_PID_EXT);
-                etf_encode(ctx, node_name(), out)?;
+                encode_atom(node_name(), out);
                 for word in [id, high, CREATION] {
                     out.extend_from_slice(&word.to_be_bytes());
                 }
@@ -175,7 +205,7 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                 let (creation, words) = reference_words(t);
                 out.push(NEWER_REFERENCE_EXT);
                 out.extend_from_slice(&(words.len() as u16).to_be_bytes());
-                etf_encode(ctx, node_name(), out)?;
+                encode_atom(node_name(), out);
                 for word in [creation].iter().chain(&words) {
                     out.extend_from_slice(&word.to_be_bytes());
                 }
@@ -199,10 +229,6 @@ impl<'a> EtfDec<'a> {
         self.pos += n;
         Ok(s)
     }
-    /// A bound for a claimed number of terms. Each term is at least one byte.
-    fn count(&self, claimed: usize) -> usize {
-        claimed.min(self.buf.len() - self.pos)
-    }
     pub(crate) fn u8(&mut self) -> Result<u8, ()> {
         Ok(self.take(1)?[0])
     }
@@ -214,7 +240,111 @@ impl<'a> EtfDec<'a> {
     }
 }
 
+/// A term whose items are not complete. They are the last terms of the roots.
+struct Open {
+    kind: u8,
+    first: usize,
+    items: usize,
+}
+
+impl Open {
+    /// `None` for a term without other terms in it. An empty list has a tail.
+    fn read(d: &mut EtfDec, first: usize) -> Result<Option<Open>, ()> {
+        let kind = d.u8()?;
+        let items = match kind {
+            LIST_EXT => d.u32()? as usize + 1,
+            SMALL_TUPLE_EXT => d.u8()? as usize,
+            LARGE_TUPLE_EXT => d.u32()? as usize,
+            MAP_EXT => d.u32()? as usize * 2,
+            _ => {
+                d.pos -= 1;
+                return Ok(None);
+            }
+        };
+        Ok(Some(Open { kind, first, items }))
+    }
+
+    /// Takes the items out of the roots.
+    fn close(&self, roots: &mut Roots) -> u64 {
+        let (first, n) = (self.first, self.items);
+        if self.kind == LIST_EXT {
+            let list = first + n - 1;
+            for i in (first..list).rev() {
+                let cell = roots.cons(i, list);
+                roots.set(list, cell);
+            }
+            let out = roots.get(list);
+            roots.truncate(first);
+            return out;
+        }
+        let p = alloc_nursery(roots.ctx, 1 + n);
+        let is_map = self.kind == MAP_EXT;
+        unsafe {
+            if is_map {
+                let pairs = n / 2;
+                *p = ((pairs as u64) << 8) | KIND_MAP;
+                for i in 0..pairs {
+                    *p.add(1 + i) = roots.get(first + 2 * i);
+                    *p.add(1 + pairs + i) = roots.get(first + 2 * i + 1);
+                }
+            } else {
+                *p = ((n as u64) << 8) | KIND_TUPLE;
+                for i in 0..n {
+                    *p.add(1 + i) = roots.get(first + i);
+                }
+            }
+        }
+        roots.truncate(first);
+        if is_map {
+            mana_rt_map_norm(p as u64)
+        } else {
+            p as u64
+        }
+    }
+}
+
+/// The input decides how deep the term is, so the stack of the process must not.
 pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()> {
+    let mut roots = Roots::new(ctx);
+    let mut open: Vec<Open> = Vec::new();
+    loop {
+        match Open::read(d, roots.len())? {
+            Some(term) => open.push(term),
+            None => {
+                let term = decode_flat(roots.ctx, d, safe)?;
+                roots.push(term);
+            }
+        }
+        while let Some(last) = open.pop_if(|o| roots.len() == o.first + o.items) {
+            let term = last.close(&mut roots);
+            roots.push(term);
+        }
+        if open.is_empty() {
+            return Ok(roots.get(0));
+        }
+    }
+}
+
+fn decode_atom(d: &mut EtfDec, tag: u8, safe: bool) -> Result<u64, ()> {
+    let n = match tag {
+        SMALL_ATOM_UTF8_EXT | SMALL_ATOM_EXT => d.u8()? as usize,
+        ATOM_UTF8_EXT | ATOM_EXT => d.u16()? as usize,
+        _ => return Err(()),
+    };
+    let name = d.take(n)?;
+    let name: String = if matches!(tag, ATOM_UTF8_EXT | SMALL_ATOM_UTF8_EXT) {
+        std::str::from_utf8(name).map_err(|_| ())?.to_owned()
+    } else {
+        name.iter().map(|&b| b as char).collect()
+    };
+    if name.chars().count() > ATOM_MAX_CHARS || safe && !atom_exists(name.as_bytes()) {
+        return Err(());
+    }
+    Ok(atom_intern(name.as_bytes()))
+}
+
+/// A term without other terms in it.
+fn decode_flat(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()> {
     let tag = d.u8()?;
     match tag {
         SMALL_INTEGER_EXT => Ok(((d.u8()? as i64) << 3) as u64 | TAG_SMALL),
@@ -231,132 +361,16 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             let sign = d.u8()?;
             let mag_bytes = d.take(n)?.to_vec();
             let mag = bigint::mag_from_bytes_le(&mag_bytes);
-            Ok(make_int_mag(ctx, sign == 1 && !mag.is_empty(), &mag))
+            Ok(make_int_mag(ctx, sign != 0 && !mag.is_empty(), &mag))
         }
         ATOM_UTF8_EXT | SMALL_ATOM_UTF8_EXT | ATOM_EXT | SMALL_ATOM_EXT => {
-            let n = if tag == SMALL_ATOM_UTF8_EXT || tag == SMALL_ATOM_EXT {
-                d.u8()? as usize
-            } else {
-                d.u16()? as usize
-            };
-            let name = d.take(n)?;
-            let name: String = if tag == 118 || tag == 119 {
-                std::str::from_utf8(name).map_err(|_| ())?.to_owned()
-            } else {
-                name.iter().map(|&b| b as char).collect()
-            };
-            if name.chars().count() > ATOM_MAX_CHARS {
-                return Err(());
-            }
-            if safe && !atom_exists(name.as_bytes()) {
-                return Err(());
-            }
-            Ok(atom_intern(name.as_bytes()))
+            decode_atom(d, tag, safe)
         }
         NIL_EXT => Ok(NIL),
         STRING_EXT => {
             let n = d.u16()? as usize;
             let bytes = d.take(n)?.to_vec();
             Ok(bytes_to_byte_list(ctx, &bytes))
-        }
-        LIST_EXT => {
-            let n = d.u32()? as usize;
-            let saved = ctx.roots_head;
-            let mut fr: Vec<u64> = Vec::with_capacity(3 + d.count(n));
-            fr.push(saved);
-            fr.push(0);
-            ctx.roots_head = fr.as_ptr() as u64;
-            for _ in 0..n {
-                let item = match etf_decode(ctx, d, safe) {
-                    Ok(v) => v,
-                    Err(()) => {
-                        ctx.roots_head = saved;
-                        return Err(());
-                    }
-                };
-                fr.push(item);
-                fr[1] += 1;
-            }
-            let tail = match etf_decode(ctx, d, safe) {
-                Ok(v) => v,
-                Err(()) => {
-                    ctx.roots_head = saved;
-                    return Err(());
-                }
-            };
-            fr.push(tail);
-            fr[1] += 1;
-            for i in (0..n).rev() {
-                let cell = alloc_nursery(ctx, 2);
-                unsafe {
-                    *cell = fr[2 + i];
-                    *cell.add(1) = fr[2 + n];
-                }
-                fr[2 + n] = cell as u64 | TAG_CONS;
-            }
-            ctx.roots_head = saved;
-            Ok(fr[2 + n])
-        }
-        SMALL_TUPLE_EXT | LARGE_TUPLE_EXT => {
-            let n = if tag == SMALL_TUPLE_EXT {
-                d.u8()? as usize
-            } else {
-                d.u32()? as usize
-            };
-            let saved = ctx.roots_head;
-            let mut fr: Vec<u64> = Vec::with_capacity(2 + d.count(n));
-            fr.push(saved);
-            fr.push(0);
-            ctx.roots_head = fr.as_ptr() as u64;
-            for _ in 0..n {
-                let item = match etf_decode(ctx, d, safe) {
-                    Ok(v) => v,
-                    Err(()) => {
-                        ctx.roots_head = saved;
-                        return Err(());
-                    }
-                };
-                fr.push(item);
-                fr[1] += 1;
-            }
-            let t = alloc_nursery(ctx, 1 + n);
-            unsafe {
-                *t = ((n as u64) << 8) | KIND_TUPLE;
-                for i in 0..n {
-                    *t.add(1 + i) = fr[2 + i];
-                }
-            }
-            ctx.roots_head = saved;
-            Ok(t as u64)
-        }
-        MAP_EXT => {
-            let n = d.u32()? as usize;
-            let saved = ctx.roots_head;
-            let mut fr: Vec<u64> = Vec::with_capacity(2 + d.count(2 * n));
-            fr.push(saved);
-            fr.push(0);
-            ctx.roots_head = fr.as_ptr() as u64;
-            for _ in 0..(2 * n) {
-                let item = match etf_decode(ctx, d, safe) {
-                    Ok(v) => v,
-                    Err(()) => {
-                        ctx.roots_head = saved;
-                        return Err(());
-                    }
-                };
-                fr.push(item);
-                fr[1] += 1;
-            }
-            let m = alloc_nursery(ctx, 1 + 2 * n);
-            unsafe {
-                *m = ((n as u64) << 8) | KIND_MAP;
-                for i in 0..n {
-                    *m.add(1 + i) = fr[2 + 2 * i];
-                    *m.add(1 + n + i) = fr[2 + 2 * i + 1];
-                }
-            }
-            ctx.roots_head = saved;
-            Ok(mana_rt_map_norm(m as u64))
         }
         NEW_FLOAT_EXT => {
             let bits = u64::from_be_bytes(d.take(8)?.try_into().unwrap());
@@ -372,7 +386,7 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             Ok(bytes_to_new_bin(ctx, &bytes))
         }
         NEW_PID_EXT => {
-            local_node(ctx, d)?;
+            local_node(d)?;
             let (id, high) = (d.u32()?, d.u32()?);
             if d.u32()? != CREATION || high >> 28 != 0 {
                 return Err(());
@@ -381,7 +395,7 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
         }
         NEWER_REFERENCE_EXT => {
             let words = d.u16()? as usize;
-            local_node(ctx, d)?;
+            local_node(d)?;
             let creation = d.u32()?;
             if !(1..=5).contains(&words) {
                 return Err(());
@@ -390,14 +404,20 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             reference(creation, words)
         }
         EXPORT_EXT => {
-            // Three immediate terms if they are valid. None needs a root.
-            let module = etf_decode(ctx, d, safe)?;
-            let name = etf_decode(ctx, d, safe)?;
-            let arity = etf_decode(ctx, d, safe)?;
-            let valid = [module, name].iter().all(|t| t & TAG_MASK == TAG_ATOM)
-                && arity & TAG_MASK == TAG_SMALL
-                && (0..=MAX_ARITY as i64).contains(&(arity as i64 >> 3));
-            if !valid || safe && !exports().contains_key(&(module, name, arity >> 3)) {
+            let mut atom = || {
+                let tag = d.u8()?;
+                decode_atom(d, tag, safe)
+            };
+            let (module, name) = (atom()?, atom()?);
+            let arity = match d.u8()? {
+                SMALL_INTEGER_EXT => d.u8()? as u32,
+                INTEGER_EXT => d.u32()?,
+                _ => return Err(()),
+            };
+            let arity = ((arity as u64) << 3) | TAG_SMALL;
+            if arity >> 3 > MAX_ARITY as u64
+                || safe && !exports().contains_key(&(module, name, arity >> 3))
+            {
                 return Err(());
             }
             Ok(mana_rt_make_fun(ctx, module, name, arity))
@@ -407,8 +427,9 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
 }
 
 /// There is no distribution, so a pid of another node has no meaning here.
-fn local_node(ctx: &mut ProcCtx, d: &mut EtfDec) -> Result<(), ()> {
-    if etf_decode(ctx, d, false)? == node_name() {
+fn local_node(d: &mut EtfDec) -> Result<(), ()> {
+    let tag = d.u8()?;
+    if decode_atom(d, tag, false)? == node_name() {
         Ok(())
     } else {
         Err(())

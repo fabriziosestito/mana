@@ -399,6 +399,7 @@ dependencies = [
  "sha2",
  "sha3",
  "sm3",
+ "smallvec",
 ]
 
 [[package]]
