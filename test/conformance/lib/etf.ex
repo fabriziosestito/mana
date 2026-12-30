@@ -84,5 +84,21 @@ defmodule Conf.Etf do
     counter = :atomics.new(1, [])
     :ok = :atomics.put(counter, 1, 5)
     IO.inspect(counter |> :erlang.term_to_binary() |> :erlang.binary_to_term() |> :atomics.get(1))
+
+    # The words that the first array has in another run of the program.
+    other = :erlang.binary_to_term(local_ref(1, 0, 0x200))
+    IO.inspect({is_reference(other), other == counter})
+    IO.inspect(error(fn -> :atomics.get(other, 1) end))
+    IO.inspect(error(fn -> :erlang.binary_to_term(local_ref(0x40000, 0, 0)) end))
+  end
+
+  defp error(fun) do
+    fun.()
+  rescue
+    e -> e.__struct__
+  end
+
+  defp local_ref(first, second, third) do
+    <<131, 90, 3::16, 119, 13, "nonode@nohost", 0::32, first::32, second::32, third::32>>
   end
 end

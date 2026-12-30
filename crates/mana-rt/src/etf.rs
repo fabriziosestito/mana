@@ -436,15 +436,36 @@ pub(crate) fn reference_words(t: u64) -> Reference {
     }
     let first = id as u32 & ((1 << FIRST_WORD_BITS) - 1);
     let rest = id >> FIRST_WORD_BITS;
-    (CREATION, vec![first, rest as u32, (rest >> 32) as u32])
+    let run = if t & ARRAY_REF != 0 { *RUN } else { 0 };
+    let third = (rest >> 32) as u32 | (run << THIRD_WORD_BITS);
+    (CREATION, vec![first, rest as u32, third])
 }
 
+/// The bits of the third word that a reference of this program uses.
+const THIRD_WORD_BITS: u32 = 60 - 32 - FIRST_WORD_BITS;
+
+/// The rest of the third word of an array of atomics. The arrays have the same
+/// numbers in each run, and a reference from an earlier run must not name one.
+static RUN: LazyLock<u32> = LazyLock::new(|| {
+    let mut bytes = [0; 4];
+    getrandom::getrandom(&mut bytes).expect("the system has random bytes");
+    (u32::from_ne_bytes(bytes) >> THIRD_WORD_BITS).max(1)
+});
+
 fn reference(creation: u32, words: Vec<u32>) -> Result<u64, ()> {
+    if words[0] >> FIRST_WORD_BITS != 0 {
+        return Err(());
+    }
     if let (CREATION, &[first, second, third]) = (creation, &words[..]) {
+        let run = third >> THIRD_WORD_BITS;
+        let third = third & ((1 << THIRD_WORD_BITS) - 1);
         let rest = ((third as u64) << 32) | second as u64;
         let t = (rest << (FIRST_WORD_BITS + 4)) | ((first as u64) << 4) | REF_TAG4;
-        let fits = first >> FIRST_WORD_BITS == 0 && rest >> (60 - FIRST_WORD_BITS) == 0;
-        if fits && (t & FOREIGN_REF == 0 || t & ARRAY_REF != 0) {
+        let ours = match t & ARRAY_REF {
+            0 => run == 0 && t & FOREIGN_REF == 0,
+            _ => run == *RUN,
+        };
+        if ours {
             return Ok(t);
         }
     }
