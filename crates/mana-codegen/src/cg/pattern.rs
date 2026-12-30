@@ -754,11 +754,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .builder
             .build_int_mul(raw, self.i64t.const_int(unit, false), "sz.bits")
             .map_err(be)?;
-        let nonneg = self
+        // Unsigned, so that it also excludes a negative size.
+        let most = self.i64t.const_int((1 << 60) / unit.max(1), false);
+        let in_range = self
             .builder
-            .build_int_compare(IntPredicate::SGE, bits, self.i64t.const_zero(), "sz.nn")
+            .build_int_compare(IntPredicate::ULE, raw, most, "sz.range")
             .map_err(be)?;
-        check(nonneg)?;
+        check(in_range)?;
         if unit % 8 != 0 {
             let low = self
                 .builder
