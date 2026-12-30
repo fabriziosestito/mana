@@ -543,11 +543,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let shim = self.declare_compiled(&sym, fname.arity + 1);
             share(shim.as_global_value());
             let saved_bb = self.builder.get_insert_block();
-            let msg = format!(
-                "fun {}:{}/{} is not compiled",
-                target_mod, fname.name, fname.arity
-            );
-            self.emit_unsupported_stub(shim, &msg)?;
+            let call = format!("{}:{}/{}", target_mod, fname.name, fname.arity);
+            self.emit_missing_fun(shim, &call)?;
             if let Some(bb) = saved_bb {
                 self.builder.position_at_end(bb);
             }

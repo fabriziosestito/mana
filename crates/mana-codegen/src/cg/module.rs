@@ -166,6 +166,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.emit_exit(msg)
     }
 
+    /// The body of a fun of a function that is not in the program.
+    pub(crate) fn emit_missing_fun(&self, f: FunctionValue<'ctx>, call: &str) -> CgResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let ctx = f.get_nth_param(0).unwrap().into_pointer_value();
+        let msg = format!("{}: call of missing function {call}", self.module_name);
+        let result = self.message_call("mana_rt_raise_missing", ctx, &msg)?;
+        self.builder.build_return(Some(&result)).map_err(be)?;
+        Ok(())
+    }
+
     /// The callers of `f` check for an exception. They do not after a call of a
     /// function that the analysis has found not to raise.
     fn can_raise(&self, f: FunctionValue<'ctx>) -> bool {
@@ -272,7 +283,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         what: &str,
     ) -> CgResult<IntValue<'ctx>> {
         let msg = format!("{}: {what}", self.module_name);
-        if self.can_raise(f) {
+        let caught = !self.handlers.borrow().is_empty();
+        if caught || self.can_raise(f) {
             let result = self.message_call(symbol, self.ctx_val(), &msg)?;
             return self.check_exc(f, result);
         }

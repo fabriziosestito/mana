@@ -18,11 +18,22 @@ defmodule Conf.Missing do
       _ in UndefinedFunctionError -> IO.puts("rescued")
     end
 
+    IO.inspect(contained())
+    external = &Conf.NoSuchModule.run/1
+    IO.inspect(attempt(fn -> :lists.map(external, [1]) end))
+
     {pid, ref} = spawn_monitor(fn -> exit(attempt(fn -> plain() end)) end)
 
     receive do
       {:DOWN, ^ref, :process, ^pid, reason} -> IO.inspect(reason)
     end
+  end
+
+  # It catches every error, so its callers do not check for one.
+  defp contained do
+    Conf.NoSuchModule.run()
+  catch
+    _, _ -> :contained
   end
 
   defp plain, do: Conf.NoSuchModule.other()
