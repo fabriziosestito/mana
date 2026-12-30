@@ -142,6 +142,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.next_slot.set(nvars);
         self.peak_slot.set(nvars);
         self.used_slot.set(nvars);
+        self.filled_slots.take();
         self.frame_skip.set(skip);
 
         // The number of slots is known only after the body. `patch_frame` writes
@@ -301,6 +302,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let inst = self.builder.build_store(p, v).map_err(be)?;
             let _ = inst.set_metadata(self.tbaa_frame, self.tbaa_kind);
             scope.vars.insert(name.to_string(), Binding::Slot(idx));
+            self.filled_slots.borrow_mut().insert(idx);
         } else {
             scope.vars.insert(name.to_string(), Binding::Reg(v));
         }

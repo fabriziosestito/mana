@@ -176,7 +176,7 @@ pub(crate) fn pattern_vars(p: &Pattern, out: &mut Vec<String>) {
 }
 
 /// The functions that `e` calls and does not define.
-fn free_funs(e: &Expr) -> Vec<FunName> {
+pub(crate) fn free_funs(e: &Expr) -> Vec<FunName> {
     let mut edges = Vec::new();
     collect_edges(e, &mut edges, &mut HashSet::new());
     edges
@@ -575,6 +575,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let saved_alloca = self.frame_alloca.get();
             let saved_peak = self.peak_slot.get();
             let saved_used = self.used_slot.get();
+            let saved_filled = self.filled_slots.take();
             let saved_memset = self.frame_memset.get();
             let saved_len_store = self.frame_len_store.get();
             let saved_skip = self.frame_skip.get();
@@ -603,6 +604,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.frame_alloca.set(saved_alloca);
             self.peak_slot.set(saved_peak);
             self.used_slot.set(saved_used);
+            self.filled_slots.replace(saved_filled);
             self.frame_memset.set(saved_memset);
             self.frame_len_store.set(saved_len_store);
             self.frame_skip.set(saved_skip);

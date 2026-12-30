@@ -203,6 +203,8 @@ pub(crate) struct Cg<'ctx, 'p> {
     /// The end of the temporary slots that can hold a term. It can be too low
     /// after a branch, which only delays the release of a term.
     pub(crate) used_slot: Cell<u64>,
+    /// The slots of variables that can hold a term here.
+    pub(crate) filled_slots: RefCell<BTreeSet<u64>>,
     pub(crate) liveness: RefCell<Liveness>,
     /// The operands that `patch_frame` writes.
     pub(crate) frame_alloca: Cell<Option<InstructionValue<'ctx>>>,
@@ -376,6 +378,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             next_slot: Cell::new(0),
             peak_slot: Cell::new(0),
             used_slot: Cell::new(0),
+            filled_slots: RefCell::default(),
             liveness: RefCell::default(),
             frame_alloca: Cell::new(None),
             frame_memset: Cell::new(None),

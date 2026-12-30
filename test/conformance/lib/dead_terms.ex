@@ -17,6 +17,7 @@ defmodule Conf.DeadTerms do
     IO.inspect(shadowed([1, 2, 3], 4))
     IO.inspect(captured([1, 2, 3]))
     IO.inspect(fallthrough({:c, [1, 2]}, [3]))
+    :conf_waits.go()
   end
 
   defp limited(name, fun) do

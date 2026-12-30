@@ -39,7 +39,7 @@ manac compiles only the functions that the entry point can reach. Calls through 
 
 ## Frames
 
-A function that can collect keeps its variables in a frame, and each slot of the frame is a root. Before a call that is not a tail call, codegen clears the slots that no later code reads (`cg/liveness.rs`). Otherwise a recursion that builds a list would keep every intermediate term until it returns. A cleared variable also leaves the scope of codegen, so an error in the analysis is an error of the build.
+A function that can collect keeps its variables in a frame, and each slot of the frame is a root. Before a call that is not a tail call, codegen clears the slots that no later code reads (`cg/liveness.rs`). A call of a BIF that runs a fun, such as `erlang:apply/2`, does not clear them. Otherwise a recursion that builds a list would keep every intermediate term until it returns. A cleared variable also leaves the scope of codegen, so an error in the analysis is an error of the build.
 
 ## Term representation
 

@@ -39,12 +39,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 }
                 let hbb = self.ctx.append_basic_block(f, "catch");
                 self.handlers.borrow_mut().push(hbb);
+                let mut filled = self.filled_slots.borrow().clone();
                 let v = self.compile_value(f, arg, scope);
                 self.handlers.borrow_mut().pop();
                 let v = v?;
                 let mut hscope = scope.clone();
+                filled.extend(self.filled_slots.borrow().iter());
                 self.bind_var(scope, &vars[0], v)?;
                 self.compile_tail(f, body, scope)?;
+                self.filled_slots.replace(filled);
 
                 self.builder.position_at_end(hbb);
                 let ctx = self.ctx_val();
@@ -114,7 +117,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     self.pack_args(&argv)
                 })?;
                 self.builder.position_at_end(miss);
-                let v = self.call_apply3(&rooted)?;
+                let v = self.call_apply3(&rooted, || Ok(()))?;
                 self.emit_ret(v)
             }
             Expr::Call { module, name, args }
@@ -202,11 +205,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     /// `rooted` holds the module, the function, and the arguments. The caller
-    /// checks the result.
-    fn call_apply3(&self, rooted: &[Rooted<'ctx>]) -> CgResult<IntValue<'ctx>> {
+    /// checks the result. `leave` runs when the call needs no slot any more.
+    fn call_apply3(
+        &self,
+        rooted: &[Rooted<'ctx>],
+        leave: impl FnOnce() -> CgResult<()>,
+    ) -> CgResult<IntValue<'ctx>> {
         let list = self.build_list_from_rooted(&rooted[2..])?;
         let m = self.rooted_get(&rooted[0])?;
         let fa = self.rooted_get(&rooted[1])?;
+        leave()?;
         let call = self
             .builder
             .build_call(
@@ -333,12 +341,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let merge = self.ctx.append_basic_block(f, "try.merge");
 
                 self.handlers.borrow_mut().push(hbb);
+                let mut filled = self.filled_slots.borrow().clone();
                 let v = self.compile_value(f, arg, scope);
                 self.handlers.borrow_mut().pop();
                 let v = v?;
                 let mut hscope = scope.clone();
+                filled.extend(self.filled_slots.borrow().iter());
                 self.bind_var(scope, &vars[0], v)?;
                 let bv = self.compile_value(f, body, scope)?;
+                let mut end = self.filled_slots.replace(filled);
                 let body_end = self.builder.get_insert_block().unwrap();
                 self.builder.build_unconditional_branch(merge).map_err(be)?;
 
@@ -348,6 +359,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let reason = self.mem_load(ctx, CTX_EXC_REASON, MemKind::Ctx)?;
                 self.bind_try_evars(&mut hscope, evars, class, reason, handler)?;
                 let hv = self.compile_value(f, handler, &mut hscope)?;
+                self.filled_slots.borrow_mut().append(&mut end);
                 let handler_end = self.builder.get_insert_block().unwrap();
                 self.builder.build_unconditional_branch(merge).map_err(be)?;
 
@@ -474,8 +486,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .into_int_value())
             }
             Expr::CallDyn { module, name, args } => {
+                let free = self.next_slot.get();
                 let rooted = self.eval_dyn_call(f, module, name, args, scope)?;
-                let v = self.call_apply3(&rooted)?;
+                let v = self.call_apply3(&rooted, || {
+                    self.next_slot.set(free);
+                    self.clear_dead(e, scope)
+                })?;
                 self.check_exc(f, v)
             }
             Expr::PrimOp { name, args } if name == "build_stacktrace" && args.len() == 1 => {

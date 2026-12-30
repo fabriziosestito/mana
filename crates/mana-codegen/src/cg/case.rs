@@ -139,6 +139,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.next_slot.set(wm);
                 self.bind_let(f, vars, b, scope)
             }
+            // erlc can reduce the argument to an error.
+            (_, Expr::PrimOp { name, .. }) if is_raise(name) => {
+                self.compile_value(f, arg, scope)?;
+                vars.iter()
+                    .try_for_each(|var| self.bind_var(scope, var, self.nil()))
+            }
             _ => Err("multi-value let from a non-values expression is not supported".into()),
         }
     }
@@ -343,7 +349,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
         let wm = self.next_slot.get();
         let used = self.used_slot.get();
+        // What the clauses before this one have filled.
+        let mut tested = self.filled_slots.borrow().clone();
+        let mut ends = BTreeSet::new();
         for (i, clause) in clauses.iter().enumerate() {
+            ends.append(&mut self.filled_slots.replace(tested.clone()));
             self.next_slot.set(wm);
             self.used_slot.set(used.max(self.used_slot.get()));
             self.builder.position_at_end(blocks[i]);
@@ -377,6 +387,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .map_err(be)?;
                 self.builder.position_at_end(body_bb);
             }
+            tested.extend(self.filled_slots.borrow().iter());
             match merge {
                 None => self.compile_tail(f, &clause.body, &mut cscope)?,
                 Some((merge_bb, ref mut incoming, nvals)) => {
@@ -389,6 +400,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 }
             }
         }
+
+        ends.append(&mut tested);
+        self.filled_slots.borrow_mut().append(&mut ends);
 
         self.builder.position_at_end(fail_bb);
         {

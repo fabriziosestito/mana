@@ -92,6 +92,8 @@ fn thread(e: &mut Expr, name: &FunName, acc: &str) -> CgResult<()> {
                 .try_for_each(|(_, f)| thread(&mut f.body, name, acc))?;
             thread(body, name, acc)
         }
+        // Nothing reads the result of the comprehension.
+        Expr::Lit(Literal::Atom(ok)) if ok == "ok" => Ok(()),
         Expr::Var(_) | Expr::Apply { .. } => Ok(()),
         e if raises(e) => Ok(()),
         other => Err(unexpected(other)),

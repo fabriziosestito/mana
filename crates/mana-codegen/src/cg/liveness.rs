@@ -6,7 +6,8 @@
 //!
 //! Each read gets a position in the order of evaluation. A variable is dead at a
 //! call if it has no read after the call, other than in a clause that excludes
-//! the call.
+//! the call. A read of a letrec function counts as a read of the closure that holds
+//! the variables of the function.
 
 use crate::*;
 
@@ -35,8 +36,9 @@ pub(crate) struct Liveness {
 }
 
 impl Liveness {
-    pub(crate) fn of(body: &Expr) -> Liveness {
+    pub(crate) fn of(body: &Expr, params: &[String]) -> Liveness {
         let mut walk = Walk::default();
+        walk.define(params);
         walk.apart(body);
         walk.out
     }
@@ -72,6 +74,16 @@ struct Walk {
     branch: Option<usize>,
 }
 
+/// The name of a function among the variables. No variable has a slash in its name.
+fn fun_key(f: &FunName) -> String {
+    format!("{}/{}", f.name, f.arity)
+}
+
+fn free_keys(e: &Expr, bound: &mut HashSet<String>, out: &mut BTreeSet<String>) {
+    free_vars(e, bound, out);
+    out.extend(free_funs(e).iter().map(fun_key));
+}
+
 impl Walk {
     fn read(&mut self, names: Vec<String>) {
         self.at += 1;
@@ -96,7 +108,7 @@ impl Walk {
     /// Walks an expression that the clause runs before it is chosen.
     fn test(&mut self, e: &Expr) {
         let mut free = BTreeSet::new();
-        free_vars(e, &mut HashSet::new(), &mut free);
+        free_keys(e, &mut HashSet::new(), &mut free);
         self.read(free.into_iter().collect());
     }
 
@@ -142,10 +154,15 @@ impl Walk {
     fn walk(&mut self, e: &Expr, held: &mut Vec<String>) {
         match e {
             Expr::Var(v) => held.push(v.clone()),
-            Expr::Lit(_) | Expr::FunRef { .. } => {}
+            Expr::Lit(_) => {}
+            Expr::FunRef { module, fun } => {
+                if module.is_none() {
+                    held.push(fun_key(fun));
+                }
+            }
             Expr::Fun(_) => {
                 let mut free = BTreeSet::new();
-                free_vars(e, &mut HashSet::new(), &mut free);
+                free_keys(e, &mut HashSet::new(), &mut free);
                 held.extend(free);
             }
             Expr::Tuple(items) | Expr::Values(items) => {
@@ -181,7 +198,7 @@ impl Walk {
                 let mut free = BTreeSet::new();
                 for (_, fun) in defs {
                     let mut bound = fun.params.iter().cloned().collect();
-                    free_vars(&fun.body, &mut bound, &mut free);
+                    free_keys(&fun.body, &mut bound, &mut free);
                 }
                 self.read(free.into_iter().collect());
                 self.walk(body, held);
@@ -227,7 +244,7 @@ impl Walk {
             Expr::Apply { target, args } => {
                 let held = match target {
                     ApplyTarget::Var(v) => vec![v.clone()],
-                    ApplyTarget::LocalFun(_) => Vec::new(),
+                    ApplyTarget::LocalFun(f) => vec![fun_key(f)],
                 };
                 self.call(e, args, held);
             }
@@ -259,15 +276,35 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let Some(site) = liveness.sites.get(&(e as *const Expr)) else {
             return Ok(());
         };
+        // A closure is in use if any function of its group is.
+        let mut closures: HashMap<&str, bool> = HashMap::new();
+        for (name, fun) in &scope.funs {
+            let key = fun_key(name);
+            let used = liveness.reads.contains_key(&key) && !liveness.is_dead(site, &key);
+            *closures.entry(&fun.closure).or_default() |= used;
+        }
         let mut slots = Vec::new();
-        scope.vars.retain(|name, binding| match binding {
-            Binding::Slot(slot) if liveness.is_dead(site, name) => {
-                slots.push(*slot);
-                false
+        let mut live = BTreeSet::new();
+        scope.vars.retain(|name, binding| {
+            let Binding::Slot(slot) = binding else {
+                return true;
+            };
+            let dead = match closures.get(name.as_str()) {
+                Some(used) => !used,
+                None => liveness.is_dead(site, name),
+            };
+            match dead {
+                true => slots.push(*slot),
+                false => drop(live.insert(*slot)),
             }
-            _ => true,
+            !dead
         });
+        // No later code can name a variable that is not in the scope.
+        let mut filled = self.filled_slots.borrow_mut();
+        slots.extend(filled.iter().filter(|slot| !live.contains(slot)));
+        filled.retain(|slot| live.contains(slot));
         slots.sort_unstable();
+        slots.dedup();
         let free = self.next_slot.get();
         slots.extend(free..self.used_slot.get().min(self.peak_slot.get()));
         self.used_slot.set(free);
