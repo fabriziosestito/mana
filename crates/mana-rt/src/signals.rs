@@ -650,11 +650,12 @@ pub(crate) struct SpawnOpts {
     pub(crate) monitor: Option<MonitorOpts>,
     pub(crate) priority: Option<u64>,
     pub(crate) message_queue_data: Option<u64>,
+    pub(crate) max_heap_size: Option<HeapLimit>,
 }
 
 impl SpawnOpts {
-    /// The options that set heap sizes have no effect, and `process_info` only
-    /// reports the priority and the kind of the message queue.
+    /// The options that set the first size of a heap have no effect, and
+    /// `process_info` only reports the priority.
     pub(crate) fn parse(list: u64) -> Option<SpawnOpts> {
         let mut opts = SpawnOpts::default();
         for item in list_items(list)? {
@@ -683,7 +684,10 @@ impl SpawnOpts {
                 }
                 b"async_dist" => is_one_of(value, &[b"true", b"false"]),
                 b"fullsweep_after" | b"min_heap_size" | b"min_bin_vheap_size" => size,
-                b"max_heap_size" => size || type_rank(value) == 6,
+                b"max_heap_size" => {
+                    opts.max_heap_size = Some(HeapLimit::parse(value)?);
+                    true
+                }
                 _ => false,
             };
             if !valid {

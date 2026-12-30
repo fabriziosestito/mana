@@ -172,18 +172,8 @@ fn registered_name_of(pid: usize) -> Option<u64> {
         .map(|(&name, _)| name)
 }
 
-pub(crate) fn max_heap_size(ctx: &mut ProcCtx) -> Promoted {
-    let pairs: [(&[u8], Promoted); 4] = [
-        (b"error_logger", boolean(true)),
-        (b"include_shared_binaries", boolean(false)),
-        (b"kill", boolean(true)),
-        (b"size", small(0)),
-    ];
-    shared_atom_map(ctx, &pairs)
-}
-
-fn garbage_collection(ctx: &mut ProcCtx) -> Promoted {
-    let max = max_heap_size(ctx);
+fn garbage_collection(ctx: &mut ProcCtx, p: &Process) -> Promoted {
+    let max = p.origin.max_heap_size.get().term(ctx);
     let pairs: [(&[u8], Promoted); 5] = [
         (b"max_heap_size", max),
         (b"min_bin_vheap_size", small(MIN_BIN_VHEAP_SIZE)),
@@ -309,7 +299,7 @@ fn item_value(
         b"memory" => small(std::mem::size_of::<Process>() + MIN_HEAP_SIZE * 8),
         b"heap_size" | b"total_heap_size" | b"min_heap_size" => small(MIN_HEAP_SIZE),
         b"min_bin_vheap_size" => small(MIN_BIN_VHEAP_SIZE),
-        b"garbage_collection" => garbage_collection(ctx),
+        b"garbage_collection" => garbage_collection(ctx, p),
         b"stack_size" | b"catchlevel" | b"trace" => small(0),
         b"async_dist" | b"last_calls" | b"priority_messages" => boolean(false),
         b"binary" | b"sequential_trace_token" | b"suspending" => nil(),

@@ -780,7 +780,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("garbage_collect", 0) => self.atom_term("true"),
+            ("garbage_collect", 0) => self.call_runtime(f, "mana_rt_garbage_collect", &[]),
             ("garbage_collect", 1) => self.atom_term("true"),
             ("localtime_to_universaltime", 1) => {
                 let is_dst = self.atom_term("undefined")?;

@@ -297,11 +297,14 @@ pub extern "C" fn mana_rt_process_flag(ctx: *mut ProcCtx, flag: u64, value: u64)
         b"message_queue_data" if is_one_of(value, QUEUE_DATA) => {
             origin.message_queue_data.swap(value, Ordering::Relaxed)
         }
+        b"max_heap_size" => match HeapLimit::parse(value) {
+            Some(limit) => set_heap_limit(ctx, limit).term(ctx).term(),
+            None => raise_badarg(ctx),
+        },
         // The settings below have no effect.
         b"min_heap_size" if size => small(MIN_HEAP_SIZE),
         b"min_bin_vheap_size" if size => small(MIN_BIN_VHEAP_SIZE),
         b"fullsweep_after" if size => small(FULLSWEEP_AFTER),
-        b"max_heap_size" if size || type_rank(value) == 6 => max_heap_size(ctx).term(),
         b"save_calls" if size => small(0),
         b"sensitive" | b"async_dist" if boolean => known().false_a,
         b"error_handler" if value & TAG_MASK == TAG_ATOM => atom_intern(b"error_handler"),
@@ -310,17 +313,19 @@ pub extern "C" fn mana_rt_process_flag(ctx: *mut ProcCtx, flag: u64, value: u64)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_system_flag(ctx: *mut ProcCtx, flag: u64, _value: u64) -> u64 {
+pub extern "C" fn mana_rt_system_flag(ctx: *mut ProcCtx, flag: u64, value: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if flag & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
     match atom_bytes(flag) {
-        b"backtrace_depth"
-        | b"fullsweep_after"
-        | b"min_heap_size"
-        | b"min_bin_vheap_size"
-        | b"max_heap_size" => (8 << 3) | TAG_SMALL,
+        b"backtrace_depth" | b"fullsweep_after" | b"min_heap_size" | b"min_bin_vheap_size" => {
+            (8 << 3) | TAG_SMALL
+        }
+        b"max_heap_size" => match HeapLimit::parse(value) {
+            Some(limit) => limit.set_for_system().term(ctx).term(),
+            None => raise_badarg(ctx),
+        },
         _ => raise_badarg(ctx),
     }
 }

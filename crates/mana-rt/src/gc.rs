@@ -60,6 +60,9 @@ pub(crate) fn term_in_nursery(ctx: &ProcCtx, t: u64) -> bool {
 pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 {
     let ctx = unsafe { &mut *ctx };
     let words = words as usize;
+    if let Some(p) = alloc_watched(ctx, words) {
+        return p;
+    }
     park_if_stw(ctx);
     let promoted = minor_collect(ctx);
     major_collect_if_full(ctx);
@@ -78,6 +81,9 @@ pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 
         ctx.nursery_words = grow_to;
         ctx.heap_top = nursery;
         ctx.heap_end = unsafe { nursery.add(grow_to) };
+        if !ctx.watched_from.is_null() {
+            watch_heap(ctx);
+        }
     }
     unsafe {
         let p = ctx.heap_top;
@@ -133,6 +139,7 @@ pub(crate) fn walk_proc_shared_roots(p: &mut Process, mut f: impl FnMut(*mut u64
 
 pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
     ctx.error_site = None;
+    let watched = unwatch_heap(ctx);
     let g = ctx.global;
     let used_before = g.old_used.load(Ordering::Relaxed);
     let allocated = (ctx.heap_top as usize - ctx.nursery_start as usize) / 8;
@@ -203,6 +210,9 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
         unsafe { poison(ctx.nursery_start, ctx.heap_top) };
     }
     ctx.heap_top = ctx.nursery_start;
+    if watched {
+        watch_heap(ctx);
+    }
     if g.gc_verify {
         verify_after_minor(ctx);
     }

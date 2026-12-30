@@ -245,10 +245,10 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
             pair(ctx, atom(b"min_bin_vheap_size"), size)
         }
         b"fullsweep_after" => pair(ctx, atom(b"fullsweep_after"), int(FULLSWEEP_AFTER as u64)),
-        b"max_heap_size" => max_heap_size(ctx),
+        b"max_heap_size" => HeapLimit::of_system().term(ctx),
         b"garbage_collection" => {
             let sizes: [(&[u8], usize); 4] = [
-                (b"max_heap_size", 0),
+                (b"max_heap_size", HeapLimit::of_system().size()),
                 (b"min_bin_vheap_size", MIN_BIN_VHEAP_SIZE),
                 (b"min_heap_size", MIN_HEAP_SIZE),
                 (b"fullsweep_after", FULLSWEEP_AFTER),

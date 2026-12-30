@@ -103,6 +103,12 @@ Each scheduler owns a nursery. All schedulers share one old space. A minor colle
 - A row of ETS, a persistent term, a value in the environment of an application, and the message of a timer each live in a block of their own. A block holds a complete copy of the term and never moves. A collection does not trace the blocks that belong to a table, so a large table does not make a pause longer.
 - When a table drops a block, a process can still hold a pointer into it, so the runtime retires the block and does not free it. A major collection sorts the retired blocks by address before it stops the schedulers. For each live pointer that leads out of the old space, it looks for the retired block around the address. After the trace it frees the blocks that it did not find. The size of the retired blocks counts toward the limit that starts a major collection.
 
+### Heap limits
+
+No part of the old space belongs to one process, so the runtime has no size for the heap of a process. For a process with `max_heap_size`, it traces the live words from the roots of the process: its stack frames, its dictionary, and its mailbox unless `message_queue_data` is `off_heap`. Shared terms count once. A binary of more than 64 bytes counts as a reference unless `include_shared_binaries` is set. The trace moves nothing and needs no pause.
+
+The runtime lowers the end of the nursery for such a process, so the process enters the slow path of the allocator after it has allocated the words that it may still grow, and at least a quarter of the limit. Then the trace runs. So the limit does not depend on the size of the nursery, a process without a limit pays nothing per allocation, and the cost of the traces stays proportional to what the process allocates.
+
 ### Effect analysis
 
 A whole-program analysis decides which functions may collect and which may raise. A function that cannot collect gets no root frame. A call that cannot raise gets no exception check.
@@ -238,4 +244,5 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - `term_to_binary` does not support a local fun and raises an error that names it. `binary_to_term` accepts a reference of another program. Like an atom, such a reference is never freed.
 - An `--entry` build knows the applications of `elixir -e`, the project with its dependencies, and the common ones of OTP. The callback module of an application of OTP or Elixir never runs, and `Application.spec(App, :mod)` is `[]` for those that `elixir -e` does not start.
 - Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
+- `max_heap_size` limits the live words of a process (see [Heap limits](#heap-limits)). BEAM also counts the garbage and the stack, so a process can grow further here before it ends. The report of `error_logger` goes to standard error.
 - There is no distribution.

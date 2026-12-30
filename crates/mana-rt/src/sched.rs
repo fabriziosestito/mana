@@ -87,8 +87,7 @@ pub(crate) struct Process {
     pub(crate) queue_reply: Mutex<Option<Option<QueueInfo>>>,
 }
 
-/// What `process_info` tells of the start of a process, and the settings that
-/// have no effect here.
+/// What `process_info` tells of the start of a process, and its settings.
 pub(crate) struct Origin {
     pub(crate) parent: Option<usize>,
     pub(crate) module: u64,
@@ -96,6 +95,7 @@ pub(crate) struct Origin {
     pub(crate) arity: usize,
     pub(crate) priority: AtomicU64,
     pub(crate) message_queue_data: AtomicU64,
+    pub(crate) max_heap_size: ProcessLimit,
     /// The pid of the group leader, or 0 for the one of the runtime.
     pub(crate) group_leader: AtomicU64,
 }
@@ -110,6 +110,7 @@ impl Origin {
             arity: 2,
             priority: AtomicU64::new(known().normal),
             message_queue_data: AtomicU64::new(atom_intern(b"on_heap")),
+            max_heap_size: ProcessLimit::new(HeapLimit::of_system()),
             group_leader: AtomicU64::new(0),
         }
     }
@@ -266,6 +267,9 @@ pub struct ProcCtx {
     /// collection. Only these can have young fields.
     pub(crate) fresh_eternals: Vec<(usize, bool)>,
     pub(crate) error_site: Option<ErrorSite>,
+    /// The place of `heap_top` since when the allocations of the current
+    /// process are not counted, or null if the process has no heap limit.
+    pub(crate) watched_from: *mut u64,
 }
 
 const _: () = {
@@ -374,6 +378,7 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
         retired: VecDeque::new(),
         fresh_eternals: Vec::new(),
         error_site: None,
+        watched_from: std::ptr::null_mut(),
     }));
     global.scheds[sched_id]
         .ctx_addr
@@ -608,7 +613,9 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         let mut coro = p.coro.take().unwrap();
         counters.running.store(true, Ordering::Relaxed);
         enter_stack(p.stack_guard, pid);
+        watch_heap(ctx);
         let resumed = coro.resume(());
+        unwatch_heap(ctx);
         leave_stack();
         exit_if_stopped();
         let spent = (REDUCTIONS_PER_SLICE - ctx.reductions).max(1) as u64;
@@ -641,6 +648,13 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                         drop(st);
                         ctx.run_q.push_back(pid);
                     }
+                }
+            }
+            // Its last allocations were too large, and it did not yield since.
+            CoroutineResult::Return(_) if p.origin.max_heap_size.reached() => {
+                let killed = Promoted::immediate(known().killed);
+                if end_killed(ctx, pid, killed, root_result.as_deref_mut()) {
+                    return;
                 }
             }
             CoroutineResult::Return(v) => {
