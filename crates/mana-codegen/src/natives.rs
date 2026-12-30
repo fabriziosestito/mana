@@ -130,6 +130,16 @@ pub(crate) const SERVERS: &[Server] = &[
         ],
     },
     Server {
+        behaviour: Behaviour::Own,
+        name: "kernel_safe_sup",
+        module: "Elixir.Mana.KernelSafeSup",
+        arg: None,
+        clients: &[
+            ("dets_server", "ensure_started", 0),
+            ("disk_log_server", "ensure_started", 0),
+        ],
+    },
+    Server {
         behaviour: Behaviour::GenServer,
         name: "timer_server",
         module: "timer",
@@ -242,6 +252,7 @@ fn file_nif(module: &str, name: &str) -> Option<&'static str> {
         "read_nif" => "mana_rt_prim_file_read",
         "write_nif" => "mana_rt_prim_file_write",
         "pread_nif" => "mana_rt_prim_file_pread",
+        "ipread_s32bu_p32bu_nif" => "mana_rt_prim_file_ipread",
         "pwrite_nif" => "mana_rt_prim_file_pwrite",
         "seek_nif" => "mana_rt_prim_file_seek",
         "sync_nif" => "mana_rt_prim_file_sync",

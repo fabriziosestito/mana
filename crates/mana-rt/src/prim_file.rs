@@ -273,6 +273,49 @@ pub extern "C" fn mana_rt_prim_file_pread(
     })
 }
 
+/// Reads a header at `offset`, which is the size and the position of the data,
+/// and then the data. `dets` reads its objects with it.
+#[no_mangle]
+pub extern "C" fn mana_rt_prim_file_ipread(
+    ctx: *mut ProcCtx,
+    file: u64,
+    offset: u64,
+    max: u64,
+) -> u64 {
+    finish(ctx, |ctx| {
+        let (offset, max) = (unsigned_arg(offset)?, unsigned_arg(max)?);
+        let eof = atom_intern(b"eof");
+        let read = with_file(file, |f| {
+            let read_at = |size: usize, at: u64| {
+                read_full(vec![0; size], |buf, got| f.read_at(buf, at + got as u64))
+            };
+            let header = read_at(8, offset)?;
+            let Ok(header) = <[u8; 8]>::try_from(header) else {
+                return Ok(None);
+            };
+            let header = u64::from_be_bytes(header);
+            let (size, at) = (header >> 32, header & 0xffff_ffff);
+            if size > max {
+                return Ok(None);
+            }
+            Ok(Some((size, at, read_at(size as usize, at)?)))
+        })?;
+        Ok(match read {
+            Err(e) => err_tuple(ctx, &e),
+            Ok(None) => eof,
+            Ok(Some((size, at, data))) => {
+                let data = match data.is_empty() {
+                    true => Promoted::immediate(eof),
+                    false => shared_bin(ctx, &data),
+                };
+                let [size, at] = [size, at].map(|v| Promoted::immediate(small(v as i64)));
+                let found = shared_tuple(ctx, &[size, at, data]);
+                pair_term(ctx, b"ok", found.term())
+            }
+        })
+    })
+}
+
 /// The open file of a `#file_descriptor{}` of `prim_file`.
 pub(crate) fn raw_file(fd: u64) -> Option<std::io::Result<Arc<File>>> {
     let &[tag, module, data] = tuple_elems(fd)? else {

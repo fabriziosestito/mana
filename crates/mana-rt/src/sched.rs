@@ -585,14 +585,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         let p = unsafe { proc_mut(cell) };
         let killed = p.lstate.lock().pending_kill;
         if let Some(reason) = killed {
-            process_death(ctx, pid, reason);
-            if pid == 0 {
-                // As for an uncaught exit in the main process.
-                ctx.exc_class = atom_intern(b"exit");
-                ctx.exc_reason = reason.term();
-                if let Some(out) = root_result.as_deref_mut() {
-                    *out = EXC_SENTINEL;
-                }
+            if end_killed(ctx, pid, reason, root_result.as_deref_mut()) {
                 return;
             }
             continue;
@@ -638,14 +631,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                 p.dirty.store(true, Ordering::Release);
                 let killed = p.lstate.lock().pending_kill;
                 if let Some(reason) = killed {
-                    process_death(ctx, pid, reason);
-                    if pid == 0 {
-                        // As for an uncaught exit in the main process.
-                        ctx.exc_class = atom_intern(b"exit");
-                        ctx.exc_reason = reason.term();
-                        if let Some(out) = root_result.as_deref_mut() {
-                            *out = EXC_SENTINEL;
-                        }
+                    if end_killed(ctx, pid, reason, root_result.as_deref_mut()) {
                         return;
                     }
                 } else {
@@ -690,6 +676,26 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         ctx.exc_class = 0;
         ctx.exc_reason = 0;
     }
+}
+
+/// Ends a process that a signal ends. Returns whether the program ends too.
+fn end_killed(
+    ctx: &mut ProcCtx,
+    pid: usize,
+    reason: Promoted,
+    root_result: Option<&mut u64>,
+) -> bool {
+    process_death(ctx, pid, reason);
+    if pid != 0 || init_ends_program() {
+        return false;
+    }
+    // As for an uncaught exit in the main process.
+    ctx.exc_class = atom_intern(b"exit");
+    ctx.exc_reason = reason.term();
+    if let Some(out) = root_result {
+        *out = EXC_SENTINEL;
+    }
+    true
 }
 
 /// The reason that the links and monitors see for an uncaught exception.

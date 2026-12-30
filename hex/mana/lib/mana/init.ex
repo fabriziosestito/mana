@@ -54,8 +54,15 @@ defmodule Mana.Init do
         send(controller, {:EXIT, self(), :shutdown})
 
         receive do
-          {:EXIT, ^controller, _reason} -> :erlang.halt(status)
+          {:EXIT, ^controller, _reason} -> :ok
         end
+
+        # It closes the open tables of `dets` and the logs of `disk_log`.
+        if Process.whereis(:kernel_safe_sup) do
+          :gen_server.stop(:kernel_safe_sup, :shutdown, :infinity)
+        end
+
+        :erlang.halt(status)
 
       {:EXIT, ^controller, reason} ->
         # The time that BEAM gives other processes to write their output.

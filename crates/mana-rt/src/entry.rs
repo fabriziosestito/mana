@@ -130,6 +130,13 @@ fn stop_message(ctx: &mut ProcCtx, status: Promoted) -> Promoted {
     shared_tuple(ctx, &[stop, reason])
 }
 
+/// Whether `init:stop` has stopped the applications. From then on, the end of
+/// the main process does not change the status.
+pub(crate) fn init_ends_program() -> bool {
+    let registered = |name: &[u8]| whereis_id(atom_intern(name)).is_some();
+    registered(b"init") && !registered(b"application_controller")
+}
+
 pub(crate) fn exit_if_stopped() {
     let status = STOP.load(Ordering::Relaxed);
     if status >= 0 {
