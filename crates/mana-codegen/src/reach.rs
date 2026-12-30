@@ -74,6 +74,8 @@ pub(crate) struct Reach {
     pub servers: Vec<&'static Server>,
 }
 
+/// `logger` keeps the logger in a program that does not use it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn reachable_funs(
     units: &[ModuleUnit],
     entry_mod: &str,
@@ -82,7 +84,61 @@ pub(crate) fn reachable_funs(
     seed_exports: &[String],
     project_modules: &[String],
     missing_report: Option<&Path>,
+    logger: bool,
 ) -> CgResult<Reach> {
+    let all: Vec<&ModuleUnit> = units.iter().collect();
+    let silent: Vec<&ModuleUnit> = all
+        .iter()
+        .copied()
+        .filter(|u| u.summary.name != LOGGER)
+        .collect();
+    let walk = |units: &[&ModuleUnit], mode: LoggerMode| {
+        reach(
+            units,
+            entry_mod,
+            entry,
+            poisoned,
+            seed_exports,
+            project_modules,
+            missing_report,
+            mode,
+        )
+    };
+    if !logger {
+        if let Some(reach) = walk(&silent, LoggerMode::Silent)? {
+            return Ok(reach);
+        }
+    }
+    let mode = if logger {
+        LoggerMode::Forced
+    } else {
+        LoggerMode::Used
+    };
+    Ok(walk(&all, mode)?.expect("only a silent program can turn out to log"))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LoggerMode {
+    /// The program has no logger. The walk ends without a result at the first
+    /// function of the project or of a dependency that uses it.
+    Silent,
+    Used,
+    /// The program starts the logger also if nothing calls it.
+    Forced,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reach(
+    units: &[&ModuleUnit],
+    entry_mod: &str,
+    entry: &FunName,
+    poisoned: &HashMap<String, String>,
+    seed_exports: &[String],
+    project_modules: &[String],
+    missing_report: Option<&Path>,
+    logger: LoggerMode,
+) -> CgResult<Option<Reach>> {
+    let silent = logger == LoggerMode::Silent;
     let defs: HashMap<(&str, &FunName), &summary::FunSummary> = units
         .iter()
         .flat_map(|u| {
@@ -197,6 +253,22 @@ pub(crate) fn reachable_funs(
             let fun = defs[&(module.as_str(), &fname)];
             any_fun_dyn |= fun.fun_dyn;
             let in_project = project_set.contains(module.as_str());
+            // Nothing starts the modules of the logger itself.
+            let otp = !in_project && !is_logger(&module);
+            if silent && otp && fun.edges.iter().any(needs_logger) {
+                note_logger(&module, &fname);
+                return Ok(None);
+            }
+            if silent && in_project {
+                // The default `handle_info/2` of `use GenServer` logs this label.
+                let default = |a: &String| a == "no_handle_info";
+                let names_it = fun.atoms.iter().any(|a| is_logger(a));
+                if (names_it || fun.edges.iter().any(uses_logger)) && !fun.atoms.iter().any(default)
+                {
+                    note_logger(&module, &fname);
+                    return Ok(None);
+                }
+            }
             for a in &fun.atoms {
                 atoms_seen.insert(a);
                 if in_project {
@@ -347,6 +419,9 @@ pub(crate) fn reachable_funs(
         for (edge, module, fname) in edges.drain(..) {
             let (tmod, tfun) = match edge {
                 Edge::Local(f) => (module.clone(), f),
+                Edge::Remote(m, _) | Edge::RemoteAnyArity(m, _) if silent && m == LOGGER => {
+                    continue
+                }
                 Edge::Remote(m, f) if is_bif(&m, &f.name, f.arity) || is_native_module(&m) => {
                     continue
                 }
@@ -443,7 +518,7 @@ pub(crate) fn reachable_funs(
             }
         }
         for server in SERVERS {
-            if servers.iter().any(|s| s.name == server.name) {
+            if servers.iter().any(|s| s.name == server.name) || silent && server.name == LOGGER {
                 continue;
             }
             let fun = |(module, name, arity): (&str, &str, usize)| {
@@ -454,9 +529,10 @@ pub(crate) fn reachable_funs(
             let own = |(m, f): &(String, FunName)| {
                 m == server.module && defs.contains_key(&(m.as_str(), f))
             };
+            let forced = logger == LoggerMode::Forced && server.name == LOGGER;
             let Some((client, call)) = reached
                 .into_iter()
-                .find(|key| seen.contains(key) || own(key))
+                .find(|key| forced || seen.contains(key) || own(key))
             else {
                 continue;
             };
@@ -532,6 +608,7 @@ pub(crate) fn reachable_funs(
         .keys()
         .chain(missing_funs.keys())
         .cloned()
+        .chain(silent.then(|| LOGGER.to_string()))
         .collect();
     if std::env::var("MANA_DEBUG_SEED").is_ok() {
         eprintln!(
@@ -545,12 +622,36 @@ pub(crate) fn reachable_funs(
                 .any(|(m, _)| m == "Elixir.String.Chars.Integer"),
         );
     }
-    Ok(Reach {
+    Ok(Some(Reach {
         funs: seen,
         missing: missing_set,
         dyn_natives,
         servers,
-    })
+    }))
+}
+
+fn note_logger(module: &str, fun: &FunName) {
+    if std::env::var_os("MANA_DEBUG_LOOP").is_some() {
+        let FunName { name, arity } = fun;
+        eprintln!("manac: note: {module}:{name}/{arity} uses the logger");
+    }
+}
+
+/// Whether the call has no answer in a program without the logger. Only a handler
+/// formats a report.
+fn needs_logger(edge: &Edge) -> bool {
+    match edge {
+        Edge::Remote(m, f) => {
+            let format = matches!(f.name.as_str(), "format_otp_report" | "format_report");
+            m == LOGGER && !format && silent_log(&f.name, f.arity).is_none()
+        }
+        Edge::RemoteAnyArity(m, _) => m == LOGGER,
+        _ => false,
+    }
+}
+
+fn uses_logger(edge: &Edge) -> bool {
+    matches!(edge, Edge::Remote(m, _) | Edge::RemoteAnyArity(m, _) if is_logger(m))
 }
 
 pub(crate) fn collect_atom_arg_pairs(e: &Expr, out: &mut Vec<(String, String)>) {

@@ -64,7 +64,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 if !is_bif(module, name, args.len()) && !is_native_module(module) =>
             {
                 if self.is_missing(module, name, args.len()) {
-                    let v = self.emit_missing_call_abort(f, module, name, args.len())?;
+                    let v = self.compile_missing_call(f, module, name, args, scope)?;
                     self.builder.build_return(Some(&v)).map_err(be)?;
                     return Ok(());
                 }
@@ -383,7 +383,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 } else if is_bif(module, name, args.len()) {
                     self.compile_bif(f, module, name, args, scope)
                 } else if self.is_missing(module, name, args.len()) {
-                    self.emit_missing_call_abort(f, module, name, args.len())
+                    self.compile_missing_call(f, module, name, args, scope)
                 } else {
                     let callee = self.remote_fn(module, name, args.len());
                     let may_raise = self.raise_set.contains(&(

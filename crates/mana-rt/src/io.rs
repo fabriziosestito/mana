@@ -8,6 +8,29 @@ pub extern "C" fn mana_rt_display(term: u64) {
     let _ = std::io::stdout().write_all(&out);
 }
 
+#[no_mangle]
+pub extern "C" fn mana_rt_display_string1(ctx: *mut ProcCtx, text: u64) -> u64 {
+    mana_rt_display_string(ctx, atom_intern(b"stdout"), text)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_display_string(ctx: *mut ProcCtx, device: u64, text: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut out = Vec::new();
+    if device & TAG_MASK != TAG_ATOM || chardata_flatten(text, &mut out).is_err() {
+        return raise_badarg(ctx);
+    }
+    let written = match atom_bytes(device) {
+        b"stdout" => write_device(atom_intern(b"user"), &out),
+        b"stderr" => write_device(atom_intern(b"standard_error"), &out),
+        _ => return raise_badarg(ctx),
+    };
+    match written {
+        Ok(()) => known().true_a,
+        Err(_) => raise_badarg(ctx),
+    }
+}
+
 /// Whether `write_device` can write to the device.
 #[no_mangle]
 pub extern "C" fn mana_rt_io_is_standard(device: u64) -> u64 {

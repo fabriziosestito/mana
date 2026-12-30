@@ -160,6 +160,27 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.emit_call_abort(f, &format!("call of missing function {call}"))
     }
 
+    /// A call of a function that is not in the program.
+    pub(crate) fn compile_missing_call(
+        &self,
+        f: FunctionValue<'ctx>,
+        module: &str,
+        name: &str,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        match silent_log(name, args.len()) {
+            Some(result) if module == LOGGER => {
+                self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+                match result {
+                    "[]" => Ok(self.nil()),
+                    atom => self.atom_term(atom),
+                }
+            }
+            _ => self.emit_missing_call_abort(f, module, name, args.len()),
+        }
+    }
+
     /// Aborts when the call is reached, and lets the rest of the function
     /// compile.
     pub(crate) fn emit_call_abort(

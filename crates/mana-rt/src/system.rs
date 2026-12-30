@@ -312,6 +312,17 @@ pub extern "C" fn mana_rt_process_flag(ctx: *mut ProcCtx, flag: u64, value: u64)
     }
 }
 
+/// Where the messages of the emulator go: a pid, `undefined`, or 0 for the process
+/// `logger`.
+static SYSTEM_LOGGER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn system_logger() -> Option<usize> {
+    match SYSTEM_LOGGER.load(Ordering::Relaxed) {
+        0 => whereis_id(atom_intern(b"logger")),
+        set => pid_id(set),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_system_flag(ctx: *mut ProcCtx, flag: u64, value: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -326,6 +337,18 @@ pub extern "C" fn mana_rt_system_flag(ctx: *mut ProcCtx, flag: u64, value: u64) 
             Some(limit) => limit.set_for_system().term(ctx).term(),
             None => raise_badarg(ctx),
         },
+        b"system_logger" => {
+            let logger = atom_intern(b"logger");
+            let set = match value {
+                v if v == logger => 0,
+                v if v == known().undefined || pid_id(v).is_some() => v,
+                _ => return raise_badarg(ctx),
+            };
+            match SYSTEM_LOGGER.swap(set, Ordering::Relaxed) {
+                0 => logger,
+                old => old,
+            }
+        }
         _ => raise_badarg(ctx),
     }
 }
@@ -914,7 +937,7 @@ pub extern "C" fn mana_rt_time(ctx: *mut ProcCtx) -> u64 {
     local_part(ctx, 1)
 }
 
-fn unix_nanos() -> i128 {
+pub(crate) fn unix_nanos() -> i128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as i128)

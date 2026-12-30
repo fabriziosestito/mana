@@ -76,8 +76,8 @@ defmodule Conf.DynBif do
   defp system_modules do
     logger = id(:logger)
     show(logger.set_process_metadata(%{a: 1}))
-    show(apply(logger, id(:unset_process_metadata), []))
-    show(apply(logger, id(:get_process_metadata), []))
+    show(logger.unset_process_metadata())
+    show(logger.get_process_metadata())
     show(apply(id(:erts_internal), id(:cmp_term), [1, 1.0]))
     show(apply(id(:erts_internal), :map_next, [0, %{a: 1}, []]))
     show(apply(id(:init), id(:get_argument), [:no_such_flag]))

@@ -128,6 +128,10 @@ pub struct CompileStats {
 /// line `call FUNCTION ARITY` for every call that names its function and not
 /// its module, so that the reader can look for a module of OTP that such a call
 /// can reach.
+///
+/// The program contains the logger of OTP and Elixir if `logger` is true or if
+/// reachable code of `project_modules` names it. Otherwise the calls of OTP do
+/// nothing.
 pub fn compile_program(
     units: &[ModuleUnit],
     entry_mod: &str,
@@ -139,6 +143,7 @@ pub fn compile_program(
     seed_exports: &[String],
     project_modules: &[String],
     missing_report: Option<&Path>,
+    logger: bool,
 ) -> CgResult<(Vec<PathBuf>, CompileStats)> {
     if entry.arity != 0 {
         return Err(format!(
@@ -171,6 +176,7 @@ pub fn compile_program(
         seed_exports,
         project_modules,
         missing_report,
+        logger,
     )?;
     let reach_s = t.elapsed().as_secs_f64();
     if std::env::var_os("MANA_DEBUG_REACH").is_some() {

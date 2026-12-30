@@ -1,5 +1,8 @@
 import Config
 
+# The time stamps of the reports differ.
+config :logger, level: :none
+
 config :boot_app, from_config: 2, from_runtime: 2
 config :boot_dep, greeting: "configured"
 

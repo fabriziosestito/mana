@@ -14,8 +14,8 @@
 //!
 //! `--missing-report FILE` writes the modules that the program names but the
 //! inputs do not hold to FILE instead of stderr. `--project-module MODULE`
-//! names a module of the project or of a dependency. `compile_program`
-//! documents both.
+//! names a module of the project or of a dependency. `--logger` keeps the
+//! logger in a program that does not name it. `compile_program` documents them.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,7 @@ fn run() -> Result<(), String> {
     let mut native_manifest: Option<PathBuf> = None;
     let mut native_objs: Vec<PathBuf> = Vec::new();
     let mut missing_report: Option<PathBuf> = None;
+    let mut logger = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -80,6 +81,7 @@ fn run() -> Result<(), String> {
                 args.next()
                     .ok_or("--project-module requires a module name")?,
             ),
+            "--logger" => logger = true,
             "-h" | "--help" => {
                 println!("usage: manac [-o OUT] [--entry [MODULE:]FUN/ARITY] [--emit-ir] FILES...");
                 return Ok(());
@@ -196,6 +198,7 @@ fn run() -> Result<(), String> {
         &seed_exports,
         &project_modules,
         missing_report.as_deref(),
+        logger,
     )?;
 
     let t_link = std::time::Instant::now();

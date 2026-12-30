@@ -77,9 +77,44 @@ impl Behaviour {
     pub(crate) fn optional_callbacks(self) -> &'static [(&'static str, usize)] {
         match self {
             Behaviour::GenServer | Behaviour::GenEvent => &[("handle_info", 2), ("terminate", 2)],
-            Behaviour::Own => &[],
+            // For the logger, the runtime calls `ready` after the start of all
+            // servers, and `flush` before the program ends.
+            Behaviour::Own => &[("ready", 0), ("flush", 0)],
         }
     }
+}
+
+/// The module and the server of the logger. All of OTP calls it, so the program
+/// contains it only if the project or a dependency uses it.
+pub(crate) const LOGGER: &str = "logger";
+
+/// The modules that make a program with the logger out of the one that names
+/// them.
+pub(crate) fn is_logger(module: &str) -> bool {
+    matches!(module, LOGGER | "error_logger" | "Elixir.Logger")
+        || module.starts_with("logger_")
+        || module.starts_with("Elixir.Logger.")
+}
+
+/// The result of a function of `logger` in a program without the logger. Only OTP
+/// and Elixir call it there.
+pub(crate) fn silent_log(name: &str, arity: usize) -> Option<&'static str> {
+    Some(match (name, arity) {
+        ("allow", 2) => "false",
+        // `ssl` logs unless this is the answer.
+        ("compare_levels", 2) => "gt",
+        ("get_module_level", 1) => "[]",
+        ("get_process_metadata", 0) => "undefined",
+        ("set_process_metadata" | "update_process_metadata", 1)
+        | ("unset_process_metadata", 0)
+        | ("log", 2..=4)
+        | ("macro_log", 3..=5) => "ok",
+        (
+            "emergency" | "alert" | "critical" | "error" | "warning" | "notice" | "info" | "debug",
+            1..=3,
+        ) => "ok",
+        _ => return None,
+    })
 }
 
 pub(crate) const SERVERS: &[Server] = &[
@@ -93,6 +128,21 @@ pub(crate) const SERVERS: &[Server] = &[
             ("application_controller", "call", 1),
             ("application_controller", "call", 2),
             ("application_controller", "start_application_request", 2),
+        ],
+    },
+    // `config/runtime.exs` can call it.
+    Server {
+        behaviour: Behaviour::Own,
+        name: LOGGER,
+        module: "Elixir.Mana.Logger",
+        arg: None,
+        clients: &[
+            ("logger_config", "allow", 1),
+            ("logger_config", "allow", 2),
+            ("logger_config", "get", 1),
+            ("logger_config", "get", 2),
+            ("logger_config", "get", 3),
+            ("logger_server", "call", 1),
         ],
     },
     // The task generates `start/0` if the program sets its config at the start.
@@ -296,6 +346,8 @@ fn file_nif(module: &str, name: &str) -> Option<&'static str> {
 pub(crate) fn runtime_bif(name: &str, arity: usize) -> Option<&'static str> {
     Some(match (name, arity) {
         ("iolist_to_iovec", 1) => "mana_rt_iolist_to_iovec",
+        ("display_string", 1) => "mana_rt_display_string1",
+        ("display_string", 2) => "mana_rt_display_string",
         ("md5", 1) => "mana_rt_md5",
         ("open_port", 2) => "mana_rt_open_port",
         ("port_close", 1) => "mana_rt_port_close",
@@ -466,13 +518,14 @@ pub(crate) fn starts_application(module: &str, name: &str) -> bool {
 /// The functions that read the environment of the application that the first
 /// argument names.
 pub(crate) fn reads_environment(module: &str, name: &str) -> bool {
-    matches!(
-        module,
-        "application" | "application_controller" | "Elixir.Application"
-    ) && matches!(
-        name,
-        "get_env" | "get_all_env" | "fetch_env" | "fetch_env!" | "compile_env" | "compile_env!"
-    )
+    match module {
+        "application" | "application_controller" | "Elixir.Application" => matches!(
+            name,
+            "get_env" | "get_all_env" | "fetch_env" | "fetch_env!" | "compile_env" | "compile_env!"
+        ),
+        LOGGER | "Elixir.Logger" => name == "add_handlers",
+        _ => false,
+    }
 }
 
 /// The callees of a dynamic call that no other rule finds: the layers of a raw
@@ -495,6 +548,8 @@ pub(crate) fn dynamic_edges(module: &str, fun: &FunName) -> Vec<Edge> {
             return vec![Edge::Applications("files".into())]
         }
         ("application_controller", ..) => return vec![Edge::Applications("rows".into())],
+        // The default handler. Only data names it.
+        ("Elixir.Mana.Logger", "start", 0) => &[("logger_std_h", "log", 2)],
         // The device calls the function that the request names.
         ("io", "fread", 2 | 3) => &[("io_lib", "fread", 3)],
         _ => &[],
@@ -510,6 +565,23 @@ pub(crate) fn dynamic_edges(module: &str, fun: &FunName) -> Vec<Edge> {
 pub(crate) fn dynamic_callbacks(module: &str, fun: &FunName) -> Vec<(String, usize)> {
     let callbacks: &[(&str, usize)] = match (module, fun.name.as_str()) {
         ("gen_event", "server_update") => &[("handle_event", 2), ("handle_info", 2)],
+        ("logger_olp", "try_callback_call" | "notify") => &[
+            ("handle_call", 3),
+            ("handle_cast", 2),
+            ("handle_info", 2),
+            ("handle_load", 2),
+            ("notify", 2),
+            ("reset_state", 1),
+            ("terminate", 2),
+        ],
+        ("logger_server", "call_h") => &[
+            ("adding_handler", 1),
+            ("changing_config", 2),
+            ("changing_config", 3),
+            ("removing_handler", 1),
+        ],
+        // The environment of `logger` names the translators.
+        ("Elixir.Logger.Utils", "translator") => &[("translate", 4)],
         _ => &[],
     };
     let owned = |&(name, arity): &(&str, usize)| (name.to_string(), arity);
@@ -622,6 +694,7 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("append", &[2]),
             ("subtract", &[2]),
             ("display", &[1]),
+            ("display_string", &[1, 2]),
             ("raise", &[3]),
             ("self", &[0]),
             ("spawn", &[1, 3]),
@@ -948,44 +1021,6 @@ pub(crate) const NATIVE_FUNS: &[(&str, &[(&str, &[usize])])] = &[
             ("write_file", &[2]),
             ("write", &[2]),
             ("sendfile", &[5]),
-        ],
-    ),
-    // The functions that return `ok` on BEAM, and the two that codegen gives
-    // another result.
-    (
-        "logger",
-        &[
-            ("allow", &[2]),
-            ("get_process_metadata", &[0]),
-            ("log", &[2, 3, 4]),
-            ("macro_log", &[3, 4, 5]),
-            ("alert", &[1, 2, 3]),
-            ("critical", &[1, 2, 3]),
-            ("debug", &[1, 2, 3]),
-            ("emergency", &[1, 2, 3]),
-            ("error", &[1, 2, 3]),
-            ("info", &[1, 2, 3]),
-            ("notice", &[1, 2, 3]),
-            ("warning", &[1, 2, 3]),
-            ("add_handler", &[3]),
-            ("add_handlers", &[1]),
-            ("add_handler_filter", &[3]),
-            ("add_primary_filter", &[2]),
-            ("remove_handler", &[1]),
-            ("remove_handler_filter", &[2]),
-            ("remove_primary_filter", &[1]),
-            ("set_application_level", &[2]),
-            ("set_handler_config", &[2, 3]),
-            ("set_module_level", &[2]),
-            ("set_primary_config", &[1, 2]),
-            ("set_process_metadata", &[1]),
-            ("unset_application_level", &[1]),
-            ("unset_module_level", &[0, 1]),
-            ("unset_process_metadata", &[0]),
-            ("update_formatter_config", &[2, 3]),
-            ("update_handler_config", &[2, 3]),
-            ("update_primary_config", &[1]),
-            ("update_process_metadata", &[1]),
         ],
     ),
     (

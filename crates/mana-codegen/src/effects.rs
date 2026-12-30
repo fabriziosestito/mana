@@ -210,7 +210,7 @@ pub(crate) fn bif_may_gc(module: &str, name: &str, arity: usize) -> bool {
     }
     match module {
         "erlang" => !erlang_never_gc(name, arity),
-        "math" | "logger" => false,
+        "math" => false,
         "maps" => !matches!((name, arity), ("get" | "is_key", 2)),
         "ets" => !matches!(
             (name, arity),

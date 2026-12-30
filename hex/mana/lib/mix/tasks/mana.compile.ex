@@ -4,8 +4,8 @@ defmodule Mix.Tasks.Mana.Compile do
   @moduledoc """
   Compile this Mix project to a native binary with the mana compiler.
 
-      mix mana.compile --entry Mod.fun/0 [--out DIR] [--bin PATH] [--no-compile]
-      mix mana.compile --app [--out DIR] [--bin PATH] [--no-compile]
+      mix mana.compile --entry Mod.fun/0 [--out DIR] [--bin PATH] [--logger] [--no-compile]
+      mix mana.compile --app [--out DIR] [--bin PATH] [--no-logger] [--no-compile]
 
   The entry must be a zero-arity function. The binary runs this function and
   exits. The task accepts these entry formats: `Mod.fun/0`, `Nested.Mod.fun/0`,
@@ -16,6 +16,11 @@ defmodule Mix.Tasks.Mana.Compile do
 
   Both builds contain the values of `config/config.exs` and the code of
   `config/runtime.exs`, which runs before the entry function.
+
+  A program contains the logger if its code or a dependency uses `Logger` or
+  `:logger`, and in an `--app` build. Without it, the reports of OTP about crashes
+  and supervisors get lost. `--logger` keeps it in an `--entry` build, and
+  `--no-logger` drops it from an `--app` build that does not use it.
 
   `--no-compile` uses the beams of the last `mix mana.compile`. Concurrent
   builds of one project need it, because Mix rewrites the consolidated protocols
@@ -33,7 +38,14 @@ defmodule Mix.Tasks.Mana.Compile do
 
   use Mix.Task
 
-  @switches [entry: :string, out: :string, bin: :string, app: :boolean, compile: :boolean]
+  @switches [
+    entry: :string,
+    out: :string,
+    bin: :string,
+    app: :boolean,
+    logger: :boolean,
+    compile: :boolean
+  ]
 
   @impl true
   def run(argv) do
@@ -110,7 +122,9 @@ defmodule Mix.Tasks.Mana.Compile do
       |> Enum.reject(&String.contains?(&1, "Elixir.Mix."))
       |> Enum.flat_map(&["--seed-exports", &1])
 
-    project_args = Enum.flat_map(project_modules(), &["--project-module", &1])
+    # `Mana.Config` holds the code of `config/runtime.exs`.
+    project_args =
+      Enum.flat_map(["#{Mana.Config}" | project_modules()], &["--project-module", &1])
 
     manac = Mana.compiler_path(bin: opts[:bin])
     app = Path.join(out, "app")
@@ -144,7 +158,8 @@ defmodule Mix.Tasks.Mana.Compile do
         end
       end)
 
-    flags = native_args ++ seed_args ++ project_args
+    logger = if Keyword.get(opts, :logger, opts[:app] == true), do: ["--logger"], else: []
+    flags = native_args ++ seed_args ++ project_args ++ logger
     compile_loop(manac, mod, fun, arity, app, cores, out, MapSet.new(), 400, flags, cut, have)
   end
 

@@ -3,7 +3,7 @@
 //! `System.at_exit/1` hooks. The statuses are those of `Kernel.CLI.run/1`.
 
 use super::*;
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 
 /// The name, the module, and the argument of the servers that the program
 /// calls. With `Event`, the module is the first handler of a `gen_event`. With
@@ -23,6 +23,9 @@ enum Behaviour {
 }
 
 static SERVERS: Mutex<Vec<Server>> = Mutex::new(Vec::new());
+
+/// Whether the program contains the logger of OTP and Elixir.
+pub(crate) static HAS_LOGGER: AtomicBool = AtomicBool::new(false);
 
 /// The terms are atoms or `[]`.
 #[no_mangle]
@@ -99,7 +102,19 @@ pub(crate) fn start_servers(ctx: &mut ProcCtx) {
             eprintln!("mana: cannot start the server {}", term_text(name));
             exit(1);
         }
+        if name == atom_intern(b"logger") {
+            HAS_LOGGER.store(true, Ordering::Relaxed);
+        }
     }
+    if HAS_LOGGER.load(Ordering::Relaxed) && call_logger(ctx, b"ready") != known().ok {
+        eprintln!("mana: cannot start the logger");
+        exit(1);
+    }
+}
+
+fn call_logger(ctx: &mut ProcCtx, function: &[u8]) -> u64 {
+    let module = atom_intern(b"Elixir.Mana.Logger");
+    mana_rt_apply3(ctx, module, atom_intern(function), NIL)
 }
 
 fn add_handler(ctx: &mut ProcCtx, name: u64, handler: u64, arg: u64) -> bool {
@@ -296,6 +311,9 @@ pub(crate) fn finish_entry(ctx: &mut ProcCtx, v: u64) -> u64 {
             let v = mana_rt_apply_fun(roots.ctx, hook, args as u64 | TAG_CONS);
             status = exit_status(roots.ctx, v).unwrap_or(status);
         }
+    }
+    if HAS_LOGGER.load(Ordering::Relaxed) {
+        call_logger(roots.ctx, b"flush");
     }
     if status != 0 {
         exit(status);

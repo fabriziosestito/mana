@@ -669,7 +669,11 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                     // BEAM logs an exit only for a process of proc_lib.
                     let quiet = ctx.exc_class == atom_intern(b"exit")
                         && (exit_reason_is_quiet(ctx.exc_reason) || !is_proc_lib(p));
-                    if pid != 0 && !quiet {
+                    let reason = exit_reason(ctx);
+                    if pid == 0 || quiet {
+                    } else if HAS_LOGGER.load(Ordering::Relaxed) {
+                        log_crash(ctx, p, pid, reason);
+                    } else {
                         eprintln!(
                             "mana: process <0.{}.0> exited: {} {}",
                             pid,
@@ -677,7 +681,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                             term_text(ctx.exc_reason)
                         );
                     }
-                    exit_reason(ctx)
+                    reason
                 } else {
                     Promoted::immediate(known().normal)
                 };
@@ -733,6 +737,35 @@ fn exit_reason(ctx: &mut ProcCtx) -> Promoted {
     let stacktrace = mana_rt_catch(ctx);
     let stacktrace = promote_term(ctx, stacktrace);
     shared_tuple(ctx, &[reason, stacktrace])
+}
+
+/// The message of the emulator to the logger. An exit has none, because
+/// `proc_lib` logs it.
+fn log_crash(ctx: &mut ProcCtx, p: &Process, pid: usize, reason: Promoted) {
+    if ctx.exc_class == atom_intern(b"exit") {
+        return;
+    }
+    let Some(logger) = system_logger() else {
+        return;
+    };
+    let atom = |name| Promoted::immediate(atom_intern(name));
+    let leader = p.origin.group_leader.load(Ordering::Relaxed);
+    let leader = Promoted::immediate(make_pid(group_leader_id(ctx, leader)));
+    let pid = Promoted::immediate(make_pid(pid));
+    let micros = (unix_nanos() / 1_000) as u64;
+    let format = shared_byte_list(ctx, b"Error in process ~p with exit value:~n~p~n");
+    let args = shared_list(ctx, &[pid, reason]);
+    let tags = [(&b"emulator"[..], atom(b"true")), (b"tag", atom(b"error"))];
+    let tags = shared_atom_map(ctx, &tags);
+    let meta = [
+        (&b"error_logger"[..], tags),
+        (b"gl", leader),
+        (b"pid", pid),
+        (b"time", Promoted::immediate((micros << 3) | TAG_SMALL)),
+    ];
+    let meta = shared_atom_map(ctx, &meta);
+    let message = shared_tuple(ctx, &[atom(b"log"), atom(b"error"), format, args, meta]);
+    push_and_wake(ctx, logger, message);
 }
 
 fn wake_expired(ctx: &mut ProcCtx) {

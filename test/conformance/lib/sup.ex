@@ -15,9 +15,7 @@ defmodule Conf.Sup do
   """
 
   def go do
-    # BEAM prints crash reports to stdout through the default logger
-    # handler. Remove it so that both runtimes stay silent. Our :logger cut
-    # is a no-op.
+    # The default handler prints crash reports with a time stamp to stdout.
     :logger.remove_handler(:default)
     parent = self()
 

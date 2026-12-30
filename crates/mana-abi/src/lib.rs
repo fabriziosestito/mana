@@ -178,7 +178,6 @@ pub const BIF_MODULES: &[&str] = &[
     "unicode",
     "persistent_term",
     "code",
-    "logger",
     "ets",
     "file",
     "math",

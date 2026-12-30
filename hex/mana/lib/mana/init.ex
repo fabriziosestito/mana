@@ -62,6 +62,7 @@ defmodule Mana.Init do
           :gen_server.stop(:kernel_safe_sup, :shutdown, :infinity)
         end
 
+        flush_logger()
         :erlang.halt(status)
 
       {:EXIT, ^controller, reason} ->
@@ -72,6 +73,19 @@ defmodule Mana.Init do
 
       _ ->
         loop(controller)
+    end
+  end
+
+  # The name of the module `Mana.Logger` would keep it in every program.
+  defp flush_logger do
+    if logger = Process.whereis(:mana_logger) do
+      monitor = Process.monitor(logger)
+      send(logger, {:flush, self()})
+
+      receive do
+        {^logger, :flushed} -> :ok
+        {:DOWN, ^monitor, _, _, _} -> :ok
+      end
     end
   end
 end

@@ -161,6 +161,19 @@ Some library code needs a server that the boot of BEAM starts, such as `file_ser
 
 `erlang:halt` ends the program at once and does not stop the applications. Both flush stdout. A program without a controller, or one that ends with `erlang:halt`, does not close its `dets` tables. The next open repairs them. The program ends with the exit status that `elixir -e` gives, after the hooks of `System.at_exit/1`.
 
+### Logger
+
+`logger`, its handlers, and `Logger` of Elixir are compiled from their beam files. So the levels, the metadata, the filters, the formatter, and the reports of `gen_server`, supervisors, and tasks are those of BEAM. The default handler writes to standard output. A process that ends with an error sends the message of the emulator to the logger.
+
+All of OTP calls `logger`, and it needs a supervisor and four processes. So a program contains it only in these cases:
+
+- A reachable function of the project or of a dependency names `Logger`, `logger`, or `error_logger`. The default `handle_info/2` of `use GenServer` does not count.
+- It is an `--app` build without `--no-logger`, or an `--entry` build with `--logger`.
+
+To find out, manac walks the reachable functions without the module `logger`, and starts again with it at the first function that needs it. In a program without the logger, codegen gives the calls of OTP a constant answer: `logger:allow/2` is `false` and a log call is `ok`. `silent_log` in `natives.rs` lists them. The runtime then prints one line to standard error for a process that ends with an error.
+
+`Mana.Logger` starts the logger in two steps, as the boot of BEAM does. The server `logger` starts before the code of `runtime.exs` runs, which can call it. The handlers and the application `logger` start after it, with the merged configuration. At the end of the program the runtime flushes the handlers.
+
 ## ETS
 
 A table is an ordered map from a key to its rows. A row never moves, so a lookup returns a pointer to it without a copy. A row that a program replaces or deletes stays valid for the processes that hold it (see [Garbage collection](#garbage-collection)). The key in the map points into the first row of the key. A match spec can allocate, and a thread must not collect while it holds the lock of a table. So a scan first takes the rows that match the pattern, releases the lock, and then runs the guards and the bodies. During the scan a pin keeps the rows alive, so that the scan needs no root for each row. `select_delete` and `select_replace` then change a row only if no other process replaced it. `update_counter` and `update_element` compute the new row outside the lock and try again if the row changed. The new row is a complete copy, so an update of one counter in a wide row costs as much as an insert of the row.
@@ -243,9 +256,10 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - A regex match does not yield. The match limit is that of BEAM and ends most runaway matches.
 - Compressed bytes differ, and deflate always uses a 32K window.
 - Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
-- `Logger` and `logger` calls do nothing (`TODO(logger)`).
+- After `Application.stop(:logger)`, the handler of `Logger` stays in place, and it logs the stop.
 - `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`). The rare options of a socket, such as `bind_to_device` and `tclass`, raise an error that names the option. A send waits until the kernel has all of the data, so `delay_send` and the watermarks are stored but have no effect. After a timeout with `send_timeout_close`, the next send gives `closed` instead of `enotconn`, and `getopts` gives `einval`.
-- A stacktrace has at most one frame (`TODO(stacktraces)`): the function that raised, with its arguments, or the first call of the process. Elixir reads the map of a `KeyError` from it. A `function_clause` error and some `undef` errors have no frame.
+- A stacktrace has at most one frame (`TODO(stacktraces)`): the function that raised, with its arguments, or the first call of the process. Elixir reads the map of a `KeyError` from it. A `function_clause` error and some `undef` errors have no frame. So the reports of the logger have the message of the error, but not where it happened.
+- The logger reports a process that hibernates and then calls a function that does not exist. BEAM does not.
 - `select_delete` and `select_replace` of ETS are atomic for each row, not for the table. `ets:info/2` does not support `stats`.
 - `process_info` gives `undefined` for the current function. The `current_stacktrace` of a process is its initial call. It does not support `backtrace` and `garbage_collection_info`. It raises an error that names the item, and so do `statistics` and `system_info` for the items that have no meaning here.
 - `term_to_binary` does not support a local fun and raises an error that names it. `binary_to_term` accepts a reference of another program. Like an atom, such a reference is never freed.

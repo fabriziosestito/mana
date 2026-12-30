@@ -25,8 +25,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        // logger is the exception: a direct call of any function does nothing.
-        if module != "logger" && !native_arities(module, name).contains(&args.len()) {
+        if !native_arities(module, name).contains(&args.len()) {
             return self.compile_unsupported_bif(f, module, name, args, scope);
         }
         if let Some(symbol) = module_bif(module, name, args.len()) {
@@ -122,16 +121,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         if module == "file" {
             return self.compile_file_bif(f, name, args, scope);
-        }
-        if module == "logger" {
-            // TODO(logger): write a real stderr handler.
-            self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            return match name {
-                "allow" => self.atom_term("false"),
-                // Logger.metadata matches on undefined | map.
-                "get_process_metadata" => self.atom_term("undefined"),
-                _ => self.atom_term("ok"),
-            };
         }
         if matches!(
             (name, args.len()),

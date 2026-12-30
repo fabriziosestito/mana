@@ -1,7 +1,7 @@
 import Config
 
 config :boot_app, from_runtime: System.get_env("BOOT_MODE")
-# The time stamps of the reports differ.
+# On BEAM, the logger runs at this point with the default level.
 :logger.set_primary_config(:level, :none)
 
 config :boot_app, same: [y: 2]
