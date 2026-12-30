@@ -232,7 +232,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - A stacktrace has at most one frame: the function that raised, with its arguments (`TODO(stacktraces)`). Elixir reads the map of a `KeyError` from it. Most errors have no frame.
 - `select_delete` and `select_replace` of ETS are atomic for each row, not for the table. `ets:info/2` does not support `stats`.
 - `process_info` gives `undefined` for the current function. The `current_stacktrace` of a process is its initial call. It does not support `backtrace` and `garbage_collection_info`. It raises an error that names the item, and so do `statistics` and `system_info` for the items that have no meaning here.
-- `term_to_binary` does not support a local fun and raises an error that names it.
+- `term_to_binary` does not support a local fun and raises an error that names it. `binary_to_term` accepts a reference of another program. Like an atom, such a reference is never freed.
 - An `--entry` build knows the applications of `elixir -e`, the project with its dependencies, and the common ones of OTP. The callback module of an application of OTP or Elixir never runs, and `Application.spec(App, :mod)` is `[]` for those that `elixir -e` does not start.
 - Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
 - There is no distribution.

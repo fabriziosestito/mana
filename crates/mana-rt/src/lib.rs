@@ -162,7 +162,7 @@ mod unicode;
 pub(crate) use app::*;
 pub(crate) use apply::*;
 pub(crate) use arith::*;
-pub(crate) use atomics::info_map;
+pub(crate) use atomics::{info_map, ARRAY_REF};
 pub(crate) use binary::*;
 pub(crate) use blocks::*;
 pub(crate) use compare::*;

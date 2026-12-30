@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 /// An array of atomics is a reference with this bit, and with the number of the
 /// array in the rest. The numbers of the other references are too small to have
 /// it. `binary_to_term` can make any reference, so it must not hold an address.
-const ARRAY_REF: u64 = 1 << 63;
+pub(crate) const ARRAY_REF: u64 = 1 << 63;
 
 /// The arrays by number, from 1. Segment `s` starts at the number `1 << s`, so an
 /// array never moves and a lookup takes no lock.

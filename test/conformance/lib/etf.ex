@@ -4,7 +4,13 @@ defmodule Conf.Etf do
   term format. They must come back as the same term in the same program.
   """
 
+  # A reference that BEAM wrote, and one with five words and a creation.
+  @beam_ref <<131, 90, 3::16, 119, 13, "nonode@nohost", 0::32, 0x299FE::32, 0x1D720002::32,
+              0x3B1B1935::32>>
+  @long_ref <<131, 90, 5::16, 119, 13, "nonode@nohost", 7::32, 5::32, 4::32, 3::32, 2::32, 1::32>>
+
   def go do
+    references()
     me = self()
     ref = make_ref()
 
@@ -60,5 +66,23 @@ defmodule Conf.Etf do
     fun.()
   rescue
     ArgumentError -> :badarg
+  end
+
+  defp references do
+    for bytes <- [@beam_ref, @long_ref] do
+      ref = :erlang.binary_to_term(bytes)
+      IO.inspect(is_reference(ref))
+      IO.inspect(ref == :erlang.binary_to_term(bytes))
+      IO.inspect(:erlang.term_to_binary(ref) == bytes)
+      IO.inspect(Process.demonitor(ref))
+    end
+    |> length()
+    |> IO.inspect()
+
+    refs = for(_ <- 1..1000, do: make_ref())
+    IO.inspect(refs |> :erlang.term_to_binary() |> :erlang.binary_to_term() == refs)
+    counter = :atomics.new(1, [])
+    :ok = :atomics.put(counter, 1, 5)
+    IO.inspect(counter |> :erlang.term_to_binary() |> :erlang.binary_to_term() |> :atomics.get(1))
   end
 end

@@ -1,6 +1,9 @@
-//! The external term format. A pid or a reference is valid only in the program
-//! that encoded it, and a fun with an environment has no encoding: the program
-//! cannot find its code by name.
+//! The external term format. A pid is valid only in the program that encoded it.
+//! A reference of another program keeps its identity. A fun with an environment
+//! has no encoding: the program cannot find its code by name.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use super::*;
 
@@ -169,10 +172,11 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                     out.extend_from_slice(&word.to_be_bytes());
                 }
             } else {
+                let (creation, words) = reference_words(t);
                 out.push(NEWER_REFERENCE_EXT);
-                out.extend_from_slice(&3u16.to_be_bytes());
+                out.extend_from_slice(&(words.len() as u16).to_be_bytes());
                 etf_encode(ctx, node_name(), out)?;
-                for word in [CREATION, id, high, 0] {
+                for word in [creation].iter().chain(&words) {
                     out.extend_from_slice(&word.to_be_bytes());
                 }
             }
@@ -370,20 +374,20 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
         NEW_PID_EXT => {
             local_node(ctx, d)?;
             let (id, high) = (d.u32()?, d.u32()?);
-            identifier(id, high, d.u32()?, PID_TAG4)
+            if d.u32()? != CREATION || high >> 28 != 0 {
+                return Err(());
+            }
+            Ok(((high as u64) << 36) | ((id as u64) << 4) | PID_TAG4)
         }
         NEWER_REFERENCE_EXT => {
             let words = d.u16()? as usize;
             local_node(ctx, d)?;
             let creation = d.u32()?;
-            let mut ids = [0; 5];
-            for id in ids.get_mut(..words).ok_or(())? {
-                *id = d.u32()?;
-            }
-            if ids[2..] != [0; 3] {
+            if !(1..=5).contains(&words) {
                 return Err(());
             }
-            identifier(ids[0], ids[1], creation, REF_TAG4)
+            let words = (0..words).map(|_| d.u32()).collect::<Result<_, _>>()?;
+            reference(creation, words)
         }
         EXPORT_EXT => {
             // Three immediate terms if they are valid. None needs a root.
@@ -411,11 +415,48 @@ fn local_node(ctx: &mut ProcCtx, d: &mut EtfDec) -> Result<(), ()> {
     }
 }
 
-fn identifier(low: u32, high: u32, creation: u32, tag: u64) -> Result<u64, ()> {
-    if creation != CREATION || high >> 28 != 0 {
-        return Err(());
+/// BEAM rejects a reference with more bits than this in the first word.
+const FIRST_WORD_BITS: u32 = 18;
+
+/// A reference with this bit is one that this program cannot hold in a word. The
+/// rest is its place in `FOREIGN_REFS`.
+const FOREIGN_REF: u64 = 1 << 62;
+
+type Reference = (u32, Vec<u32>);
+
+/// Like an atom, an entry stays for the life of the program.
+static FOREIGN_REFS: LazyLock<Mutex<(Vec<Reference>, HashMap<Reference, usize>)>> =
+    LazyLock::new(Default::default);
+
+/// The creation and the words of a reference in the external format.
+pub(crate) fn reference_words(t: u64) -> Reference {
+    let id = t >> 4;
+    if t & FOREIGN_REF != 0 && t & ARRAY_REF == 0 {
+        return FOREIGN_REFS.lock().0[(id & u32::MAX as u64) as usize].clone();
     }
-    Ok(((high as u64) << 36) | ((low as u64) << 4) | tag)
+    let first = id as u32 & ((1 << FIRST_WORD_BITS) - 1);
+    let rest = id >> FIRST_WORD_BITS;
+    (CREATION, vec![first, rest as u32, (rest >> 32) as u32])
+}
+
+fn reference(creation: u32, words: Vec<u32>) -> Result<u64, ()> {
+    if let (CREATION, &[first, second, third]) = (creation, &words[..]) {
+        let rest = ((third as u64) << 32) | second as u64;
+        let t = (rest << (FIRST_WORD_BITS + 4)) | ((first as u64) << 4) | REF_TAG4;
+        let fits = first >> FIRST_WORD_BITS == 0 && rest >> (60 - FIRST_WORD_BITS) == 0;
+        if fits && (t & FOREIGN_REF == 0 || t & ARRAY_REF != 0) {
+            return Ok(t);
+        }
+    }
+    let mut refs = FOREIGN_REFS.lock();
+    let (list, places) = &mut *refs;
+    let key = (creation, words);
+    let place = *places.entry(key).or_insert_with_key(|key| {
+        list.push(key.clone());
+        list.len() - 1
+    });
+    let place = u32::try_from(place).map_err(|_| ())?;
+    Ok(FOREIGN_REF | ((place as u64) << 4) | REF_TAG4)
 }
 
 #[no_mangle]
