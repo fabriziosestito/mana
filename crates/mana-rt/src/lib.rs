@@ -91,8 +91,8 @@
 //!   sockets and their options. `file.rs`, `prim_file.rs`, and
 //!   `decode_packet.rs` hold files and packet decoding.
 //! * `port.rs` holds the ports, which run external programs.
-//! * `system.rs` holds time and timers. `stats.rs` holds `statistics/1` and
-//!   `system_info/1`. `ets.rs` holds ets and persistent_term, and
+//! * `system.rs` holds time and timers. `phash2.rs` holds the portable hash.
+//!   `stats.rs` holds `statistics/1` and `system_info/1`. `ets.rs` holds ets and persistent_term, and
 //!   `match_spec.rs` the match specs of ets. `app.rs` holds the data of
 //!   the applications. `atomics.rs` holds atomics and counters. `apply.rs`
 //!   holds the export table, apply, and the code BIFs. `entry.rs` holds the start and the end of the program.
@@ -143,6 +143,7 @@ mod match_spec;
 mod native;
 mod os_signal;
 mod overflow;
+mod phash2;
 mod port;
 mod prim_file;
 mod proc;
@@ -180,6 +181,7 @@ pub(crate) use maps::*;
 pub(crate) use match_spec::*;
 pub(crate) use os_signal::*;
 pub(crate) use overflow::*;
+pub(crate) use phash2::*;
 pub(crate) use port::*;
 pub(crate) use prim_file::*;
 pub(crate) use proc::*;

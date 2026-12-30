@@ -151,85 +151,13 @@ pub extern "C" fn mana_rt_iolist_size(ctx: *mut ProcCtx, t: u64) -> u64 {
     ((out.len() as i64) << 3) as u64 | TAG_SMALL
 }
 
-pub(crate) fn phash2_term(ctx: &ProcCtx, t: u64, h: &mut u64) {
-    fn mix(h: &mut u64, v: u64) {
-        *h = (*h ^ v).wrapping_mul(0x100000001b3);
-    }
-    match t & TAG_MASK {
-        TAG_SMALL => mix(h, t),
-        TAG_ATOM => {
-            mix(h, 2);
-            for &b in atom_bytes(t) {
-                mix(h, b as u64);
-            }
-        }
-        _ if t == NIL => mix(h, 3),
-        TAG_CONS => {
-            let mut cur = t;
-            while cur & TAG_MASK == TAG_CONS {
-                let p = (cur & !TAG_MASK) as *const u64;
-                phash2_term(ctx, unsafe { *p }, h);
-                cur = unsafe { *p.add(1) };
-            }
-            mix(h, 4);
-            if cur != NIL {
-                phash2_term(ctx, cur, h);
-            }
-        }
-        TAG_BOXED if t != 0 => unsafe {
-            let p = t as *const u64;
-            let kind = *p & 0xff;
-            mix(h, 5 + if kind == KIND_SUBBIN { KIND_BIN } else { kind });
-            match kind {
-                KIND_TUPLE | KIND_MAP => {
-                    let words = payload_words(*p);
-                    for i in 1..=words {
-                        phash2_term(ctx, *p.add(i), h);
-                    }
-                }
-                KIND_FLOAT => mix(h, *p.add(1)),
-                KIND_BIN | KIND_SUBBIN => {
-                    for &b in bin_bytes(ctx, t) {
-                        mix(h, b as u64);
-                    }
-                }
-                KIND_BIGNUM => {
-                    let (neg, mag) = bignum_parts(t).unwrap();
-                    mix(h, neg as u64);
-                    for &l in mag {
-                        mix(h, l);
-                    }
-                }
-                _ => mix(h, *p),
-            }
-        },
-        _ => mix(h, t),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_phash2(ctx: *mut ProcCtx, t: u64, range: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let modulus = if range == 0 {
-        1u64 << 27
-    } else {
-        if range & TAG_MASK != TAG_SMALL || (range as i64 >> 3) <= 0 {
-            return raise_badarg(ctx);
-        }
-        (range as i64 >> 3) as u64
-    };
-    let mut h: u64 = 0xcbf29ce484222325;
-    phash2_term(ctx, t, &mut h);
-    (((h % modulus) as i64) << 3) as u64 | TAG_SMALL
-}
-
 const PHASH: [u32; 14] = [
     268440163, 268439161, 268435459, 268436141, 268438633, 268437017, 268438039, 268437511,
     268439627, 268440479, 268440577, 268440581, 268440593, 268440611,
 ];
 
 /// The hash of an atom in the atom table of BEAM.
-fn atom_hash(name: &[u8]) -> u32 {
+pub(crate) fn atom_hash(name: &[u8]) -> u32 {
     // Text that is latin1 has the hash of its latin1 bytes.
     let mut hash = 0u32;
     let mut bytes = name.iter().copied().peekable();
@@ -303,9 +231,7 @@ fn phash_term(ctx: &ProcCtx, t: u64, hash: &mut u32) {
         }
         TAG_PID => step(hash, 5, (t >> 4) as u32),
         _ => {
-            let mut wide = 0;
-            phash2_term(ctx, t, &mut wide);
-            step(hash, 13, (wide as u32).wrapping_add(PHASH[13]));
+            step(hash, 13, phash2_term(ctx, t).wrapping_add(PHASH[13]));
         }
     }
 }

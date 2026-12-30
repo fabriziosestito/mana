@@ -211,7 +211,6 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 
 ## Known divergences from BEAM
 
-- `phash2` returns different values.
 - The keys of a map are always in term order. BEAM uses another order for atom keys and for maps of more than 32 keys.
 - If several keys of a `:=` update are missing, `{badkey, K}` names the first one in the source. The key that BEAM names depends on its atom table.
 - `is_port/1` returns false for a socket handle.
