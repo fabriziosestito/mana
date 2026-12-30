@@ -1080,7 +1080,7 @@ fn peer_closed(ctx: &ProcCtx, idx: usize) {
     }
 }
 
-/// The pumps between the removal of a socket and its `tcp_closed` message.
+/// The pumps between the end of a stream and its `tcp_closed` message.
 static CLOSES: AtomicUsize = AtomicUsize::new(0);
 
 /// `gen_tcp:close/1` also removes the `tcp_closed` message of the socket.
@@ -1188,6 +1188,9 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                     continue;
                 }
                 read => {
+                    // Under the lock, so that a close that finds no socket or
+                    // removes it waits for the message.
+                    CLOSES.fetch_add(1, Ordering::SeqCst);
                     entry.opts.active = ActiveMode::Passive;
                     let reason = read
                         .err()
@@ -1219,7 +1222,6 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                 }
                 let tag = Promoted::immediate(atom_intern(b"tcp_closed"));
                 let msg = shared_tuple(ctx, &[tag, handle]);
-                CLOSES.fetch_add(1, Ordering::SeqCst);
                 peer_closed(ctx, idx);
                 push_and_wake(ctx, owner, msg);
                 CLOSES.fetch_sub(1, Ordering::SeqCst);
