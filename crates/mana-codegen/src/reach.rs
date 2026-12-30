@@ -359,11 +359,13 @@ pub(crate) fn reachable_funs(
                     continue;
                 }
                 Edge::AnyApplication(prefix) => {
-                    // They pass the argument of their caller on.
-                    if !matches!(
+                    // They pass the argument of their caller on. The rest of OTP
+                    // and Elixir reads the environment of its own applications.
+                    let passes_on = matches!(
                         module.as_str(),
                         "application" | "application_controller" | "Elixir.Application"
-                    ) {
+                    );
+                    if !passes_on && (prefix != "env " || project_set.contains(module.as_str())) {
                         work.extend(all_applications(&prefix));
                     }
                     continue;
