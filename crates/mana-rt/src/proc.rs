@@ -386,6 +386,7 @@ fn deliver(ctx: &mut ProcCtx, id: usize, msg: u64) {
     p.ingress.push(Incoming {
         message: msg,
         alias: 0,
+        of_monitor: false,
     });
     wake(ctx, id, p);
 }

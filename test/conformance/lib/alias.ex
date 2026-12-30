@@ -30,6 +30,15 @@ defmodule Conf.Alias do
     send(a, 1)
     IO.inspect({Process.unalias(a), Process.unalias(a), flush()})
 
+    # Not the alias of a monitor, so `demonitor` leaves its messages.
+    for modes <- [[:reply], [:explicit_unalias]] do
+      a = Process.alias(modes)
+      send(a, 1)
+      send(a, 2)
+      IO.inspect({modes, Process.demonitor(a, [:flush]), flush()})
+      Process.unalias(a)
+    end
+
     pid = echo()
 
     for mode <- [:explicit_unalias, :demonitor, :reply_demonitor] do
@@ -133,10 +142,9 @@ defmodule Conf.Alias do
           ref =
             spawn(fn ->
               receive(
-                do:
-                  ({:go, ref} ->
-                     spawn(fn -> send(ref, {:late, i}) end)
-                     send(ref, {:reply, i}))
+                do: ({:go, ref} ->
+                       spawn(fn -> send(ref, {:late, i}) end)
+                       send(ref, {:reply, i}))
               )
             end)
             |> then(fn pid ->

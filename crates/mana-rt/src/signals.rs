@@ -23,6 +23,7 @@ fn push(p: &Process, msg: Promoted) {
     p.ingress.push(Incoming {
         message: msg.term(),
         alias: 0,
+        of_monitor: false,
     });
 }
 
@@ -467,7 +468,7 @@ fn remove_monitor(ctx: &mut ProcCtx, r: u64) -> bool {
     let dropped = me.has_aliases
         && !me.ingress.is_empty()
         && !ALIASES.lock().unwrap().contains_key(&r)
-        && drop_undelivered(me, r);
+        && drop_undelivered(me, r, true);
     let Some(target) = take_monitoring(&mut me.lstate.lock(), ref_id) else {
         // A reply on its way has not ended the monitor yet.
         return dropped || me.has_ports.load(Ordering::Acquire) && demonitor_port(r);
@@ -549,6 +550,7 @@ pub(crate) fn send_to_alias(ctx: &mut ProcCtx, alias: u64, msg: u64) {
         p.ingress.push(Incoming {
             message: msg,
             alias,
+            of_monitor: matches!(mode, AliasMode::Demonitor | AliasMode::ReplyDemonitor),
         });
         drop(aliases);
         wake(ctx, pid, p);
@@ -593,7 +595,7 @@ pub extern "C" fn mana_rt_unalias(ctx: *mut ProcCtx, alias: u64) -> u64 {
     }
     drop(aliases);
     // A reply on its way has not ended the alias yet.
-    if drop_undelivered(cur_proc(ctx), alias) || active {
+    if drop_undelivered(cur_proc(ctx), alias, false) || active {
         known().true_a
     } else {
         known().false_a
@@ -601,11 +603,12 @@ pub extern "C" fn mana_rt_unalias(ctx: *mut ProcCtx, alias: u64) -> u64 {
 }
 
 /// Drops the messages to an alias that ended before the process looked at its
-/// mailbox, as BEAM does. Returns whether there was one.
-fn drop_undelivered(p: &mut Process, alias: u64) -> bool {
+/// mailbox, as BEAM does. Returns whether there was one. With `of_monitor`, an alias
+/// that `alias/1` made does not count.
+fn drop_undelivered(p: &mut Process, alias: u64, of_monitor: bool) -> bool {
     let mut dropped = false;
     while let Some(incoming) = p.ingress.pop() {
-        if incoming.alias == alias {
+        if incoming.alias == alias && (incoming.of_monitor || !of_monitor) {
             dropped = true;
         } else {
             p.mailbox.push(incoming.message);

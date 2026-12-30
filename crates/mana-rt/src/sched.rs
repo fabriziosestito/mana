@@ -163,6 +163,8 @@ pub(crate) struct Incoming {
     pub(crate) message: u64,
     /// The alias that it was sent to, or 0.
     pub(crate) alias: u64,
+    /// The end of a monitor also ends the alias.
+    pub(crate) of_monitor: bool,
 }
 
 pub(crate) struct Watcher {
