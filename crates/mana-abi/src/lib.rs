@@ -136,11 +136,6 @@ pub const M_ERF: u64 = 23;
 pub const M_ERFC: u64 = 24;
 pub const M_TAU: u64 = 25;
 
-/// `mana_rt_float_prec(ctx, x, places, mode)`.
-pub const FLOAT_PREC_ROUND: u64 = 0;
-pub const FLOAT_PREC_CEIL: u64 = 1;
-pub const FLOAT_PREC_FLOOR: u64 = 2;
-
 /// `mana_rt_lists_keyfind(ctx, key, n, list, mode)`. The mode selects the
 /// result for a hit: the tuple, `true`, or `{value, Tuple}`.
 pub const KEYFIND_TUPLE: u64 = 0;

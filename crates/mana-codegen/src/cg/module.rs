@@ -337,14 +337,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     &[(1_000_000_000u64 << 3) | TAG_SMALL],
                 ),
                 ("os", "unsetenv", 1) => ("mana_rt_os_putenv", 0, &[0]),
-                // TODO(bitstring): these functions decompose the bits of a
-                // float with sub-byte segments.
-                ("Elixir.Float", "ratio", 1) => ("mana_rt_float_ratio", 0, &[]),
-                ("Elixir.Float", "round", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_ROUND]),
-                ("Elixir.Float", "ceil", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_CEIL]),
-                ("Elixir.Float", "floor", 2) => ("mana_rt_float_prec", 0, &[FLOAT_PREC_FLOOR]),
-                // TODO(bitstring): it matches the sign bit with a 1-bit segment.
-                ("io_lib_format", "signbit", 1) => ("mana_rt_float_signbit", 0, &[]),
                 ("file_io_server", "cafu", 6) => ("mana_rt_file_io_cafu", 0, &[]),
                 ("file", "native_name_encoding", 0) => ("mana_rt_file_name_encoding", 0, &[]),
                 // TODO(gzip-files): run raw_file_io_inflate and raw_file_io_deflate.

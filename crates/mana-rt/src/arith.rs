@@ -403,60 +403,14 @@ pub extern "C" fn mana_rt_f2i(ctx: *mut ProcCtx, mode: u64, t: u64) -> u64 {
     make_int_mag(ctx, r < 0.0 && !mag.is_empty(), &mag)
 }
 
-/// io_lib_format:signbit/1: `"-"` or `[]`.
-#[no_mangle]
-pub extern "C" fn mana_rt_float_signbit(ctx: *mut ProcCtx, t: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    match num_of(t) {
-        Some((x, false)) if x.is_sign_negative() => bytes_to_charlist(ctx, b"-"),
-        Some((_, false)) => NIL,
-        _ => raise_badarg(ctx),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_float_prec(ctx: *mut ProcCtx, t: u64, prec: u64, mode: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Some((x, is_int)) = num_of(t) else {
-        return raise_badarg(ctx);
-    };
-    if is_int || prec & TAG_MASK != TAG_SMALL {
-        return raise_badarg(ctx);
-    }
-    let p = prec as i64 >> 3;
-    if !(0..=15).contains(&p) {
-        return raise_badarg(ctx);
-    }
-    let mode = match mode {
-        FLOAT_PREC_ROUND => Rounding::HalfAwayFromZero,
-        FLOAT_PREC_CEIL => Rounding::Up,
-        _ => Rounding::Down,
-    };
-    box_float(ctx, round_decimal(x, p as usize, mode))
-}
-
-#[derive(Clone, Copy)]
-enum Rounding {
-    HalfAwayFromZero,
-    Up,
-    Down,
-}
-
-fn round_decimal(x: f64, places: usize, mode: Rounding) -> f64 {
-    fixed(x, places, mode).parse().unwrap()
-}
-
-/// The exact decimal expansion of `x`, rounded to `places` fractional digits.
-fn fixed(x: f64, places: usize, mode: Rounding) -> String {
+/// The exact decimal expansion of `x`, rounded to `places` fractional digits, and
+/// a half away from zero.
+fn fixed(x: f64, places: usize) -> String {
     // No f64 has more than 1074 fractional digits, so nothing rounds here.
     let exact = format!("{:.1074}", x.abs());
     let point = exact.find('.').unwrap();
     let (kept, rest) = exact.split_at(point + 1 + places);
-    let away = match mode {
-        Rounding::HalfAwayFromZero => rest.as_bytes()[0] >= b'5',
-        Rounding::Up => x > 0.0 && rest.bytes().any(|d| d != b'0'),
-        Rounding::Down => x < 0.0 && rest.bytes().any(|d| d != b'0'),
-    };
+    let away = rest.as_bytes()[0] >= b'5';
     let mut digits: Vec<u8> = kept.bytes().filter(|&b| b != b'.').collect();
     if away {
         let mut i = digits.len();
@@ -599,7 +553,7 @@ fn float_text(x: f64, format: FloatFormat, compact: bool) -> Option<String> {
         FloatFormat::Short => return Some(fmt_float(x)),
         FloatFormat::Decimals(n) => {
             let places = usize::try_from(n).ok().filter(|&n| n < FLOAT_TEXT_MAX)?;
-            fixed(x, places, Rounding::HalfAwayFromZero)
+            fixed(x, places)
         }
         // C reads a negative precision as an absent one, which is 6.
         FloatFormat::Scientific(n) if n < 0 => scientific(x, 6),
