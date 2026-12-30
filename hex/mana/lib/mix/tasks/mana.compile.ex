@@ -56,6 +56,7 @@ defmodule Mix.Tasks.Mana.Compile do
     compile? = Keyword.get(opts, :compile, true)
     no_compile = if compile?, do: [], else: ["--no-compile"]
     Mix.Task.run("loadpaths", ["--no-validate-compile-env" | no_compile])
+    unless compile?, do: load_extra_applications()
     Mana.Boot.scrub_compile_env!()
     if compile?, do: compile_project()
 
@@ -108,9 +109,7 @@ defmodule Mix.Tasks.Mana.Compile do
       for {dep_app, dep_path} <- Mix.Project.deps_paths(),
           not String.starts_with?(Path.expand(dep_path), Path.expand(Mix.Project.deps_path())),
           beam <-
-            Path.wildcard(
-              Path.join(Mix.Project.build_path(), "lib/#{dep_app}/ebin/*.beam")
-            ),
+            Path.wildcard(Path.join(Mix.Project.build_path(), "lib/#{dep_app}/ebin/*.beam")),
           uniq: true,
           do: Path.basename(beam, ".beam")
 
@@ -279,6 +278,17 @@ defmodule Mix.Tasks.Mana.Compile do
     end)
   end
 
+  # Mix adds their paths in the `compile` task.
+  defp load_extra_applications do
+    project = Mix.Project.get!()
+    spec = if function_exported?(project, :application, 0), do: project.application(), else: []
+
+    for app <- spec[:extra_applications] || [] do
+      app = if is_tuple(app), do: elem(app, 0), else: app
+      Mix.ensure_application!(app)
+    end
+  end
+
   defp compile_loop(manac, mod, fun, arity, app, cores, out, tried, fuel, flags, cut, have) do
     report = Path.join(out, "missing")
     # A manac run that fails early writes no report.
@@ -421,7 +431,9 @@ defmodule Mix.Tasks.Mana.Compile do
         end
       end)
       |> Enum.uniq()
-      |> Enum.reject(&(MapSet.member?(have, &1) or (&1 not in mods and MapSet.member?(tried, &1))))
+      |> Enum.reject(
+        &(MapSet.member?(have, &1) or (&1 not in mods and MapSet.member?(tried, &1)))
+      )
 
     pulled =
       for m <- expanded, {:ok, core} <- [locate_and_dump(m, out, cut)] do
