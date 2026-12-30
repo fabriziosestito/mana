@@ -717,6 +717,9 @@ fn end_killed(
     // As for an uncaught exit in the main process.
     ctx.exc_class = atom_intern(b"exit");
     ctx.exc_reason = reason.term();
+    if halt_after_logs(ctx) {
+        return false;
+    }
     if let Some(out) = root_result {
         *out = EXC_SENTINEL;
     }
@@ -734,8 +737,7 @@ fn exit_reason(ctx: &mut ProcCtx) -> Promoted {
         let nocatch = Promoted::immediate(atom_intern(b"nocatch"));
         reason = shared_tuple(ctx, &[nocatch, reason]);
     }
-    let stacktrace = mana_rt_catch(ctx);
-    let stacktrace = promote_term(ctx, stacktrace);
+    let stacktrace = pending_stacktrace(ctx);
     shared_tuple(ctx, &[reason, stacktrace])
 }
 

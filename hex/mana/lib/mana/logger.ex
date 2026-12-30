@@ -48,7 +48,18 @@ defmodule Mana.Logger do
   end
 
   @doc false
-  def flush, do: Logger.flush()
+  def flush do
+    # The runtime sends the crash of a process to one of these.
+    for name <- [:logger, :logger_proxy], Process.whereis(name) do
+      try do
+        :sys.get_state(name)
+      catch
+        :exit, _ -> :ok
+      end
+    end
+
+    Logger.flush()
+  end
 
   defp add_handlers do
     :ok = :logger.internal_init_logger()
@@ -78,6 +89,11 @@ defmodule Mana.Logger do
       {:ready, from} ->
         add_handlers()
         send(from, {self(), :done})
+
+      # A signal has ended the main process.
+      {:halt, status} ->
+        flush()
+        :erlang.halt(status)
 
       {:flush, from} ->
         flush()

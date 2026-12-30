@@ -39,7 +39,7 @@ for program <- programs do
   end
 end
 
-for program <- ["Conf.Exit", "Conf.AppEnd"] do
+for program <- ["Conf.Exit", "Conf.AppEnd", "Conf.LogEnd"] do
   defmodule Module.concat([ConformanceTest, program, Ends]) do
     use ExUnit.Case, async: true
 
@@ -77,6 +77,17 @@ defmodule ConformanceTest.Native do
       assert ["before #PID" <> id, message] = String.split(output, "\n", trim: true)
       assert message == "mana: stack overflow in process " <> id
       assert status == 70
+    end
+  end
+
+  test "a segment that is not a whole number of bytes ends the program with a message" do
+    app = Conformance.compile("UnalignedSegment.main/0", "mana_unaligned_segment")
+
+    for mode <- ["match", "build"] do
+      env = [{"SEGMENT_MODE", mode}, {"SEGMENT_BITS", "10"}]
+      {output, status} = System.cmd(app, [], env: env, stderr_to_stdout: true)
+      assert output == "mana: reached an unsupported construct: a binary segment of 10 bits\n"
+      assert status == 1
     end
   end
 
@@ -168,6 +179,7 @@ defmodule ConformanceTest.PhxApp do
     native = with_server(:native, phx_dir, &request_facts/1)
     beam = with_server(:beam, phx_dir, &request_facts/1)
     assert native == beam
+
     assert %{root_status: "HTTP/1.1 200 OK", nope_status: "HTTP/1.1 404 Not Found"} =
              Map.take(native, [:root_status, :nope_status])
   end
@@ -202,11 +214,18 @@ defmodule ConformanceTest.PhxApp do
 
         :beam ->
           pa =
-            [Path.join(phx_dir, "_mana") | Path.wildcard(Path.join(phx_dir, "_build/mana/lib/*/ebin"))]
+            [
+              Path.join(phx_dir, "_mana")
+              | Path.wildcard(Path.join(phx_dir, "_build/mana/lib/*/ebin"))
+            ]
             |> Enum.flat_map(&["-pa", &1])
 
           {System.find_executable("elixir"),
-           pa ++ ["-e", ":logger.remove_handler(:default); Mana.Config.put(); Mana.AppBoot.start_all(); Process.sleep(:infinity)"]}
+           pa ++
+             [
+               "-e",
+               ":logger.remove_handler(:default); Mana.Config.put(); Mana.AppBoot.start_all(); Process.sleep(:infinity)"
+             ]}
       end
 
     {exe, args} = spawn_args
@@ -227,8 +246,7 @@ defmodule ConformanceTest.PhxApp do
       Port.open({:spawn_executable, exe}, [
         :binary,
         args: args,
-        env:
-          Enum.map(env, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
+        env: Enum.map(env, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
       ])
 
     {:os_pid, os_pid} = Port.info(port, :os_pid)

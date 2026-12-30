@@ -245,6 +245,20 @@ pub(crate) fn print_uncaught(ctx: &ProcCtx) {
     );
 }
 
+/// The logger can have messages when a signal ends the main process. Prints the
+/// pending exception and lets the process of `Mana.Logger` end the program after
+/// it has written them. Returns false if there is no such process.
+pub(crate) fn halt_after_logs(ctx: &mut ProcCtx) -> bool {
+    let Some(logger) = whereis_id(atom_intern(b"mana_logger")) else {
+        return false;
+    };
+    print_uncaught(ctx);
+    let halt = Promoted::immediate(atom_intern(b"halt"));
+    let message = shared_tuple(ctx, &[halt, Promoted::immediate((1 << 3) | TAG_SMALL)]);
+    push_and_wake(ctx, logger, message);
+    true
+}
+
 /// The main process, or a process that it is linked to, was killed.
 #[no_mangle]
 pub extern "C" fn mana_rt_uncaught(ctx: *mut ProcCtx) -> ! {
