@@ -125,9 +125,8 @@ pub(crate) unsafe fn walk_proc_roots(p: &mut Process, mut f: impl FnMut(*mut u64
 pub(crate) fn walk_proc_shared_roots(p: &mut Process, mut f: impl FnMut(*mut u64)) {
     {
         let mut pd = p.pdict.lock();
-        for (k, v) in pd.iter_mut() {
-            f(k as *mut u64);
-            f(v as *mut u64);
+        for slot in pd.gc_slots() {
+            f(slot as *mut u64);
         }
     }
     if let Some(Some(info)) = &mut *p.queue_reply.lock() {

@@ -75,15 +75,16 @@
 //!   helpers.
 //! * `sched.rs` holds `ProcCtx`, processes, and schedulers. `gc.rs` holds
 //!   minor and major collection and the always-on heap checks.
-//!   `heap_limit.rs` holds the flag `max_heap_size`. `stacks.rs` keeps the stacks of dead processes
-//!   for new ones, and `overflow.rs` reports the overflow of a stack.
+//!   `heap_limit.rs` holds the flag `max_heap_size`. `stacks.rs` keeps the
+//!   stacks of dead processes for new ones, and `overflow.rs` reports the
+//!   overflow of a stack.
 //!   `gc_verify.rs` holds the `MANA_GC_VERIFY` heap walk. `promoted.rs`
 //!   holds promotion and the types of the terms that can leave a scheduler.
 //!   `blocks.rs` holds the terms that belong to a table and not to a process.
 //! * `signals.rs` holds links, monitors, and exit signals. `proc.rs` holds
-//!   the spawn, send, and receive primops, the process dictionary, and the
-//!   name registry. `process_info.rs` holds what a program can ask about a
-//!   process, and `group_leader.rs` the I/O server of the runtime.
+//!   the spawn, send, and receive primops and the name registry.
+//!   `dictionary.rs` holds the process dictionary. `process_info.rs` holds
+//!   what a program can ask about a process, and `group_leader.rs` the I/O server of the runtime.
 //! * `arith.rs` holds numbers, and `bigint.rs` holds the limb math.
 //!   `compare.rs` holds term order, equality, and the list and tuple BIFs.
 //!   `segment.rs` holds the float and utf segments of a binary.
@@ -132,6 +133,7 @@ mod compare;
 mod convert;
 mod crypto;
 mod decode_packet;
+mod dictionary;
 mod entry;
 mod etf;
 mod ets;
@@ -162,8 +164,8 @@ mod sched;
 mod segment;
 mod signals;
 mod sockaddr;
-mod stacktrace;
 mod stacks;
+mod stacktrace;
 mod stats;
 mod system;
 mod tcp;
@@ -178,6 +180,7 @@ pub(crate) use binary::*;
 pub(crate) use blocks::*;
 pub(crate) use compare::*;
 pub(crate) use convert::*;
+pub(crate) use dictionary::*;
 pub(crate) use entry::*;
 pub(crate) use ets::*;
 pub(crate) use file::*;
@@ -204,9 +207,9 @@ pub(crate) use reactor::*;
 pub(crate) use sched::*;
 pub(crate) use signals::*;
 pub(crate) use sockaddr::*;
+pub(crate) use stacks::*;
 pub(crate) use stacktrace::*;
 pub(crate) use stats::*;
-pub(crate) use stacks::*;
 pub(crate) use system::*;
 pub(crate) use tcp::*;
 pub(crate) use term::*;

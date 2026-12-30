@@ -243,7 +243,7 @@ fn heap_words(ctx: &ProcCtx, limit: HeapLimit) -> usize {
         found.extend(slots);
         frame = unsafe { *frame } as *const u64;
     }
-    for &(key, value) in p.pdict.lock().iter() {
+    for &(key, value) in p.pdict.lock().entries() {
         words += 2;
         found.extend([key, value]);
     }

@@ -270,7 +270,7 @@ fn item_value(
             shared_list(ctx, &watchers)
         }
         b"dictionary" => {
-            let entries = p.pdict.lock().clone();
+            let entries = p.pdict.lock().entries().to_vec();
             let mut pairs = Vec::new();
             for (k, v) in entries {
                 let pair = [k, v].map(|t| promote_term(ctx, t));
@@ -279,7 +279,7 @@ fn item_value(
             shared_list(ctx, &pairs)
         }
         b"label" => {
-            let label = dictionary_value(p, atom_intern(b"$process_label"));
+            let label = dictionary_value(ctx, p, atom_intern(b"$process_label"));
             promote_term(ctx, label)
         }
         b"trap_exit" => boolean(p.lstate.lock().trap_exit),
@@ -309,11 +309,8 @@ fn item_value(
     }
 }
 
-fn dictionary_value(p: &Process, key: u64) -> u64 {
-    let pd = p.pdict.lock();
-    pd.iter()
-        .find(|(k, _)| mana_rt_eq_exact(*k, key) == 1)
-        .map_or(known().undefined, |&(_, v)| v)
+fn dictionary_value(ctx: &ProcCtx, p: &Process, key: u64) -> u64 {
+    p.pdict.lock().get(ctx, key).unwrap_or(known().undefined)
 }
 
 /// The key of a `{dictionary, Key}` item.
@@ -364,7 +361,7 @@ fn push_pairs(roots: &mut Roots, pid: usize, items: usize) -> bool {
     let mut values = Vec::with_capacity(names.len());
     for item in names {
         values.push(match dictionary_key(item) {
-            Some(key) => (item, dictionary_value(p, key)),
+            Some(key) => (item, dictionary_value(roots.ctx, p, key)),
             None => (item, item_value(roots.ctx, pid, p, item, queue).term()),
         });
     }

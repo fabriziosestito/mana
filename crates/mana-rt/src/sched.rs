@@ -62,7 +62,7 @@ pub(crate) struct Process {
     /// runs when a message is there.
     pub(crate) hibernating: bool,
     pub(crate) lstate: Mutex<LinkState>,
-    pub(crate) pdict: Mutex<Vec<(u64, u64)>>,
+    pub(crate) pdict: Mutex<Dictionary>,
     pub(crate) dirty: std::sync::atomic::AtomicBool,
     /// Set by `process_death` before it releases what the process owns. See
     /// `is_open`.
@@ -143,7 +143,7 @@ impl Process {
             pending_closure,
             hibernating: false,
             lstate: Mutex::new(LinkState::default()),
-            pdict: Mutex::new(Vec::new()),
+            pdict: Mutex::new(Dictionary::default()),
             dirty: AtomicBool::new(true),
             closing: AtomicBool::new(false),
             recv_scanning: false,
@@ -672,7 +672,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                 let reason = if v == EXC_SENTINEL {
                     // BEAM logs an exit only for a process of proc_lib.
                     let quiet = ctx.exc_class == atom_intern(b"exit")
-                        && (exit_reason_is_quiet(ctx.exc_reason) || !is_proc_lib(p));
+                        && (exit_reason_is_quiet(ctx.exc_reason) || !is_proc_lib(ctx, p));
                     let reason = exit_reason(ctx);
                     if pid == 0 || quiet {
                     } else if HAS_LOGGER.load(Ordering::Relaxed) {

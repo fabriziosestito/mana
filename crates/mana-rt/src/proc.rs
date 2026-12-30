@@ -147,48 +147,30 @@ pub extern "C" fn mana_rt_spawn_opt_mfa(
 pub extern "C" fn mana_rt_pd_put(ctx: *mut ProcCtx, k: u64, v: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let [k, v] = [k, v].map(|t| promote_term(ctx, t).term());
-    let cell = proc_ref(ctx.global, ctx.current).expect("live current process");
-    let p = unsafe { proc_mut(cell) };
-    let mut pd = p.pdict.lock();
-    match pd.iter_mut().find(|(ek, _)| mana_rt_eq_exact(*ek, k) == 1) {
-        Some(e) => std::mem::replace(&mut e.1, v),
-        None => {
-            pd.push((k, v));
-            known().undefined
-        }
-    }
+    let old = cur_proc(ctx).pdict.lock().put(ctx, k, v);
+    old.unwrap_or(known().undefined)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_pd_get(ctx: *mut ProcCtx, k: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let cell = proc_ref(ctx.global, ctx.current).expect("live current process");
-    let p = unsafe { proc_mut(cell) };
-    let pd = p.pdict.lock();
-    pd.iter()
-        .find(|(ek, _)| mana_rt_eq_exact(*ek, k) == 1)
-        .map(|&(_, v)| v)
-        .unwrap_or(known().undefined)
+    let ctx = unsafe { &*ctx };
+    let value = cur_proc(ctx).pdict.lock().get(ctx, k);
+    value.unwrap_or(known().undefined)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_pd_erase(ctx: *mut ProcCtx, k: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let cell = proc_ref(ctx.global, ctx.current).expect("live current process");
-    let p = unsafe { proc_mut(cell) };
-    let mut pd = p.pdict.lock();
-    match pd.iter().position(|(ek, _)| mana_rt_eq_exact(*ek, k) == 1) {
-        Some(i) => pd.remove(i).1,
-        None => known().undefined,
-    }
+    let ctx = unsafe { &*ctx };
+    let value = cur_proc(ctx).pdict.lock().erase(ctx, k);
+    value.unwrap_or(known().undefined)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_pd_keys(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let cell = proc_ref(ctx.global, ctx.current).expect("live current process");
-    let p = unsafe { proc_mut(cell) };
-    let keys: Vec<u64> = p.pdict.lock().iter().map(|&(k, _)| k).collect();
+    let pd = cur_proc(ctx).pdict.lock();
+    let keys: Vec<u64> = pd.entries().iter().map(|&(k, _)| k).collect();
+    drop(pd);
     let mut roots = Roots::new(ctx);
     let list = roots.push(NIL);
     for k in keys {
@@ -216,6 +198,7 @@ pub extern "C" fn mana_rt_pd_keys_of(ctx: *mut ProcCtx, v: u64) -> u64 {
     let keys: Vec<u64> = cur_proc(ctx)
         .pdict
         .lock()
+        .entries()
         .iter()
         .filter(|&&(_, x)| mana_rt_eq_exact(x, v) == 1)
         .map(|&(k, _)| k)
@@ -232,14 +215,14 @@ pub extern "C" fn mana_rt_pd_keys_of(ctx: *mut ProcCtx, v: u64) -> u64 {
     roots.get(list)
 }
 
-pub(crate) fn is_proc_lib(p: &Process) -> bool {
+pub(crate) fn is_proc_lib(ctx: &ProcCtx, p: &Process) -> bool {
     let key = atom_intern(b"$initial_call");
-    p.pdict.lock().iter().any(|&(k, _)| k == key)
+    p.pdict.lock().get(ctx, key).is_some()
 }
 
 pub(crate) fn pdict_to_list(ctx: &mut ProcCtx, pid: usize) -> u64 {
     let entries: Vec<(u64, u64)> = match proc_ref(ctx.global, pid) {
-        Some(cell) => unsafe { proc_mut(cell) }.pdict.lock().clone(),
+        Some(cell) => unsafe { proc_mut(cell) }.pdict.lock().entries().to_vec(),
         None => Vec::new(),
     };
     let mut roots = Roots::new(ctx);
