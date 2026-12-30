@@ -175,6 +175,60 @@ impl Expr {
     }
 }
 
+impl Expr {
+    /// Like `for_each_child`, also without the arguments of the binary segments,
+    /// which hold no call.
+    pub(crate) fn for_each_child_mut(&mut self, f: &mut impl FnMut(&mut Expr)) {
+        match self {
+            Expr::Var(_) | Expr::Lit(_) | Expr::FunRef { .. } => {}
+            Expr::Tuple(items) | Expr::Values(items) => items.iter_mut().for_each(f),
+            Expr::Cons(a, b) | Expr::Do(a, b) => {
+                f(a);
+                f(b);
+            }
+            Expr::Fun(fun) => f(&mut fun.body),
+            Expr::Let { arg, body, .. } => {
+                f(arg);
+                f(body);
+            }
+            Expr::LetRec { defs, body } => {
+                defs.iter_mut().for_each(|(_, fun)| f(&mut fun.body));
+                f(body);
+            }
+            Expr::Apply { args, .. } | Expr::Call { args, .. } | Expr::PrimOp { args, .. } => {
+                args.iter_mut().for_each(f)
+            }
+            Expr::CallDyn { module, name, args } => {
+                f(module);
+                f(name);
+                args.iter_mut().for_each(f);
+            }
+            Expr::Case { arg, clauses } => {
+                f(arg);
+                for c in clauses {
+                    f(&mut c.guard);
+                    f(&mut c.body);
+                }
+            }
+            Expr::Binary(segs) => segs.iter_mut().for_each(|s| f(&mut s.value)),
+            Expr::Map { pairs, update } => {
+                for (key, _, value) in pairs {
+                    f(key);
+                    f(value);
+                }
+                update.iter_mut().for_each(|u| f(u));
+            }
+            Expr::Try {
+                arg, body, handler, ..
+            } => {
+                f(arg);
+                f(body);
+                f(handler);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplyTarget {
     LocalFun(FunName),

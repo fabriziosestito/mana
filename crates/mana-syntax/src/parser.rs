@@ -369,7 +369,11 @@ impl Parser {
                     defs.push(self.parse_def()?);
                 }
                 self.expect(Tok::In)?;
-                let body = start_receive(&defs, self.parse_expr()?);
+                let mut body = start_receive(&defs, self.parse_expr()?);
+                if let Some((from, to)) = forwards(&defs) {
+                    forward_label(&mut body, from, to);
+                    return Ok(body);
+                }
                 Ok(Expr::LetRec {
                     defs,
                     body: Box::new(body),
@@ -456,10 +460,7 @@ impl Parser {
                     clauses.push(self.parse_clause()?);
                 }
                 self.expect(Tok::End)?;
-                for i in 1..clauses.len() {
-                    let (clause, next) = clauses.split_at_mut(i);
-                    join_split_pattern(&mut clause[i - 1], &next[0]);
-                }
+                join_split_patterns(&mut clauses);
                 clauses.iter_mut().for_each(move_into_pattern);
                 Ok(Expr::Case {
                     arg: Box::new(arg),
@@ -868,15 +869,22 @@ fn bind(vars: Vec<String>, mut arg: Expr, body: Expr) -> Expr {
 /// segment. The clause then matches the rest of the binary, which can have any
 /// number of bits, and a second `case` matches that rest. Both go on in the same
 /// way without a match. This function makes one pattern again.
-fn join_split_pattern(clause: &mut Clause, next: &Clause) {
+fn join_split_patterns(clauses: &mut [Clause]) {
+    for i in 1..clauses.len() {
+        let (clause, next) = clauses.split_at_mut(i);
+        while join_split_pattern(&mut clause[i - 1], &next[0]) {}
+    }
+}
+
+fn join_split_pattern(clause: &mut Clause, next: &Clause) -> bool {
     let is_true = |e: &Expr| *e == Expr::Lit(Literal::Atom("true".into()));
     let is_default =
         |c: &Clause| is_true(&c.guard) && c.patterns.iter().all(|p| matches!(p, Pattern::Var(_)));
     let Expr::Case { arg, clauses } = &mut clause.body else {
-        return;
+        return false;
     };
     let (Expr::Var(rest), [inner, default]) = (&**arg, &mut clauses[..]) else {
-        return;
+        return false;
     };
     let goes_on = matches!(
         &next.body,
@@ -890,17 +898,17 @@ fn join_split_pattern(clause: &mut Clause, next: &Clause) {
         || mentions(&inner.guard, rest)
         || mentions(&inner.body, rest)
     {
-        return;
+        return false;
     }
     let [Pattern::Binary(segs)] = &mut inner.patterns[..] else {
-        return;
+        return false;
     };
     let Some(split) = clause
         .patterns
         .iter_mut()
         .find_map(|p| split_segments(p, rest))
     else {
-        return;
+        return false;
     };
     split.pop();
     split.append(segs);
@@ -910,6 +918,49 @@ fn join_split_pattern(clause: &mut Clause, next: &Clause) {
     );
     clause.guard = guard;
     clause.body = body;
+    true
+}
+
+/// The two labels if the `letrec` defines a label that only goes on to another one.
+/// `erlc` puts such a label between the parts of a pattern that it splits into more
+/// than two.
+fn forwards(defs: &[(FunName, Fun)]) -> Option<(&FunName, &FunName)> {
+    let [(from, Fun { params, body, .. })] = defs else {
+        return None;
+    };
+    match body {
+        Expr::Apply {
+            target: ApplyTarget::LocalFun(to),
+            args,
+        } if params.is_empty() && args.is_empty() && is_label(from) && is_label(to) => {
+            (from != to).then_some((from, to))
+        }
+        _ => None,
+    }
+}
+
+/// The name of a label occurs once in a function.
+fn is_label(name: &FunName) -> bool {
+    name.name.starts_with("label^") && name.arity == 0
+}
+
+/// Replaces the calls of the label `from`. Then the parts of a pattern can have the
+/// same label.
+fn forward_label(e: &mut Expr, from: &FunName, to: &FunName) {
+    if let Expr::Apply {
+        target: ApplyTarget::LocalFun(name),
+        ..
+    } = e
+    {
+        if name == from {
+            *name = to.clone();
+        }
+    }
+    e.for_each_child_mut(&mut |child| forward_label(child, from, to));
+    if let Expr::Case { clauses, .. } = e {
+        join_split_patterns(clauses);
+        clauses.iter_mut().for_each(move_into_pattern);
+    }
 }
 
 /// The segments of the binary in `p` that end with `rest/bitstring`.
@@ -1182,6 +1233,41 @@ end
         // The body needs the rest, so the pattern stays split.
         assert_eq!(segments("_1"), (2, false));
         assert_eq!(segments("_2"), (3, false));
+    }
+
+    #[test]
+    fn joins_across_the_labels_of_erlc() {
+        let src = "module 'm' ['f'/1]
+    attributes []
+'f'/1 =
+    fun (_0) ->
+        letrec 'label^0'/0 = fun () -> 'none' in
+        case _0 of
+          <#{#<N>(4,1,'integer',['unsigned'|['big']]),
+             #<_1>('all',1,'binary',['unsigned'|['big']])}#> when 'true' ->
+              letrec 'label^1'/0 = fun () -> apply 'label^0'/0() in
+              case _1 of
+                <#{#<X>(N,1,'integer',['unsigned'|['big']]),
+                   #<_2>('all',1,'binary',['unsigned'|['big']])}#> when 'true' ->
+                    case _2 of
+                      <#{#<Y>(X,1,'integer',['unsigned'|['big']])}#> when 'true' -> {X,Y}
+                      <_3> when 'true' -> apply 'label^1'/0()
+                    end
+                <_4> when 'true' -> apply 'label^1'/0()
+              end
+          <_5> when 'true' -> apply 'label^0'/0()
+        end
+end
+";
+        let m = parse_module(src).expect("parse");
+        let Expr::LetRec { body, .. } = &m.definitions[0].1.body else {
+            panic!("no letrec");
+        };
+        let Expr::Case { clauses, .. } = &**body else {
+            panic!("no case");
+        };
+        assert!(matches!(&clauses[0].patterns[..], [Pattern::Binary(segs)] if segs.len() == 3));
+        assert!(matches!(&clauses[0].body, Expr::Tuple(_)));
     }
 
     #[test]
