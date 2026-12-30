@@ -62,6 +62,10 @@ pub(crate) const HTTP_METHODS: &[&str] =
     &["OPTIONS", "GET", "HEAD", "POST", "PUT", "DELETE", "TRACE"];
 
 pub(crate) fn canonical_field(name: &[u8]) -> Vec<u8> {
+    // BEAM does not change a longer name.
+    if name.len() > 50 {
+        return name.to_vec();
+    }
     let mut out = Vec::with_capacity(name.len());
     let mut start_of_token = true;
     for &b in name {
@@ -153,8 +157,8 @@ fn asn1_frame(bytes: &[u8]) -> Frame {
     }
     let size = (length & 0x7f) as usize;
     match bytes.get(at..at + size) {
-        _ if size > 4 => Frame::Invalid,
         None => Frame::More,
+        _ if size > 4 => Frame::Invalid,
         Some(length) => Frame::known(at + size, big_endian(length)),
     }
 }
@@ -306,6 +310,9 @@ pub extern "C" fn mana_rt_decode_packet(ctx: *mut ProcCtx, ty: u64, bin: u64, op
     let Some(options) = PacketOptions::parse(opts) else {
         return raise_badarg(ctx);
     };
+    if options.line_delimiter.is_some() && ty != atom_intern(b"line") {
+        return raise_badarg(ctx);
+    }
     if let Some(f) = frame(ty, unsafe { std::slice::from_raw_parts(bp, blen) }) {
         return dp_frame(ctx, ty, bin, blen, &options, f);
     }
@@ -318,46 +325,68 @@ pub extern "C" fn mana_rt_decode_packet(ctx: *mut ProcCtx, ty: u64, bin: u64, op
     if ty & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
-    let bytes: Vec<u8> = unsafe { std::slice::from_raw_parts(bp, blen) }.to_vec();
+    let bytes = unsafe { std::slice::from_raw_parts(bp, blen) };
+    let (header, lists) = match atom_bytes(ty) {
+        b"line" => return dp_whole_line(ctx, bin, bytes, &options),
+        b"http_bin" => (false, false),
+        b"httph_bin" => (true, false),
+        b"http" => (false, true),
+        b"httph" => (true, true),
+        _ => return raise_badarg(ctx),
+    };
+    let packet = match http_length(bytes, header, &options) {
+        Frame::More => return dp_more(ctx),
+        Frame::Invalid => return dp_invalid(ctx),
+        // A copy, because a collection can move the binary.
+        Frame::Known { body, .. } => bytes[..body].to_vec(),
+    };
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, bin];
     fr[0] = saved;
     ctx.roots_head = fr.as_ptr() as u64;
     let slot = &fr[2] as *const u64;
-    let base = bytes.as_ptr();
-    let r = match atom_bytes(ty) {
-        b"line" => dp_whole_line(ctx, bin, &bytes, &options),
-        b"http_bin" => dp_http(ctx, slot, base, &bytes),
-        b"httph_bin" => dp_httph(ctx, slot, base, &bytes),
-        b"http" => {
-            let r = dp_http(ctx, slot, base, &bytes);
-            packet_with_lists(ctx, r)
-        }
-        b"httph" => {
-            let r = dp_httph(ctx, slot, base, &bytes);
-            packet_with_lists(ctx, r)
-        }
-        _ => {
-            ctx.roots_head = saved;
-            return raise_badarg(ctx);
-        }
+    let r = match header {
+        true => dp_httph(ctx, slot, &packet),
+        false => dp_http(ctx, slot, &packet),
     };
     ctx.roots_head = saved;
-    r
+    match lists {
+        true => packet_with_lists(ctx, r),
+        false => r,
+    }
+}
+
+/// The length of a request line, a status line, or a header. A header goes on in
+/// the next line if that one starts with a blank.
+fn http_length(bytes: &[u8], header: bool, options: &PacketOptions) -> Frame {
+    let limit = match (options.packet_size, options.line_length) {
+        (0, 0) => usize::MAX,
+        (0, length) => length,
+        (size, _) => size,
+    };
+    let mut end = 0;
+    loop {
+        match bytes[end..].iter().position(|&b| b == b'\n') {
+            Some(at) => end += at + 1,
+            None if bytes.len() >= limit => return Frame::Invalid,
+            None => return Frame::More,
+        }
+        // An empty line ends the headers.
+        let folds = header && end > 2;
+        match bytes.get(end) {
+            Some(next) if folds && is_blank(next) => continue,
+            _ if end > limit => return Frame::Invalid,
+            None if header && !without_line_end(bytes).is_empty() => return Frame::More,
+            _ => return Frame::known(0, end),
+        }
+    }
 }
 
 pub(crate) fn dp_more(ctx: &mut ProcCtx) -> u64 {
     pair_term(ctx, b"more", atom_intern(b"undefined"))
 }
 
-pub(crate) fn dp_ok(
-    ctx: &mut ProcCtx,
-    packet: u64,
-    bin_slot: *const u64,
-    base: *const u8,
-    rest: &[u8],
-) -> u64 {
-    let off = rest.as_ptr() as usize - base as usize;
+pub(crate) fn dp_ok(ctx: &mut ProcCtx, packet: u64, bin_slot: *const u64, rest_at: usize) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, NIL, NIL];
     fr[0] = saved;
@@ -366,8 +395,8 @@ pub(crate) fn dp_ok(
     let r = mana_rt_bin_slice(
         ctx as *mut ProcCtx,
         unsafe { *bin_slot },
-        off as u64,
-        rest.len() as i64,
+        rest_at as u64,
+        WHOLE_BINARY as i64,
     );
     let ctx = unsafe { &mut *(ctx as *mut ProcCtx) };
     fr[3] = r;
@@ -382,44 +411,25 @@ pub(crate) fn dp_ok(
     p as u64
 }
 
-pub(crate) fn dp_http_error(
-    ctx: &mut ProcCtx,
-    bin_slot: *const u64,
-    base: *const u8,
-    line: &[u8],
-    rest: &[u8],
-) -> u64 {
-    let lb = bytes_to_new_bin(ctx, line);
+pub(crate) fn dp_http_error(ctx: &mut ProcCtx, bin_slot: *const u64, packet: &[u8]) -> u64 {
+    let lb = bytes_to_new_bin(ctx, packet);
     let err = pair_term(ctx, b"http_error", lb);
-    dp_ok(ctx, err, bin_slot, base, rest)
+    dp_ok(ctx, err, bin_slot, packet.len())
 }
 
-pub(crate) fn dp_line(bytes: &[u8]) -> Option<(&[u8], usize)> {
-    let nl = bytes.iter().position(|&b| b == b'\n')?;
-    let line = if nl > 0 && bytes[nl - 1] == b'\r' {
-        &bytes[..nl - 1]
-    } else {
-        &bytes[..nl]
-    };
-    Some((line, nl + 1))
+/// The packet without the end of its last line.
+fn without_line_end(packet: &[u8]) -> &[u8] {
+    let line = packet.strip_suffix(b"\n").unwrap_or(packet);
+    line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-pub(crate) fn dp_http(
-    ctx: &mut ProcCtx,
-    bin_slot: *const u64,
-    base: *const u8,
-    bytes: &[u8],
-) -> u64 {
-    let Some((line, rest_at)) = dp_line(bytes) else {
-        return dp_more(ctx);
-    };
-    let rest = &bytes[rest_at..];
-    let full_line = &bytes[..rest_at];
+pub(crate) fn dp_http(ctx: &mut ProcCtx, bin_slot: *const u64, packet: &[u8]) -> u64 {
+    let line = without_line_end(packet);
     if line.starts_with(b"HTTP/") {
-        return dp_response(ctx, bin_slot, base, line, full_line, rest);
+        return dp_response(ctx, bin_slot, packet);
     }
     let Some((method, uri, ver)) = request_line(line) else {
-        return dp_http_error(ctx, bin_slot, base, full_line, rest);
+        return dp_http_error(ctx, bin_slot, packet);
     };
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, NIL, NIL, NIL];
@@ -447,7 +457,7 @@ pub(crate) fn dp_http(
         *req.add(4) = fr[4];
     }
     ctx.roots_head = saved;
-    dp_ok(ctx, req as u64, bin_slot, base, rest)
+    dp_ok(ctx, req as u64, bin_slot, packet.len())
 }
 
 fn is_blank(b: &u8) -> bool {
@@ -467,14 +477,18 @@ fn skip_blanks(bytes: &[u8]) -> &[u8] {
 /// a header name can disagree with a proxy on where a request ends.
 fn split_token(bytes: &[u8]) -> (&[u8], &[u8]) {
     split_before(bytes, |b| {
-        !b.is_ascii_graphic() || b"()<>@,;:\\\"/[]?={}".contains(b)
+        // BEAM accepts the byte 127.
+        !(b.is_ascii_graphic() || *b == 127) || b"()<>@,;:\\\"/[]?={}".contains(b)
     })
 }
 
 fn split_number(bytes: &[u8]) -> Option<(i64, &[u8])> {
     let (digits, rest) = split_before(bytes, |b| !b.is_ascii_digit());
-    let number = std::str::from_utf8(digits).ok()?.parse::<u32>().ok()?;
-    Some((number as i64, rest))
+    // BEAM lets a large number wrap.
+    let number = digits.iter().fold(0i32, |n, b| {
+        n.wrapping_mul(10).wrapping_add((b - b'0') as i32)
+    });
+    (!digits.is_empty()).then_some((number as i64, rest))
 }
 
 fn split_version(line: &[u8]) -> Option<((i64, i64), &[u8])> {
@@ -497,10 +511,9 @@ fn request_line(line: &[u8]) -> Option<(&[u8], &[u8], (i64, i64))> {
     if version.is_empty() {
         return Some((method, uri, (0, 9)));
     }
-    let (version, rest) = split_version(version)?;
-    skip_blanks(rest)
-        .is_empty()
-        .then_some((method, uri, version))
+    // BEAM ignores what follows the version.
+    let (version, _) = split_version(version)?;
+    Some((method, uri, version))
 }
 
 /// The version, the status, and the reason phrase.
@@ -509,20 +522,18 @@ fn status_line(line: &[u8]) -> Option<((i64, i64), i64, &[u8])> {
     if !rest.first().is_some_and(is_blank) {
         return None;
     }
-    let (status, rest) = split_number(skip_blanks(rest))?;
+    let rest = skip_blanks(rest);
+    if rest.is_empty() {
+        return Some((version, 0, rest));
+    }
+    let (status, rest) = split_number(rest)?;
     (rest.is_empty() || is_blank(&rest[0])).then(|| (version, status, skip_blanks(rest)))
 }
 
-pub(crate) fn dp_response(
-    ctx: &mut ProcCtx,
-    bin_slot: *const u64,
-    base: *const u8,
-    line: &[u8],
-    full_line: &[u8],
-    rest: &[u8],
-) -> u64 {
+pub(crate) fn dp_response(ctx: &mut ProcCtx, bin_slot: *const u64, packet: &[u8]) -> u64 {
+    let line = without_line_end(packet);
     let Some((vt, code, phrase)) = status_line(line) else {
-        return dp_http_error(ctx, bin_slot, base, full_line, rest);
+        return dp_http_error(ctx, bin_slot, packet);
     };
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, NIL, NIL];
@@ -545,7 +556,7 @@ pub(crate) fn dp_response(
         *resp.add(4) = fr[3];
     }
     ctx.roots_head = saved;
-    dp_ok(ctx, resp as u64, bin_slot, base, rest)
+    dp_ok(ctx, resp as u64, bin_slot, packet.len())
 }
 
 pub(crate) fn dp_uri(ctx: &mut ProcCtx, uri: &[u8]) -> u64 {
@@ -627,46 +638,17 @@ pub(crate) fn dp_uri(ctx: &mut ProcCtx, uri: &[u8]) -> u64 {
     bytes_to_new_bin(ctx, uri)
 }
 
-pub(crate) fn dp_httph(
-    ctx: &mut ProcCtx,
-    bin_slot: *const u64,
-    base: *const u8,
-    bytes: &[u8],
-) -> u64 {
-    let Some((line, mut rest_at)) = dp_line(bytes) else {
-        return dp_more(ctx);
-    };
+pub(crate) fn dp_httph(ctx: &mut ProcCtx, bin_slot: *const u64, packet: &[u8]) -> u64 {
+    let line = without_line_end(packet);
     if line.is_empty() {
-        return dp_ok(
-            ctx,
-            atom_intern(b"http_eoh"),
-            bin_slot,
-            base,
-            &bytes[rest_at..],
-        );
+        return dp_ok(ctx, atom_intern(b"http_eoh"), bin_slot, packet.len());
     }
-    if rest_at == bytes.len() {
-        // An obs-fold continuation can still extend a complete header line.
-        // BEAM waits for at least one more byte.
-        return dp_more(ctx);
-    }
-    let full_line = &bytes[..rest_at];
     let (name, value) = split_token(line);
     let Some(value) = value.strip_prefix(b":") else {
-        return dp_http_error(ctx, bin_slot, base, full_line, &bytes[rest_at..]);
+        return dp_http_error(ctx, bin_slot, packet);
     };
-    let mut value = skip_blanks(value).to_vec();
-    // obs-fold: a continuation line starts with SP or HT and extends the value
-    // RAW. BEAM keeps the CRLF and the leading whitespace unchanged.
-    while rest_at < bytes.len() && (bytes[rest_at] == b' ' || bytes[rest_at] == b'\t') {
-        let Some((cont, next_at)) = dp_line(&bytes[rest_at..]) else {
-            return dp_more(ctx);
-        };
-        value.extend_from_slice(b"\r\n");
-        value.extend_from_slice(cont);
-        rest_at += next_at;
-    }
-    let rest = &bytes[rest_at..];
+    // BEAM keeps the line ends inside a folded value.
+    let value = skip_blanks(value);
     let canon = canonical_field(name);
     let (idx, field_term_is_atom) = match HTTP_FIELDS
         .iter()
@@ -684,7 +666,7 @@ pub(crate) fn dp_httph(
     } else {
         bytes_to_new_bin(ctx, &canon)
     };
-    fr[3] = bytes_to_new_bin(ctx, &value);
+    fr[3] = bytes_to_new_bin(ctx, value);
     let orig = bytes_to_new_bin(ctx, name);
     let mut fr2 = [0u64, 1, orig];
     fr2[0] = ctx.roots_head;
@@ -699,5 +681,5 @@ pub(crate) fn dp_httph(
         *h.add(5) = fr[3];
     }
     ctx.roots_head = saved;
-    dp_ok(ctx, h as u64, bin_slot, base, rest)
+    dp_ok(ctx, h as u64, bin_slot, packet.len())
 }

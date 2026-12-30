@@ -110,6 +110,105 @@ defmodule Conf.DecodePacketTypes do
     for ty <- [:foo, 3, 8, "x", nil, :https], do: t.(ty, "abc", [])
     t.(:line, ~c"abc", [])
     lines()
+    limits()
+  end
+
+  defp limits do
+    for ty <- [:http_bin, :httph_bin],
+        b <- [
+          "ab",
+          "abcd",
+          "abcde",
+          "abc:def:",
+          "a: b\r\nX",
+          "ab: c\r\nX",
+          "a: b\r\n",
+          "GET / HTTP/1.1\r\n",
+          "\r\n",
+          "\r\nX",
+          "a: b\r\n c\r\nX",
+          "a: b\r\n c\r\n",
+          "42\r\n Host\r\nX",
+          "42\r\n Host",
+          "42\r\nX",
+          "42\r\n",
+          "\r\n X\r\nY",
+          "\n",
+          "\n X",
+          "a\n b\nX"
+        ],
+        o <- [
+          [],
+          [line_length: 4],
+          [packet_size: 4],
+          [packet_size: 5],
+          [packet_size: 6],
+          [packet_size: 14],
+          [line_length: 6]
+        ],
+        do: show(ty, b, o)
+
+    for b <- [
+          <<127, "etag: a\r\nX">>,
+          <<"a", 127, "b: a\r\nX">>,
+          <<"a", 1, "b: a\r\nX">>,
+          <<"a", 128, "b: a\r\nX">>
+        ],
+        do: show(:httph_bin, b, [])
+
+    for b <- [
+          <<127, "a / HTTP/1.1\r\n">>,
+          "GET / HTTP/1.1POST\r\n",
+          "GET / HTTP/1.1 x\r\n",
+          "GET / HTTP/1.x\r\n",
+          "GET / HTTP/1.\r\n",
+          "GET / HTTP/.1\r\n",
+          "GET / HTTP/99999999999.1\r\n",
+          "HTTP/1.1x 200 OK\r\n",
+          "HTTP/1.1 99999999999 OK\r\n",
+          "HTTP/1.1  \r\n",
+          "HTTP/ 200 OK\r\n",
+          "HTTP/a b\r\n",
+          "HTTPS / HTTP/1.1\r\n",
+          "HTTP / HTTP/1.1\r\n"
+        ],
+        do: show(:http_bin, b, [])
+
+    for b <- [
+          <<1, 133>>,
+          <<1, 133, 0, 0, 0, 0>>,
+          <<1, 133, 0, 0, 0, 0, 0>>,
+          <<1, 133, 0, 0, 0, 0, 0, 0>>,
+          <<1, 255>>,
+          <<1, 132, 0, 0>>
+        ],
+        do: show(:asn1, b, [])
+
+    for ty <- [
+          :raw,
+          0,
+          1,
+          2,
+          4,
+          :line,
+          :http,
+          :httph,
+          :http_bin,
+          :asn1,
+          :tpkt,
+          :fcgi,
+          :cdr,
+          :sunrm,
+          :foo
+        ],
+        do: show(ty, "ab\ncdefg", line_delimiter: ?c)
+
+    for n <- [19, 20, 21, 22, 49, 50, 51, 52],
+        do: show(:httph_bin, String.duplicate("a", n - 2) <> "-b: 1\r\nX", [])
+
+    for ty <- [:http_bin, :httph_bin],
+        b <- ["a\n", "ab\n", "a\n\n", "a: b\n c"],
+        do: show(ty, b, [])
   end
 
   defp lines do
