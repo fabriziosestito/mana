@@ -90,7 +90,8 @@
 //! * `reactor.rs` holds the mio thread. `tcp.rs` and `inet_opts.rs` hold
 //!   sockets and their options. `file.rs`, `prim_file.rs`, and
 //!   `decode_packet.rs` hold files and packet decoding.
-//! * `port.rs` holds the ports, which run external programs.
+//! * `port.rs` holds the ports, which run external programs, and
+//!   `ram_file.rs` the driver of the files in memory.
 //! * `system.rs` holds time and timers. `phash2.rs` holds the portable hash.
 //!   `stats.rs` holds `statistics/1` and `system_info/1`. `ets.rs` holds ets and persistent_term, and
 //!   `match_spec.rs` the match specs of ets. `app.rs` holds the data of
@@ -149,6 +150,7 @@ mod prim_file;
 mod proc;
 mod process_info;
 mod promoted;
+mod ram_file;
 mod re;
 mod reactor;
 mod sched;
@@ -187,6 +189,7 @@ pub(crate) use prim_file::*;
 pub(crate) use proc::*;
 pub(crate) use process_info::*;
 pub(crate) use promoted::*;
+pub(crate) use ram_file::*;
 pub(crate) use reactor::*;
 pub(crate) use sched::*;
 pub(crate) use signals::*;

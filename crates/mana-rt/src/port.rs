@@ -1,7 +1,7 @@
-//! Ports: `open_port/2` with an external program. A port is the term
-//! `{mana_port, N}`.
+//! Ports: `open_port/2` with an external program or with the driver
+//! `ram_file_drv`. A port is the term `{mana_port, N}`.
 //!
-//! Two threads for each port do the blocking work. They cannot reach a process,
+//! Two threads for each program do the blocking work. They cannot reach a process,
 //! so they queue events, and a scheduler turns the events into messages. A
 //! reader waits while too much of its output is in the queue.
 
@@ -21,14 +21,39 @@ struct Port {
     /// The references of the monitors, and the processes that own them.
     monitors: Vec<(u64, usize)>,
     binary: bool,
-    os_pid: Option<u32>,
     input: u64,
     output: u64,
+    device: Device,
+}
+
+enum Device {
+    Program(Program),
+    RamFile(RamFile),
+}
+
+struct Program {
+    os_pid: Option<u32>,
     /// The input of the program. None if the port only reads.
     stdin: Option<Sender<Vec<u8>>>,
     queued: OpenQueue,
     /// The drop stops the reader thread.
     _cancel: UnixStream,
+}
+
+impl Port {
+    fn new(ctx: &ProcCtx, name: Vec<u8>, binary: bool, device: Device) -> Port {
+        cur_proc(ctx).has_ports.store(true, Ordering::Release);
+        Port {
+            name,
+            owner: ctx.current,
+            links: vec![ctx.current],
+            monitors: Vec::new(),
+            binary,
+            input: 0,
+            output: 0,
+            device,
+        }
+    }
 }
 
 enum Event {
@@ -322,6 +347,19 @@ fn port_program(
     }
 }
 
+/// The other drivers in the emulator. Each other name of a `spawn` is a command
+/// of the shell.
+const UNSUPPORTED_DRIVERS: &[&[u8]] = &[b"tcp_inet", b"udp_inet", b"sctp_inet"];
+
+/// The first word of a `{spawn, Name}`, which can name a driver.
+fn driver_name(ctx: &ProcCtx, name: u64) -> Option<Vec<u8>> {
+    let (b"spawn", value) = option_pair(name)? else {
+        return None;
+    };
+    let text = os_text(ctx, value)?.into_vec();
+    text.split(|&b| b == b' ').next().map(<[u8]>::to_vec)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_open_port(ctx: *mut ProcCtx, name: u64, options: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -333,6 +371,15 @@ pub extern "C" fn mana_rt_open_port(ctx: *mut ProcCtx, name: u64, options: u64) 
         }
     };
     if matches!(option_pair(name), Some((b"fd", _))) {
+        return raise_pair(ctx, atom_intern(b"unsupported_port"), name);
+    }
+    let driver = driver_name(ctx, name).unwrap_or_default();
+    if driver == b"ram_file_drv" {
+        let port = Port::new(ctx, driver, o.binary, Device::RamFile(RamFile::default()));
+        let id = PORTS.lock().insert(port);
+        return port_term(ctx, id);
+    }
+    if UNSUPPORTED_DRIVERS.contains(&&driver[..]) {
         return raise_pair(ctx, atom_intern(b"unsupported_port"), name);
     }
     let Some((program, name)) = port_program(ctx, name, &mut o) else {
@@ -379,20 +426,14 @@ pub extern "C" fn mana_rt_open_port(ctx: *mut ProcCtx, name: u64, options: u64) 
     let stdin = child.as_mut().ok().and_then(|child| child.stdin.take());
     let writes = !o.only_in || o.only_out;
     let (sender, chunks) = std::sync::mpsc::channel::<Vec<u8>>();
-    cur_proc(ctx).has_ports.store(true, Ordering::Release);
-    let id = PORTS.lock().insert(Port {
-        name,
-        owner: ctx.current,
-        links: vec![ctx.current],
-        monitors: Vec::new(),
-        binary: o.binary,
+    let program = Program {
         os_pid,
-        input: 0,
-        output: 0,
         stdin: writes.then_some(sender),
         queued: OpenQueue(queued),
         _cancel: cancel,
-    });
+    };
+    let port = Port::new(ctx, name, o.binary, Device::Program(program));
+    let id = PORTS.lock().insert(port);
     reader.port = id;
     let notifier = reader.notifier;
     let started = std::thread::Builder::new()
@@ -594,7 +635,9 @@ fn port_event(ctx: &mut ProcCtx, id: usize, cost: usize, event: Event) {
             port.input += bytes.len() as u64;
             INPUT_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         }
-        port.queued.0.release(cost);
+        if let Device::Program(program) = &port.device {
+            program.queued.0.release(cost);
+        }
         (port.owner, port.binary)
     };
     let data = |ctx: &mut ProcCtx, bytes: &[u8]| match binary {
@@ -760,12 +803,31 @@ pub extern "C" fn mana_rt_port_command3(
 
 /// Returns false if the port is not open.
 fn write_port(ctx: &mut ProcCtx, port: u64, bytes: Vec<u8>) -> bool {
+    let mut reply = None;
     let written = with_port(port, |port| {
         port.output += bytes.len() as u64;
         OUTPUT_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        // An error of the writer thread closes the port.
-        port.stdin.as_ref().map(|stdin| stdin.send(bytes)).is_some()
+        match &mut port.device {
+            // An error of the writer thread closes the port.
+            Device::Program(program) => {
+                let stdin = program.stdin.as_ref();
+                stdin.map(|stdin| stdin.send(bytes)).is_some()
+            }
+            Device::RamFile(file) => {
+                if let Some(answer) = file.command(&bytes) {
+                    port.input += answer.size() as u64;
+                    INPUT_BYTES.fetch_add(answer.size() as u64, Ordering::Relaxed);
+                    reply = Some((port.owner, port.binary, answer));
+                }
+                true
+            }
+        }
     });
+    if let (Some((owner, binary, reply)), Some(id)) = (reply, port_id(port)) {
+        let data = reply.promote(ctx, binary);
+        let message = shared_pair(ctx, b"data", data);
+        send_from_port(ctx, id, owner, message);
+    }
     if let (Some(false), Some(id)) = (written, port_id(port)) {
         close_port(ctx, id, Promoted::immediate(atom_intern(b"ebadf")));
     }
@@ -940,9 +1002,11 @@ fn info_pair(ctx: &mut ProcCtx, port: u64, item: &[u8]) -> Option<u64> {
         b"connected" => Value::Term(make_pid(port.owner)),
         b"input" => Value::Term(small(port.input as i64)),
         b"output" => Value::Term(small(port.output as i64)),
-        b"os_pid" => Value::Term(match port.os_pid {
-            Some(pid) => small(pid as i64),
-            None => known().undefined,
+        b"os_pid" => Value::Term(match &port.device {
+            Device::Program(Program {
+                os_pid: Some(pid), ..
+            }) => small(*pid as i64),
+            _ => known().undefined,
         }),
         _ => Value::Term(small(id as i64)),
     })?;

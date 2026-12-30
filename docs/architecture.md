@@ -165,6 +165,8 @@ Sockets are nonblocking. One reactor thread runs `mio`, which uses epoll on Linu
 
 A port runs an external program. One thread reads its output and waits for its exit, and another thread writes its input. They queue events, and the schedulers turn the events into messages. `System.cmd`, `System.shell`, and `os:cmd` are compiled and use ports.
 
+`open_port` with `{spawn, Name}` also names a driver that is linked into BEAM. `ram_file_drv` is native in `ram_file.rs`. The compiled module `ram_file` uses it for `file:open/2` with the mode `ram` and for `erl_tar` with a binary. The drivers of the sockets, such as `tcp_inet`, raise an error that names the driver.
+
 File operations and stdout break the rule against blocking calls (`TODO(io-pool)`).
 
 `zlib` runs on the `miniz_oxide` crate. A stream is a `{mana_zlib, N}` handle, a socket is a `{mana_socket, N}` handle, and a port is a `{mana_port, N}` handle. So `is_tuple/1` returns true for each of them.
