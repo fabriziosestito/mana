@@ -217,11 +217,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
-    pub(crate) fn eternal_pair(&self, tag: &str, v: IntValue<'ctx>) -> CgResult<IntValue<'ctx>> {
+    pub(crate) fn reason_pair(&self, tag: &str, v: IntValue<'ctx>) -> CgResult<IntValue<'ctx>> {
         let call = self
             .builder
             .build_call(
-                self.rt_alloc_eternal(),
+                self.rt_alloc_reason(),
                 &[
                     self.ctx_val().into(),
                     self.i64t.const_int(3, false).into(),

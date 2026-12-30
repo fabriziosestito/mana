@@ -397,7 +397,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     None => self.nil(),
                 },
             };
-            let reason = self.eternal_pair("case_clause", v0)?;
+            let reason = self.reason_pair("case_clause", v0)?;
             let class = self.atom_term("error")?;
             let ctx = self.ctx_val();
             self.mem_store(ctx, CTX_EXC_CLASS, class, MemKind::Ctx)?;

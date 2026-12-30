@@ -181,9 +181,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        let was = self.eternal_alloc.replace(true);
+        let was = self.reason_alloc.replace(true);
         let values = self.raise_args(f, args, scope);
-        self.eternal_alloc.set(was);
+        self.reason_alloc.set(was);
         let (class, reason) = values?;
         self.call_runtime(f, "mana_rt_raise", &[class, reason, self.nil()])
     }
@@ -195,7 +195,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<()> {
-        let was = self.eternal_alloc.replace(true);
+        let was = self.reason_alloc.replace(true);
         let result: CgResult<(IntValue<'ctx>, IntValue<'ctx>)> = (|| {
             let (class, reason) = match name {
                 "raise" | "raw_raise" if args.len() >= 2 => self.raise_args(f, args, scope)?,
@@ -244,7 +244,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             _ => None,
         };
-        self.eternal_alloc.set(was);
+        self.reason_alloc.set(was);
         let (class, reason) = result?;
         if let Some((args, caller)) = args {
             let callee = self.rt_fn("mana_rt_note_error_args", || {

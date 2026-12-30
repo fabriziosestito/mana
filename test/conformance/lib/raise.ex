@@ -48,6 +48,21 @@ defmodule Conf.Raise do
     show(:error, fn -> :erlang.error({:badmatch, name}) end)
     in_a_process(name)
     unmatched(name)
+    memory(name)
+  end
+
+  # The reasons are garbage after the handlers. If they stay, they take 50 MB.
+  defp memory(name) do
+    before = :erlang.memory(:total)
+    for n <- 1..1_000_000, do: caught(n, name)
+    :erlang.garbage_collect()
+    IO.inspect(:erlang.memory(:total) - before < 40_000_000)
+  end
+
+  defp caught(n, name) do
+    throw({:found, n, name})
+  catch
+    {:found, _, _} -> :ok
   end
 
   # The handlers use the stacktrace and have no clause for these.

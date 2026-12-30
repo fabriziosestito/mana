@@ -85,7 +85,7 @@ pub extern "C" fn mana_rt_raise_badmap(ctx: *mut ProcCtx, culprit: u64) -> u64 {
 
 /// Raises the error `{Tag, Culprit}`.
 pub(crate) fn raise_pair(ctx: &mut ProcCtx, tag: u64, culprit: u64) -> u64 {
-    let p = mana_rt_alloc_eternal(ctx, 3, 0);
+    let p = mana_rt_alloc_reason(ctx, 3, 0);
     unsafe {
         *p = (2 << 8) | KIND_TUPLE;
         *p.add(1) = tag;

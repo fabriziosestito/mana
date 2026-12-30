@@ -196,7 +196,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     self.module_name
                 ));
                 self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-                let reason = self.eternal_pair("unsupported", self.atom_term(&bif)?)?;
+                let reason = self.reason_pair("unsupported", self.atom_term(&bif)?)?;
                 self.emit_raise(f, self.atom_term("error")?, reason)?;
                 Ok(self.i64t.get_undef())
             }

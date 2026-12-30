@@ -63,12 +63,11 @@ pub extern "C" fn mana_rt_bin_alloc(ctx: *mut ProcCtx, nbytes: u64) -> u64 {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_bin_alloc_eternal(ctx: *mut ProcCtx, nbytes: u64) -> u64 {
+pub extern "C" fn mana_rt_bin_alloc_reason(ctx: *mut ProcCtx, nbytes: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let bytes = nbytes as usize;
     let words = 1 + bytes.div_ceil(8);
-    let p = alloc_space(words);
-    ctx.global.eternal.lock().push((p as usize, false));
+    let p = alloc_shared(ctx, words);
     unsafe {
         *p = ((bytes as u64) << 8) | KIND_BIN;
         if words > 1 {

@@ -227,8 +227,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })
     }
 
-    pub(crate) fn rt_alloc_eternal(&self) -> FunctionValue<'ctx> {
-        self.rt_fn("mana_rt_alloc_eternal", || {
+    pub(crate) fn rt_alloc_reason(&self) -> FunctionValue<'ctx> {
+        self.rt_fn("mana_rt_alloc_reason", || {
             self.ptrt.fn_type(
                 &[
                     BasicMetadataTypeEnum::PointerType(self.ptrt),
@@ -407,17 +407,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     pub(crate) fn alloc_words_kind(&self, n: u64, is_cons: bool) -> CgResult<PointerValue<'ctx>> {
-        if self.eternal_alloc.get() {
+        if self.reason_alloc.get() {
             let call = self
                 .builder
                 .build_call(
-                    self.rt_alloc_eternal(),
+                    self.rt_alloc_reason(),
                     &[
                         self.ctx_val().into(),
                         self.i64t.const_int(n, false).into(),
                         self.i64t.const_int(is_cons as u64, false).into(),
                     ],
-                    "alloc.eternal",
+                    "alloc.reason",
                 )
                 .map_err(be)?;
             return Ok(call_result(call)?.into_pointer_value());

@@ -37,13 +37,14 @@ pub(crate) fn is_immediate(t: u64) -> bool {
 
 /// Copies the young parts of `t` to the old space. It never collects.
 ///
-/// `t` can reach a fresh eternal term. Another scheduler must not read a young
-/// field of it, so this call promotes the fields of every fresh eternal term.
+/// `t` can reach a part of a fresh reason (see `mana_rt_alloc_reason`). Another
+/// scheduler must not read a young field of it, so this call promotes the fields
+/// of every fresh reason.
 pub(crate) fn promote_term(ctx: &mut ProcCtx, t: u64) -> Promoted {
     if is_immediate(t) {
         return Promoted(t);
     }
-    let mut scan = std::mem::take(&mut ctx.fresh_eternals);
+    let mut scan = std::mem::take(&mut ctx.fresh_reasons);
     if scan.is_empty() && !term_in_nursery(ctx, t) {
         return Promoted(t);
     }

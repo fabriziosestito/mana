@@ -254,7 +254,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if rooted.is_empty() {
             return Ok(self.nil());
         }
-        if self.eternal_alloc.get() {
+        if self.reason_alloc.get() {
             let mut tail = self.nil();
             for r in rooted.iter().rev() {
                 let p = self.alloc_words_kind(2, true)?;
@@ -448,8 +448,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 total = self.builder.build_int_add(total, a, "btot").map_err(be)?;
             }
         }
-        let alloc_name = if self.eternal_alloc.get() {
-            "mana_rt_bin_alloc_eternal"
+        let alloc_name = if self.reason_alloc.get() {
+            "mana_rt_bin_alloc_reason"
         } else {
             "mana_rt_bin_alloc"
         };

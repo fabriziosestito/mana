@@ -706,14 +706,7 @@ pub extern "C" fn mana_rt_code_ensure_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     } else {
         (atom_error(), known().nofile)
     };
-    let p = alloc_space(3);
-    ctx.global.eternal.lock().push((p as usize, false));
-    unsafe {
-        *p = (2 << 8) | KIND_TUPLE;
-        *p.add(1) = tag;
-        *p.add(2) = val;
-    }
-    p as u64
+    shared_tuple(ctx, &[tag, val].map(Promoted::immediate)).term()
 }
 
 #[no_mangle]

@@ -233,7 +233,6 @@ pub(crate) struct Global {
     pub(crate) old: Mutex<OldSpace>,
     pub(crate) old_used: AtomicUsize,
     pub(crate) old_limit: AtomicUsize,
-    pub(crate) eternal: Mutex<Vec<(usize, bool)>>,
     pub(crate) stw: Mutex<StwState>,
     pub(crate) stw_cv: Condvar,
     pub(crate) spawn_rr: AtomicUsize,
@@ -270,9 +269,9 @@ pub struct ProcCtx {
     /// Dead processes, each with the epoch that every scheduler must reach
     /// before it is safe to free.
     pub(crate) retired: VecDeque<(u64, &'static ProcessCell)>,
-    /// `(address, is_cons)` of the eternal terms allocated since the last minor
-    /// collection. Only these can have young fields.
-    pub(crate) fresh_eternals: Vec<(usize, bool)>,
+    /// `(address, is_cons)` of what `mana_rt_alloc_reason` has allocated since the
+    /// last minor collection. No other old term can have young fields.
+    pub(crate) fresh_reasons: Vec<(usize, bool)>,
     pub(crate) error_site: Option<ErrorSite>,
     /// The place of `heap_top` since when the allocations of the current
     /// process are not counted, or null if the process has no heap limit.
@@ -345,7 +344,6 @@ pub extern "C" fn mana_rt_init() -> *mut ProcCtx {
         old: Mutex::new(OldSpace { chunks: Vec::new() }),
         old_used: AtomicUsize::new(0),
         old_limit: AtomicUsize::new(OLD_LIMIT_INIT),
-        eternal: Mutex::new(Vec::new()),
         stw: Mutex::new(StwState {
             collecting: false,
             parked: 0,
@@ -383,7 +381,7 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
         current_cell: 0,
         homed: Vec::new(),
         retired: VecDeque::new(),
-        fresh_eternals: Vec::new(),
+        fresh_reasons: Vec::new(),
         error_site: None,
         watched_from: std::ptr::null_mut(),
     }));
@@ -747,7 +745,7 @@ fn log_crash(ctx: &mut ProcCtx, p: &Process, pid: usize, reason: Promoted) {
     if ctx.exc_class == atom_intern(b"exit") {
         return;
     }
-    let Some(logger) = system_logger() else {
+    let Some(logger) = system_logger(ctx.global) else {
         return;
     };
     let atom = |name| Promoted::immediate(atom_intern(name));

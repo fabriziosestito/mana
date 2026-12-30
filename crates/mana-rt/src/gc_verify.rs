@@ -159,12 +159,6 @@ pub(crate) fn verify_after_major(g: &'static Global, old: &OldSpace, suspects: &
             proc_roots(unsafe { proc_mut(cell) }, running.contains(&id), &mut roots);
         }
     }
-    {
-        let eternal = g.eternal.lock();
-        for &(pa, is_cons) in eternal.iter() {
-            unsafe { scan_fields(pa as *mut u64, is_cons, &mut |s| roots.push(*s)) };
-        }
-    }
     stored_terms(&mut roots);
     let forbidden = Forbidden {
         nurseries,

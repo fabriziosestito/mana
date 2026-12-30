@@ -92,12 +92,14 @@ pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 
     }
 }
 
+/// Allocates a part of the reason of an exception. A raise is not a point where a
+/// collection can run, so the part is in the old space. Its fields can be young,
+/// and the next minor collection reads them through `fresh_reasons`.
 #[no_mangle]
-pub extern "C" fn mana_rt_alloc_eternal(ctx: *mut ProcCtx, words: u64, is_cons: u64) -> *mut u64 {
+pub extern "C" fn mana_rt_alloc_reason(ctx: *mut ProcCtx, words: u64, is_cons: u64) -> *mut u64 {
     let ctx = unsafe { &mut *ctx };
-    let p = alloc_space(words as usize);
-    ctx.global.eternal.lock().push((p as usize, is_cons != 0));
-    ctx.fresh_eternals.push((p as usize, is_cons != 0));
+    let p = alloc_shared(ctx, words as usize);
+    ctx.fresh_reasons.push((p as usize, is_cons != 0));
     p
 }
 
@@ -190,7 +192,7 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
             ctx.homed = homed;
         }
 
-        for (pa, is_cons) in std::mem::take(&mut ctx.fresh_eternals) {
+        for (pa, is_cons) in std::mem::take(&mut ctx.fresh_reasons) {
             scan_fields(pa as *mut u64, is_cons, &mut |s| {
                 *s = forward_minor(ctx, &mut old, *s, &mut worklist);
             });
@@ -466,14 +468,6 @@ fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
                 for m in p.private.iter_mut() {
                     *m = forward_major(*m, from, &mut top, &mut worklist, suspects);
                 }
-            }
-        }
-        {
-            let eternal = g.eternal.lock();
-            for (pa, is_cons) in eternal.iter() {
-                scan_fields(*pa as *mut u64, *is_cons, &mut |s| {
-                    *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
-                });
             }
         }
         while let Some(t) = worklist.pop() {
