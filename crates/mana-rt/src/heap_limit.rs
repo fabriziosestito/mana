@@ -237,12 +237,7 @@ fn heap_words(ctx: &ProcCtx, limit: HeapLimit) -> usize {
     let p = cur_proc(ctx);
     let mut words = 0;
     let mut found = vec![ctx.exc_class, ctx.exc_reason];
-    let mut frame = ctx.roots_head as *const u64;
-    while !frame.is_null() {
-        let slots = unsafe { std::slice::from_raw_parts(frame.add(2), *frame.add(1) as usize) };
-        found.extend(slots);
-        frame = unsafe { *frame } as *const u64;
-    }
+    unsafe { walk_frames(ctx.roots_head, Frames::All, |s| found.push(*s)) };
     for &(key, value) in p.pdict.lock().entries() {
         words += 2;
         found.extend([key, value]);

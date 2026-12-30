@@ -103,16 +103,47 @@ pub extern "C" fn mana_rt_alloc_reason(ctx: *mut ProcCtx, words: u64, is_cons: u
     p
 }
 
-pub(crate) unsafe fn walk_proc_roots(p: &mut Process, mut f: impl FnMut(*mut u64)) {
+/// Which root frames a walk visits.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Frames {
+    All,
+    /// Those that can hold a term of the nursery. The walk marks them, so only a
+    /// minor collection may ask for them.
+    Fresh,
+}
+
+/// In the length of a root frame: a minor collection has visited it. A function
+/// writes the length when it links its frame, which removes the mark.
+const FRAME_VISITED: u64 = 1 << 63;
+
+/// Visits the slots of the root frames from `head` on.
+///
+/// Only the newest frame changes, because the function of an older one waits for
+/// a call. So if a frame has the mark, the ones behind it have not changed since
+/// that collection, which left no term of the nursery in them. Without this, deep
+/// recursion that allocates would take quadratic time.
+pub(crate) unsafe fn walk_frames(head: u64, frames: Frames, mut f: impl FnMut(*mut u64)) {
+    let mut frame = head as *mut u64;
     unsafe {
-        let mut frame = p.saved_roots as *mut u64;
         while !frame.is_null() {
-            let len = *frame.add(1) as usize;
-            for i in 0..len {
+            let len = *frame.add(1);
+            for i in 0..(len & !FRAME_VISITED) as usize {
                 f(frame.add(2 + i));
+            }
+            if frames == Frames::Fresh {
+                if len & FRAME_VISITED != 0 {
+                    return;
+                }
+                *frame.add(1) = len | FRAME_VISITED;
             }
             frame = *frame as *mut u64;
         }
+    }
+}
+
+pub(crate) unsafe fn walk_proc_roots(p: &mut Process, frames: Frames, mut f: impl FnMut(*mut u64)) {
+    unsafe {
+        walk_frames(p.saved_roots, frames, &mut f);
         f(&mut p.saved_exc_class as *mut u64);
         f(&mut p.saved_exc_reason as *mut u64);
         if let Some(closure) = &mut p.pending_closure {
@@ -148,15 +179,9 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
     let mut old = g.old.lock();
 
     unsafe {
-        let mut frame = ctx.roots_head as *mut u64;
-        while !frame.is_null() {
-            let len = *frame.add(1) as usize;
-            for i in 0..len {
-                let s = frame.add(2 + i);
-                *s = forward_minor(ctx, &mut old, *s, &mut worklist);
-            }
-            frame = *frame as *mut u64;
-        }
+        walk_frames(ctx.roots_head, Frames::Fresh, |s| {
+            *s = forward_minor(ctx, &mut old, *s, &mut worklist);
+        });
         ctx.exc_class = forward_minor(ctx, &mut old, ctx.exc_class, &mut worklist);
         ctx.exc_reason = forward_minor(ctx, &mut old, ctx.exc_reason, &mut worklist);
 
@@ -174,7 +199,7 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
                     if !p.dirty.swap(false, Ordering::AcqRel) {
                         continue;
                     }
-                    walk_proc_roots(p, |s| {
+                    walk_proc_roots(p, Frames::Fresh, |s| {
                         *s = forward_minor(ctx, &mut old, *s, &mut worklist);
                     });
                 } else {
@@ -435,15 +460,9 @@ fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
             if octx.current != usize::MAX {
                 running.push(octx.current);
             }
-            let mut frame = octx.roots_head as *mut u64;
-            while !frame.is_null() {
-                let len = *frame.add(1) as usize;
-                for i in 0..len {
-                    let s = frame.add(2 + i);
-                    *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
-                }
-                frame = *frame as *mut u64;
-            }
+            walk_frames(octx.roots_head, Frames::All, |s| {
+                *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
+            });
             octx.exc_class = forward_major(octx.exc_class, from, &mut top, &mut worklist, suspects);
             octx.error_site = None;
             octx.exc_reason =
@@ -455,7 +474,7 @@ fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
                 let Some(cell) = slot else { continue };
                 let p = proc_mut(cell);
                 if !running.contains(&id) {
-                    walk_proc_roots(p, |s| {
+                    walk_proc_roots(p, Frames::All, |s| {
                         *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
                     });
                 } else {

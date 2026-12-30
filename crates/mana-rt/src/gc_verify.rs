@@ -93,22 +93,13 @@ fn proc_roots(p: &mut Process, running: bool, out: &mut Vec<u64>) {
     if running {
         walk_proc_shared_roots(p, |s| out.push(unsafe { *s }));
     } else {
-        unsafe { walk_proc_roots(p, |s| out.push(*s)) };
+        unsafe { walk_proc_roots(p, Frames::All, |s| out.push(*s)) };
     }
     out.extend(p.mailbox.iter().copied());
 }
 
 fn ctx_roots(ctx: &ProcCtx, out: &mut Vec<u64>) {
-    unsafe {
-        let mut frame = ctx.roots_head as *mut u64;
-        while !frame.is_null() {
-            let len = *frame.add(1) as usize;
-            for i in 0..len {
-                out.push(*frame.add(2 + i));
-            }
-            frame = *frame as *mut u64;
-        }
-    }
+    unsafe { walk_frames(ctx.roots_head, Frames::All, |s| out.push(*s)) };
     out.push(ctx.exc_class);
     out.push(ctx.exc_reason);
 }
