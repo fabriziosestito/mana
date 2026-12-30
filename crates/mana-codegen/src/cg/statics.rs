@@ -95,9 +95,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 g
             }
         };
-        self.builder
-            .build_ptr_to_int(g.as_pointer_value(), self.i64t, "bin.static")
-            .map_err(be)
+        Ok(g.as_pointer_value().const_to_int(self.i64t))
     }
 
     pub(crate) fn const_term(
@@ -216,39 +214,20 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         // The entry module anchors the section, so its __start/__stop symbols
         // always exist.
-        if self.is_entry_module.get() && self.behaviours.borrow().is_empty() {
-            self.behaviours
-                .borrow_mut()
-                .push((self.module_name.clone(), self.module_name.clone()));
-        }
-        let behaviour_refs: Vec<PointerValue<'ctx>> = {
-            let bs = self.behaviours.borrow();
-            bs.iter()
-                .enumerate()
-                .map(|(i, (m, b))| {
-                    let init = self.ctx.const_struct(
-                        &[
-                            atoms.get(m.as_str()).unwrap().as_pointer_value().into(),
-                            atoms.get(b.as_str()).unwrap().as_pointer_value().into(),
-                        ],
-                        false,
-                    );
-                    let g = self.module.add_global(
-                        init.get_type(),
-                        None,
-                        &format!("mana_behaviour.{}.{}", sanitize(m), i),
-                    );
-                    g.set_initializer(&init);
-                    g.set_constant(true);
-                    g.set_alignment(8);
-                    g.set_section(Some(&table_section("mana_behaviours")));
-                    g.set_linkage(Linkage::Internal);
-                    g.as_pointer_value()
-                })
-                .collect()
-        };
         let mut used: Vec<PointerValue<'ctx>> = Vec::with_capacity(atoms.len());
-        used.extend(behaviour_refs);
+        let anchor = self.is_entry_module.get().then(|| self.nil());
+        if let Some(list) = self.attributes.get().or(anchor) {
+            let module = atoms[self.module_name.as_str()].as_pointer_value();
+            let init = self.ctx.const_struct(&[module.into(), list.into()], false);
+            let name = format!("mana_attributes.{}", sanitize(&self.module_name));
+            let g = self.module.add_global(init.get_type(), None, &name);
+            g.set_initializer(&init);
+            g.set_constant(true);
+            g.set_alignment(8);
+            g.set_section(Some(&table_section("mana_attributes")));
+            g.set_linkage(Linkage::Internal);
+            used.push(g.as_pointer_value());
+        }
         let mut export_list: Vec<(String, FunName, FunctionValue<'ctx>, FunctionValue<'ctx>)> =
             self.native_exports.borrow().clone();
         for (fname, code) in self.exports.borrow().iter() {

@@ -190,7 +190,8 @@ pub(crate) struct Cg<'ctx, 'p> {
     /// wrapper, and its fun code.
     pub(crate) native_exports:
         RefCell<Vec<(String, FunName, FunctionValue<'ctx>, FunctionValue<'ctx>)>>,
-    pub(crate) behaviours: RefCell<Vec<(String, String)>>,
+    /// The list that `module_info(attributes)` returns for the module.
+    pub(crate) attributes: Cell<Option<IntValue<'ctx>>>,
     pub(crate) is_entry_module: Cell<bool>,
     pub(crate) servers: RefCell<Vec<&'static Server>>,
     pub(crate) handlers: RefCell<Vec<BasicBlock<'ctx>>>,
@@ -338,7 +339,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             missing: RefCell::new(HashSet::new()),
             warnings: RefCell::new(Vec::new()),
             native_exports: RefCell::new(Vec::new()),
-            behaviours: RefCell::new(Vec::new()),
+            attributes: Cell::new(None),
             is_entry_module: Cell::new(false),
             servers: RefCell::new(Vec::new()),
             handlers: RefCell::new(Vec::new()),

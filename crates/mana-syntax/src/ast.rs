@@ -2,7 +2,8 @@
 pub struct Module {
     pub name: String,
     pub exports: Vec<FunName>,
-    pub behaviours: Vec<String>,
+    /// Each value is a literal.
+    pub attributes: Vec<(String, Expr)>,
     pub definitions: Vec<(FunName, Fun)>,
 }
 

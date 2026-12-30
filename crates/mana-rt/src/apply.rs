@@ -3,30 +3,27 @@ use super::*;
 extern "C" {
     #[cfg_attr(
         target_os = "macos",
-        link_name = "\u{1}section$start$__DATA$mana_behaviours"
+        link_name = "\u{1}section$start$__DATA$mana_attributes"
     )]
-    static __start_mana_behaviours: u64;
+    static __start_mana_attributes: u64;
     #[cfg_attr(
         target_os = "macos",
-        link_name = "\u{1}section$end$__DATA$mana_behaviours"
+        link_name = "\u{1}section$end$__DATA$mana_attributes"
     )]
-    static __stop_mana_behaviours: u64;
+    static __stop_mana_attributes: u64;
 }
 
-pub(crate) fn behaviours_of(m: u64) -> Vec<u64> {
-    let mut out = Vec::new();
-    unsafe {
-        let start = &raw const __start_mana_behaviours;
-        let stop = &raw const __stop_mana_behaviours;
-        let n = (stop as usize - start as usize) / 16;
-        for i in 0..n {
-            let e = start.add(2 * i);
-            if *e | TAG_ATOM == m && *e.add(1) != *e {
-                out.push(*e.add(1) | TAG_ATOM);
-            }
-        }
-    }
-    out
+/// The attributes of a compiled module, as `module_info(attributes)` returns them.
+/// The attribute `vsn` that the compiler of Erlang adds is not among them.
+fn attributes_of(m: u64) -> u64 {
+    let start = &raw const __start_mana_attributes;
+    let stop = &raw const __stop_mana_attributes;
+    let words = (stop as usize - start as usize) / 8;
+    let entries = unsafe { std::slice::from_raw_parts(start, words) };
+    let entry = entries
+        .chunks_exact(2)
+        .find(|entry| entry[0] | TAG_ATOM == m);
+    entry.map_or(NIL, |entry| entry[1])
 }
 
 extern "C" {
@@ -292,30 +289,7 @@ pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
     }
     match atom_bytes(item) {
         b"module" => m,
-        b"attributes" => {
-            let bs = behaviours_of(m);
-            let saved = ctx.roots_head;
-            let mut fr = [0u64, 1, NIL];
-            fr[0] = saved;
-            ctx.roots_head = fr.as_ptr() as u64;
-            for &b in bs.iter().rev() {
-                let t = alloc_nursery(ctx, 7);
-                unsafe {
-                    let inner = t.add(3);
-                    let cell = t.add(5);
-                    *t = (2 << 8) | KIND_TUPLE;
-                    *t.add(1) = atom_intern(b"behaviour");
-                    *t.add(2) = inner as u64 | TAG_CONS;
-                    *inner = b;
-                    *inner.add(1) = NIL;
-                    *cell = t as u64;
-                    *cell.add(1) = fr[2];
-                    fr[2] = cell as u64 | TAG_CONS;
-                }
-            }
-            ctx.roots_head = saved;
-            fr[2]
-        }
+        b"attributes" => attributes_of(m),
         b"functions" | b"exports" => {
             let mut fs: Vec<(u64, u64)> = export_table()
                 .keys()

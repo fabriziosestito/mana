@@ -8,7 +8,47 @@ fn is_nif_stub(body: &Expr) -> bool {
             && matches!(args.first(), Some(Expr::Lit(Literal::Atom(a))) if a.starts_with("undef")))
 }
 
+/// The compiler of Erlang leaves the other attributes out of a beam file.
+fn is_kept_attribute(name: &str) -> bool {
+    !matches!(
+        name,
+        "type"
+            | "spec"
+            | "callback"
+            | "opaque"
+            | "export_type"
+            | "record"
+            | "optional_callbacks"
+            | "file"
+            | "compile"
+    )
+}
+
 impl<'ctx, 'p> Cg<'ctx, 'p> {
+    fn compile_attributes(&self, ast: &Module) -> CgResult<()> {
+        let mut list = Expr::Lit(Literal::Nil);
+        for (name, value) in ast.attributes.iter().rev() {
+            if !is_kept_attribute(name) {
+                continue;
+            }
+            let name = Expr::Lit(Literal::Atom(name.clone()));
+            let pair = Expr::Tuple(vec![name, value.clone()]);
+            if !is_static_term(&pair) {
+                self.warn(format!(
+                    "{}: module_info lacks an attribute with a map or a large integer",
+                    self.module_name
+                ));
+                continue;
+            }
+            list = Expr::Cons(Box::new(pair), Box::new(list));
+        }
+        let some_fun = self.fns.borrow().values().next().copied();
+        if let (Expr::Cons(..), Some(f)) = (&list, some_fun) {
+            self.attributes.set(self.const_term(f, &list)?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn compile(
         &self,
         ast: &Module,
@@ -16,12 +56,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         entry: Option<&FunName>,
     ) -> CgResult<()> {
         self.atom_global(&ast.name);
-        for b in &ast.behaviours {
-            self.atom_global(b);
-            self.behaviours
-                .borrow_mut()
-                .push((ast.name.clone(), b.clone()));
-        }
         for (fname, _) in &ast.definitions {
             if include.contains(fname) {
                 self.atom_global(&fname.name);
@@ -41,6 +75,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.exports.borrow_mut().push((fname.clone(), f));
             }
         }
+        self.compile_attributes(ast)?;
 
         for (fname, fun) in &ast.definitions {
             if !include.contains(fname) {
