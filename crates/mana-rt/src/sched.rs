@@ -96,6 +96,8 @@ pub(crate) struct Origin {
     pub(crate) priority: AtomicU64,
     pub(crate) message_queue_data: AtomicU64,
     pub(crate) max_heap_size: ProcessLimit,
+    /// The setting only. No process saves its calls.
+    pub(crate) save_calls: AtomicU64,
     /// The pid of the group leader, or 0 for the one of the runtime.
     pub(crate) group_leader: AtomicU64,
 }
@@ -111,6 +113,7 @@ impl Origin {
             priority: AtomicU64::new(known().normal),
             message_queue_data: AtomicU64::new(atom_intern(b"on_heap")),
             max_heap_size: ProcessLimit::new(HeapLimit::of_system()),
+            save_calls: AtomicU64::new(TAG_SMALL),
             group_leader: AtomicU64::new(0),
         }
     }

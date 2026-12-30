@@ -83,6 +83,38 @@ pub extern "C" fn mana_rt_pid_to_list(ctx: *mut ProcCtx, pid: u64) -> u64 {
     bytes_to_charlist(ctx, s.as_bytes())
 }
 
+/// The process of the text `<0.N.0>`. No pid has another node or serial here.
+fn parse_pid(text: &[u8]) -> Option<usize> {
+    let number = |field: &[u8]| -> Option<usize> {
+        if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(field).ok()?.parse().ok()
+    };
+    let text = text.strip_prefix(b"<")?.strip_suffix(b">")?;
+    let mut fields = text.split(|&b| b == b'.').map(number);
+    match (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next(),
+    ) {
+        (Some(0), Some(id), Some(0), None) => Some(id).filter(|id| id >> 59 == 0),
+        _ => None,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_list_to_pid(ctx: *mut ProcCtx, list: u64) -> u64 {
+    let chars = list_items(list).unwrap_or_default();
+    let byte = |c| small_int(c).and_then(|c| u8::try_from(c).ok());
+    let text: Option<Vec<u8>> = chars.into_iter().map(byte).collect();
+    match text.as_deref().and_then(parse_pid) {
+        Some(id) => make_pid(id),
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_ref_to_list(ctx: *mut ProcCtx, r: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };

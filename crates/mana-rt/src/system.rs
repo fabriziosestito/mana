@@ -301,14 +301,71 @@ pub extern "C" fn mana_rt_process_flag(ctx: *mut ProcCtx, flag: u64, value: u64)
             Some(limit) => set_heap_limit(ctx, limit).term(ctx).term(),
             None => raise_badarg(ctx),
         },
+        b"save_calls" if is_save_calls(value) => origin.save_calls.swap(value, Ordering::Relaxed),
         // The settings below have no effect.
         b"min_heap_size" if size => small(MIN_HEAP_SIZE),
         b"min_bin_vheap_size" if size => small(MIN_BIN_VHEAP_SIZE),
         b"fullsweep_after" if size => small(FULLSWEEP_AFTER),
-        b"save_calls" if size => small(0),
         b"sensitive" | b"async_dist" if boolean => known().false_a,
         b"error_handler" if value & TAG_MASK == TAG_ATOM => atom_intern(b"error_handler"),
         _ => raise_badarg(ctx),
+    }
+}
+
+fn is_save_calls(value: u64) -> bool {
+    small_int(value).is_some_and(|n| (0..=10_000).contains(&n))
+}
+
+/// Only `save_calls` can be set for another process.
+#[no_mangle]
+pub extern "C" fn mana_rt_process_flag3(ctx: *mut ProcCtx, pid: u64, flag: u64, value: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let process = pid_id(pid)
+        .filter(|&id| is_open(ctx.global, id))
+        .and_then(|id| proc_ref(ctx.global, id));
+    match process {
+        Some(cell) if flag == atom_intern(b"save_calls") && is_save_calls(value) => {
+            let origin = unsafe { &(*cell.0.get()).origin };
+            origin.save_calls.swap(value, Ordering::Relaxed)
+        }
+        _ => raise_badarg(ctx),
+    }
+}
+
+/// The process yields at its next check when nothing of its slice remains.
+#[no_mangle]
+pub extern "C" fn mana_rt_bump_reductions(ctx: *mut ProcCtx, count: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    match small_int(count) {
+        Some(n) if (0..1 << 59).contains(&n) => {
+            ctx.reductions = ctx.reductions.saturating_sub(n);
+            known().true_a
+        }
+        _ => raise_badarg(ctx),
+    }
+}
+
+/// The functions for which `erlang:is_builtin/3` of OTP 28 is true.
+static BUILTINS: std::sync::LazyLock<rustc_hash::FxHashSet<&'static [u8]>> =
+    std::sync::LazyLock::new(|| {
+        let names = include_bytes!("builtins.txt");
+        names.split(|&b| b == b'\n').collect()
+    });
+
+#[no_mangle]
+pub extern "C" fn mana_rt_is_builtin(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let (TAG_ATOM, TAG_ATOM, Some(arity)) = (m & TAG_MASK, f & TAG_MASK, small_int(a)) else {
+        return raise_badarg(ctx);
+    };
+    let mut name = atom_bytes(m).to_vec();
+    name.push(b':');
+    name.extend_from_slice(atom_bytes(f));
+    name.extend_from_slice(format!("/{arity}").as_bytes());
+    if BUILTINS.contains(&name[..]) {
+        known().true_a
+    } else {
+        known().false_a
     }
 }
 

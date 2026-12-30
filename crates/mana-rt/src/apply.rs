@@ -615,6 +615,48 @@ pub extern "C" fn mana_rt_code_is_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     t as u64
 }
 
+/// The modules that the emulator of BEAM holds. They have no beam file.
+const PRELOADED: &[&[u8]] = &[
+    b"atomics",
+    b"counters",
+    b"erl_init",
+    b"erl_prim_loader",
+    b"erl_tracer",
+    b"erlang",
+    b"erts_code_purger",
+    b"erts_dirty_process_signal_handler",
+    b"erts_internal",
+    b"erts_literal_area_collector",
+    b"erts_trace_cleaner",
+    b"init",
+    b"persistent_term",
+    b"prim_buffer",
+    b"prim_eval",
+    b"prim_file",
+    b"prim_inet",
+    b"prim_net",
+    b"prim_socket",
+    b"prim_zip",
+    b"socket_registry",
+    b"zlib",
+];
+
+/// The other modules have the file of `code:is_loaded/1`.
+#[no_mangle]
+pub extern "C" fn mana_rt_code_which(ctx: *mut ProcCtx, m: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if m & TAG_MASK != TAG_ATOM {
+        return raise_atom(ctx, b"function_clause");
+    }
+    if !module_is_compiled(m) {
+        atom_intern(b"non_existing")
+    } else if PRELOADED.contains(&atom_bytes(m)) {
+        atom_intern(b"preloaded")
+    } else {
+        bytes_to_charlist(ctx, b"native")
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_code_app_dir(ctx: *mut ProcCtx, app: u64, is_priv: u64) -> u64 {
     let ctxr = unsafe { &mut *ctx };

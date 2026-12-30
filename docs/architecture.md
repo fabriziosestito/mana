@@ -275,4 +275,6 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
 - `max_heap_size` limits the live words of a process (see [Heap limits](#heap-limits)). BEAM also counts the garbage and the stack, so a process can grow further here before it ends. The report of `error_logger` goes to standard error.
 - `fun_info` cannot tell the name of a named fun of Erlang, such as `fun F() -> F() end`. It gives `undefined` for the name and the index and an empty environment, and the text of such a fun is `#Fun<mana>`.
+- `list_to_pid/1` raises `badarg` for a pid with a serial, because no pid has one here.
+- `code:which/1` and `code:is_loaded/1` give `"native"` as the file of a module.
 - There is no distribution. The functions of `global`, `global_group`, and `net_kernel` raise an error that names them.

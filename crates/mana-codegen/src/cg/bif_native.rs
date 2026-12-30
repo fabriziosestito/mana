@@ -362,6 +362,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("where_is_file", 1) => self.call_runtime(f, "mana_rt_code_where_is_file", &argv),
+            ("which", 1) => self.call_runtime(f, "mana_rt_code_which", &argv),
             ("ensure_modules_loaded", 1) => {
                 let call = self
                     .builder

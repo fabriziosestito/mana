@@ -490,6 +490,19 @@ pub extern "C" fn mana_rt_term_to_binary(ctx: *mut ProcCtx, t: u64, _opts: u64) 
     bytes_to_new_bin(ctx, &out)
 }
 
+/// BEAM puts each large binary in an element of its own.
+#[no_mangle]
+pub extern "C" fn mana_rt_term_to_iovec(ctx: *mut ProcCtx, t: u64) -> u64 {
+    let bin = mana_rt_term_to_binary(ctx, t, NIL);
+    if bin == EXC_SENTINEL {
+        return bin;
+    }
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let list = roots.push(NIL);
+    roots.prepend(list, bin);
+    roots.get(list)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_external_size(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
