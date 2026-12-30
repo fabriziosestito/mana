@@ -189,6 +189,13 @@ pub(crate) const SERVERS: &[Server] = &[
     },
     Server {
         behaviour: Behaviour::Own,
+        name: "elixir_sup",
+        module: "Elixir.Mana.ElixirSup",
+        arg: None,
+        clients: &[("Elixir.PartitionSupervisor", "resize!", 2)],
+    },
+    Server {
+        behaviour: Behaviour::Own,
         name: "kernel_safe_sup",
         module: "Elixir.Mana.KernelSafeSup",
         arg: None,
