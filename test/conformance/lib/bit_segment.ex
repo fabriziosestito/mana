@@ -237,6 +237,12 @@ defmodule Conf.BitSegment do
   defp libraries do
     hex = :binary.encode_hex(@source)
     IO.inspect({hex, :binary.decode_hex(hex) == @source, attempt(fn -> :binary.decode_hex("0") end)})
+
+    for n <- 0..20 do
+      hex = @source |> binary_part(0, n) |> :binary.encode_hex(:lowercase)
+      IO.inspect({n, :binary.decode_hex(hex), attempt(fn -> :binary.decode_hex(hex <> "0g") end)})
+    end
+
     IO.inspect({Base.encode16(@source), Base.decode16("0AfF", case: :mixed)})
 
     for x <- ["0", "1.5", "-0.1", "123456789.987654321", "1e300", "-1e-300"] do

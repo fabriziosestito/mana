@@ -308,6 +308,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ("binary", "split", 3) => ("mana_rt_binary_split", 0, &[]),
                 ("binary", "match", 2) => ("mana_rt_binary_match", 0, &[NIL, BIN_MATCH_FIRST]),
                 ("binary", "match", 3) => ("mana_rt_binary_match", 0, &[BIN_MATCH_FIRST]),
+                // TODO(bitstring): it appends 4 bits at a time.
+                ("binary", "decode_hex2", 2) => ("mana_rt_decode_hex_rest", 0, &[]),
                 ("binary", "matches", 2) => ("mana_rt_binary_match", 0, &[NIL, BIN_MATCH_ALL]),
                 ("binary", "matches", 3) => ("mana_rt_binary_match", 0, &[BIN_MATCH_ALL]),
                 ("binary", "copy", 1) => ("mana_rt_binary_copy", 0, &[SMALL1]),

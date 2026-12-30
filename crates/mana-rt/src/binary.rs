@@ -110,6 +110,28 @@ pub extern "C" fn mana_rt_bin_append(ctx: *mut ProcCtx, first: u64, total: u64) 
     sub as u64
 }
 
+/// `binary:decode_hex2/2`: `acc` and the bytes of the hexadecimal digits in `data`,
+/// whose number is even.
+#[no_mangle]
+pub extern "C" fn mana_rt_decode_hex_rest(ctx: *mut ProcCtx, data: u64, acc: u64) -> u64 {
+    let digits = bin_bytes(unsafe { &*ctx }, data);
+    let digit = |c: u8| (c as char).to_digit(16);
+    let bytes: Option<Vec<u8>> = digits
+        .chunks_exact(2)
+        .map(|pair| Some((digit(pair[0])? << 4 | digit(pair[1])?) as u8))
+        .collect();
+    let Some(bytes) = bytes else {
+        return raise_badarg(unsafe { &mut *ctx });
+    };
+    if bytes.is_empty() {
+        return acc;
+    }
+    let len = bin_bytes(unsafe { &*ctx }, acc).len();
+    let bin = mana_rt_bin_append(ctx, acc, (len + bytes.len()) as u64);
+    mana_rt_bin_write_bytes(bin, 8 * len as u64, bytes.as_ptr(), bytes.len() as u64);
+    bin
+}
+
 /// Takes `extra` bytes after `bin` if it ends where the used part of its buffer
 /// ends. Two processes can share the buffer, and only one of them gets the bytes.
 fn reserve(bin: u64, extra: usize) -> Option<(u64, u64)> {
