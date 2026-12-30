@@ -128,12 +128,14 @@ defmodule Conf.ExitOrder do
         Process.unlink(p)
         a = Process.alive?(p)
 
-        {a,
-         receive do
-           {:EXIT, ^p, r} -> r
-         after
-           0 -> :none
-         end, p in Process.list()}
+        # The message of the link can come before the unlink.
+        receive do
+          {:EXIT, ^p, _} -> :ok
+        after
+          0 -> :ok
+        end
+
+        {a, p in Process.list()}
       end),
       label: "unlink"
     )
