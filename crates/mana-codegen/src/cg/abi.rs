@@ -54,7 +54,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return w;
         }
         let w = self.module.add_function(&sym, self.c_fn_type(arity), None);
-        w.set_linkage(Linkage::LinkOnceODR);
+        share(w.as_global_value());
         let saved = self.builder.get_insert_block();
         let bb = self.ctx.append_basic_block(w, "entry");
         self.builder.position_at_end(bb);

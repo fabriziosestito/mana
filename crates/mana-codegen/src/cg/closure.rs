@@ -373,7 +373,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     g.set_initializer(&init);
                     g.set_constant(true);
                     g.set_alignment(8);
-                    g.set_linkage(Linkage::LinkOnceODR);
+                    share(g);
                     g
                 }
             };
@@ -434,7 +434,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 g.set_initializer(&init);
                 g.set_constant(true);
                 g.set_alignment(8);
-                g.set_linkage(Linkage::LinkOnceODR);
+                share(g);
                 g
             }
         };
@@ -525,7 +525,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             && self.is_missing(target_mod, &fname.name, fname.arity)
         {
             let shim = self.declare_compiled(&sym, fname.arity + 1);
-            shim.set_linkage(Linkage::LinkOnceODR);
+            share(shim.as_global_value());
             let saved_bb = self.builder.get_insert_block();
             let msg = format!(
                 "fun {}:{}/{} is not compiled",
@@ -538,7 +538,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return Ok(shim);
         }
         let shim = self.declare_compiled(&sym, fname.arity + 1);
-        shim.set_linkage(Linkage::LinkOnceODR);
+        share(shim.as_global_value());
 
         if module.is_some()
             && (is_bif(target_mod, &fname.name, fname.arity) || is_native_module(target_mod))

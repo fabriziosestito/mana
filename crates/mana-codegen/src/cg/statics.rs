@@ -10,6 +10,14 @@ fn table_section(name: &str) -> String {
     }
 }
 
+/// Makes the linker keep one copy of a definition that several modules emit. The
+/// symbol is hidden: otherwise dyld looks up every reference to it by name each
+/// time the program starts.
+pub(crate) fn share(global: GlobalValue) {
+    global.set_linkage(Linkage::LinkOnceODR);
+    global.set_visibility(GlobalVisibility::Hidden);
+}
+
 /// `const_term` builds such a term as a constant.
 pub(crate) fn is_static_term(e: &Expr) -> bool {
     let mut tail = e;
@@ -54,7 +62,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 g.set_initializer(&init);
                 g.set_constant(true);
                 g.set_alignment(8);
-                g.set_linkage(Linkage::LinkOnceODR);
+                share(g);
                 atoms.insert(name.to_string(), g);
                 g
             }
@@ -83,7 +91,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 g.set_initializer(&init);
                 g.set_constant(true);
                 g.set_alignment(8);
-                g.set_linkage(Linkage::LinkOnceODR);
+                share(g);
                 g
             }
         };
@@ -174,7 +182,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 g.set_initializer(&init);
                 g.set_constant(true);
                 g.set_alignment(8);
-                g.set_linkage(Linkage::LinkOnceODR);
+                share(g);
                 g
             }
         };
@@ -294,7 +302,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             r.set_constant(true);
             r.set_alignment(8);
             r.set_section(Some(&table_section("mana_atoms")));
-            r.set_linkage(Linkage::LinkOnceODR);
+            share(r);
             used.push(r.as_pointer_value());
         }
         let arr = self.ptrt.const_array(&used);

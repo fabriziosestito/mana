@@ -75,6 +75,7 @@ use inkwell::values::{
     InstructionOpcode, InstructionValue, IntValue, PointerValue, ValueKind,
 };
 use inkwell::AddressSpace;
+use inkwell::GlobalVisibility;
 use inkwell::IntPredicate;
 use inkwell::OptimizationLevel;
 
