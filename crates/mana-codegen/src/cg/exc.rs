@@ -84,13 +84,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(ret)
     }
 
-    /// TODO(stacktraces): the slot does not hold a real stacktrace.
+    /// The third variable holds the stacktrace only if `handler` uses it.
     pub(crate) fn bind_try_evars(
         &self,
         scope: &mut Scope<'ctx>,
         evars: &[String],
         class: IntValue<'ctx>,
         reason: IntValue<'ctx>,
+        handler: &Expr,
     ) -> CgResult<()> {
         match evars.len() {
             1 => self.bind_var(scope, &evars[0], reason),
@@ -99,17 +100,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bind_var(scope, &evars[1], reason)
             }
             3 => {
-                let callee = self.rt_fn("mana_rt_catch", || {
-                    self.ctx
-                        .void_type()
-                        .fn_type(&[BasicMetadataTypeEnum::PointerType(self.ptrt)], false)
-                });
-                self.builder
-                    .build_call(callee, &[self.ctx_val().into()], "")
-                    .map_err(be)?;
+                let mut stacktrace = class;
+                if builds_stacktrace(handler) {
+                    let callee = self.rt_fn("mana_rt_catch", || self.c_fn_type(0));
+                    let call = self
+                        .builder
+                        .build_call(callee, &[self.ctx_val().into()], "stacktrace")
+                        .map_err(be)?;
+                    stacktrace = call_result(call)?.into_int_value();
+                }
                 self.bind_var(scope, &evars[0], class)?;
                 self.bind_var(scope, &evars[1], reason)?;
-                self.bind_var(scope, &evars[2], class)
+                self.bind_var(scope, &evars[2], stacktrace)
             }
             n => Err(format!("try with {} catch variables is not supported", n)),
         }
@@ -258,4 +260,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         self.emit_raise(f, class, reason)
     }
+}
+
+/// The variable of the stacktrace can have another name at its use.
+fn builds_stacktrace(e: &Expr) -> bool {
+    if matches!(e, Expr::PrimOp { name, .. } if name == "build_stacktrace") {
+        return true;
+    }
+    let mut found = false;
+    e.for_each_child(&mut |child| found = found || builds_stacktrace(child));
+    found
 }

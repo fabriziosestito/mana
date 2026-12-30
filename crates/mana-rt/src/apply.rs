@@ -257,7 +257,9 @@ pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -
                 }
             );
         }
-        return raise_undef(ctx);
+        raise_undef(ctx);
+        note_undef(ctx, m, f, args);
+        return EXC_SENTINEL;
     };
     if n > INLINE_ARGS {
         return unsafe { apply_wide(ctx, export.fun_code, args, NIL) };
@@ -720,7 +722,10 @@ pub extern "C" fn mana_rt_function_exported(ctx: *mut ProcCtx, m: u64, f: u64, a
         return raise_badarg(unsafe { &mut *ctx });
     }
     let arity = (a as i64 >> 3) as u64;
-    if export_table().contains_key(&(m, f, arity)) {
+    let module_info = arity <= 1
+        && atom_bytes(f) == b"module_info"
+        && (module_is_compiled(m) || is_bif_module(atom_bytes(m)));
+    if module_info || export_table().contains_key(&(m, f, arity)) {
         known().true_a
     } else {
         known().false_a

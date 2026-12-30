@@ -1,5 +1,6 @@
-//! The part of a stacktrace that Elixir reads to describe an error: the function
-//! that raised, with its arguments.
+//! The part of a stacktrace that OTP and Elixir read to describe an error: the
+//! function that raised, with its arguments. If it is not known, the first call of
+//! the process, which is the last frame of a stacktrace on BEAM.
 //!
 //! TODO(stacktraces): the other frames, and the errors that are not a tuple.
 
@@ -57,20 +58,31 @@ pub extern "C" fn mana_rt_note_error_args(
     });
 }
 
-/// Runs when a handler starts. A guard of the handler can fail, which replaces
-/// the reason in `ctx`, before the handler asks for the stacktrace.
-#[no_mangle]
-pub extern "C" fn mana_rt_catch(ctx: *mut ProcCtx) {
-    let ctx = unsafe { &mut *ctx };
-    ctx.error_site = ctx.error_site.filter(|s| s.reason == ctx.exc_reason);
+/// Notes the function of the pending `undef`. OTP finds out from the frame that a
+/// module does not have an optional callback.
+pub(crate) fn note_undef(ctx: &mut ProcCtx, module: u64, function: u64, args: u64) {
+    ctx.error_site = Some(ErrorSite {
+        reason: ctx.exc_reason,
+        module,
+        function,
+        args: SiteArgs::Term(args),
+    });
 }
 
-/// Must not collect.
+/// The stacktrace of the pending exception, when a handler starts that uses it.
+/// Later, a collection or another exception can drop the site. Must not collect.
 #[no_mangle]
-pub extern "C" fn mana_rt_build_stacktrace(ctx: *mut ProcCtx) -> u64 {
+pub extern "C" fn mana_rt_catch(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some(site) = ctx.error_site else {
-        return NIL;
+    let Some(site) = ctx.error_site.filter(|s| s.reason == ctx.exc_reason) else {
+        // For these two, Elixir takes the first frame for the function.
+        if ctx.exc_reason == known().undef || ctx.exc_reason == atom_intern(b"function_clause") {
+            return NIL;
+        }
+        let [module, function, arity] = initial_call(cur_proc(ctx));
+        let frame = [module, function, arity, Promoted::immediate(NIL)];
+        let frame = shared_tuple(ctx, &frame);
+        return shared_list(ctx, &[frame]).term();
     };
     let args = match site.args {
         SiteArgs::Term(args) => promote_term(ctx, args),

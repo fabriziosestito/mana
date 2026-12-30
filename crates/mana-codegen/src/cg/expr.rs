@@ -50,7 +50,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let class = self.mem_load(ctx, CTX_EXC_CLASS, MemKind::Ctx)?;
                 let reason = self.mem_load(ctx, CTX_EXC_REASON, MemKind::Ctx)?;
                 let mut hscope = scope.clone();
-                self.bind_try_evars(&mut hscope, evars, class, reason)?;
+                self.bind_try_evars(&mut hscope, evars, class, reason, handler)?;
                 self.compile_tail(f, handler, &mut hscope)
             }
             Expr::Apply { target, args } => {
@@ -338,7 +338,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let class = self.mem_load(ctx, CTX_EXC_CLASS, MemKind::Ctx)?;
                 let reason = self.mem_load(ctx, CTX_EXC_REASON, MemKind::Ctx)?;
                 let mut hscope = scope.clone();
-                self.bind_try_evars(&mut hscope, evars, class, reason)?;
+                self.bind_try_evars(&mut hscope, evars, class, reason, handler)?;
                 let hv = self.compile_value(f, handler, &mut hscope)?;
                 let handler_end = self.builder.get_insert_block().unwrap();
                 self.builder.build_unconditional_branch(merge).map_err(be)?;
@@ -468,13 +468,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = self.call_apply3(&rooted)?;
                 self.check_exc(f, v)
             }
-            Expr::PrimOp { name, .. } if name == "build_stacktrace" => {
-                let build = self.rt_fn("mana_rt_build_stacktrace", || self.c_fn_type(0));
-                let call = self
-                    .builder
-                    .build_call(build, &[self.ctx_val().into()], "stacktrace")
-                    .map_err(be)?;
-                Ok(call_result(call)?.into_int_value())
+            // `bind_try_evars` built it.
+            Expr::PrimOp { name, args } if name == "build_stacktrace" && args.len() == 1 => {
+                self.compile_value(f, &args[0], scope)
             }
             // The writable-binary accumulator seed for <<acc/binary, ...>>
             // append loops (for example Base.decode64). The argument is only a

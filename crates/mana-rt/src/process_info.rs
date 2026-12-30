@@ -185,7 +185,7 @@ fn garbage_collection(ctx: &mut ProcCtx, p: &Process) -> Promoted {
     shared_list(ctx, &pairs)
 }
 
-fn initial_call(p: &Process) -> [Promoted; 3] {
+pub(crate) fn initial_call(p: &Process) -> [Promoted; 3] {
     let Origin {
         module,
         function,

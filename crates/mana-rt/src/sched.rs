@@ -720,7 +720,6 @@ fn end_killed(
 }
 
 /// The reason that the links and monitors see for an uncaught exception.
-/// TODO(stacktraces): the stacktrace is always empty.
 fn exit_reason(ctx: &mut ProcCtx) -> Promoted {
     let class = ctx.exc_class;
     let mut reason = promote_term(ctx, ctx.exc_reason);
@@ -731,7 +730,9 @@ fn exit_reason(ctx: &mut ProcCtx) -> Promoted {
         let nocatch = Promoted::immediate(atom_intern(b"nocatch"));
         reason = shared_tuple(ctx, &[nocatch, reason]);
     }
-    shared_tuple(ctx, &[reason, Promoted::immediate(NIL)])
+    let stacktrace = mana_rt_catch(ctx);
+    let stacktrace = promote_term(ctx, stacktrace);
+    shared_tuple(ctx, &[reason, stacktrace])
 }
 
 fn wake_expired(ctx: &mut ProcCtx) {
