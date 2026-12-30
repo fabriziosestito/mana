@@ -56,7 +56,11 @@ defmodule Mix.Tasks.Mana.Compile do
     compile? = Keyword.get(opts, :compile, true)
     no_compile = if compile?, do: [], else: ["--no-compile"]
     Mix.Task.run("loadpaths", ["--no-validate-compile-env" | no_compile])
-    unless compile?, do: load_extra_applications()
+    # This task adds the paths of the applications of OTP.
+    unless compile? do
+      Mix.Task.run("compile.all", ["--no-validate-compile-env" | no_compile])
+    end
+
     Mana.Boot.scrub_compile_env!()
     if compile?, do: compile_project()
 
@@ -276,17 +280,6 @@ defmodule Mix.Tasks.Mana.Compile do
       s = Atom.to_string(fun)
       fun in [:module_info, :__info__, :__mana_native__] or String.starts_with?(s, "__")
     end)
-  end
-
-  # Mix adds their paths in the `compile` task.
-  defp load_extra_applications do
-    project = Mix.Project.get!()
-    spec = if function_exported?(project, :application, 0), do: project.application(), else: []
-
-    for app <- spec[:extra_applications] || [] do
-      app = if is_tuple(app), do: elem(app, 0), else: app
-      Mix.ensure_application!(app)
-    end
   end
 
   defp compile_loop(manac, mod, fun, arity, app, cores, out, tried, fuel, flags, cut, have) do
