@@ -949,30 +949,10 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             atom_intern(b"ok")
         }
         T_CONTROLLING => {
-            let Some(idx) = sock_resolve(a) else {
-                return raise_badarg(ctx);
+            let (Some(idx), Some(pid)) = (sock_resolve(a), pid_id(b)) else {
+                return raise_function_clause(ctx);
             };
-            if b & 0xF != PID_TAG4 {
-                return raise_badarg(ctx);
-            }
-            let pid = (b >> 4) as usize;
-            let owner = SOCKETS.lock().unwrap().get(idx).map(|e| e.owner);
-            let Some(owner) = owner else {
-                return closed_err(ctx);
-            };
-            if owner != ctx.current {
-                return pair_term(ctx, b"error", atom_intern(b"not_owner"));
-            }
-            if !mark_socket_owner(ctx, pid) {
-                return pair_term(ctx, b"error", atom_intern(b"badarg"));
-            }
-            if let Some(entry) = SOCKETS.lock().unwrap().get_mut(idx) {
-                entry.owner = pid;
-            }
-            if !is_open(ctx.global, pid) {
-                close_socket(ctx, idx); // It died before it was the owner.
-            }
-            atom_intern(b"ok")
+            controlling_process(ctx, idx, pid)
         }
         T_PEERNAME | T_SOCKNAME | T_PORT => {
             let Some(idx) = sock_resolve(a) else {
@@ -1130,6 +1110,73 @@ fn start_active(ctx: &mut ProcCtx, idx: usize, always: bool) {
     } else {
         active_pump(ctx, idx);
     }
+}
+
+/// The steps of `inet:tcp_controlling_process/2`. The socket is passive while the
+/// messages move, so that no new one goes in front of them.
+fn controlling_process(ctx: &mut ProcCtx, idx: usize, pid: usize) -> u64 {
+    let active = {
+        let mut tab = SOCKETS.lock().unwrap();
+        let Some(entry) = tab.get_mut(idx) else {
+            drop(tab);
+            return closed_err(ctx);
+        };
+        if entry.owner == pid {
+            return known().ok;
+        }
+        if entry.owner != ctx.current {
+            drop(tab);
+            return sock_err(ctx, b"not_owner");
+        }
+        std::mem::replace(&mut entry.opts.active, ActiveMode::Passive)
+    };
+    // A pump that took data before the change still sends it to this process.
+    while SOCKETS.lock().unwrap().get(idx).is_some_and(|e| e.pumping)
+        || CLOSES.load(Ordering::SeqCst) != 0
+    {
+        std::thread::yield_now();
+    }
+    let (tcp, tcp_closed) = (atom_intern(b"tcp"), atom_intern(b"tcp_closed"));
+    let mut moved = Vec::new();
+    let mut closed = false;
+    remove_messages(cur_proc(ctx), |msg| {
+        let ours = match tuple_elems(msg) {
+            Some(&[tag, socket, _]) => tag == tcp && sock_resolve(socket) == Some(idx),
+            Some(&[tag, socket]) if tag == tcp_closed && sock_resolve(socket) == Some(idx) => {
+                closed = true;
+                true
+            }
+            _ => false,
+        };
+        if ours {
+            moved.push(msg);
+        }
+        ours
+    });
+    let moved: Vec<Promoted> = moved.into_iter().map(|m| promote_term(ctx, m)).collect();
+    push_all_and_wake(ctx, pid, &moved);
+    if closed {
+        return known().ok;
+    }
+    // On BEAM too, a failure here loses the messages and leaves the socket passive.
+    if !mark_socket_owner(ctx, pid) {
+        return sock_err(ctx, b"badarg");
+    }
+    let always = {
+        let mut tab = SOCKETS.lock().unwrap();
+        let Some(entry) = tab.get_mut(idx) else {
+            return known().ok;
+        };
+        entry.owner = pid;
+        entry.opts.active = active;
+        active == ActiveMode::Always && matches!(entry.source, SockSource::Stream(_))
+    };
+    if !is_open(ctx.global, pid) {
+        close_socket(ctx, idx); // It died before it was the owner.
+    } else if active != ActiveMode::Passive {
+        start_active(ctx, idx, always);
+    }
+    known().ok
 }
 
 /// How the bytes of a socket look to the program.

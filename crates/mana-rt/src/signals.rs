@@ -776,7 +776,7 @@ fn flush_down(p: &mut Process, r: u64) {
 }
 
 /// Removes the messages for which `gone` holds.
-pub(crate) fn remove_messages(p: &mut Process, gone: impl Fn(u64) -> bool) {
+pub(crate) fn remove_messages(p: &mut Process, mut gone: impl FnMut(u64) -> bool) {
     drain_ingress(p);
     let mut removed_before_cursor = 0;
     let cursor = p.cursor;
