@@ -91,6 +91,8 @@ defmodule Conf.DecodePacketTypes do
         ],
         do: t.(:cdr, b, [])
 
+    ssl_tls()
+
     for ty <- [:http, :http_bin, :httph, :httph_bin],
         b <- [
           "GET /a HTTP/1.1\r\nx",
@@ -111,6 +113,47 @@ defmodule Conf.DecodePacketTypes do
     t.(:line, ~c"abc", [])
     lines()
     limits()
+  end
+
+  defp ssl_tls do
+    long = String.duplicate("x", 300)
+
+    for b <- [
+          "",
+          <<22, 3, 1, 0>>,
+          <<22, 3, 1, 0, 3>>,
+          <<22, 3, 1, 0, 3, "ab">>,
+          <<22, 3, 3, 0, 3, "abc">>,
+          <<23, 3, 3, 0, 3, "abcde">>,
+          <<23, 3, 3, 1, 44, long::binary, long::binary>>,
+          <<21, 3, 0, 0, 0>>,
+          <<0, 0, 0, 0, 1, 9, 9>>,
+          <<255, 3, 1, 255, 255, 1>>,
+          # The client hello of SSL 2.
+          <<0x80, 46, 1, 3>>,
+          <<0x80, 46, 1, 3, 1, "abc">>,
+          <<0x80, 5, 1, 3, 1, "abcdef">>,
+          <<0x80, 9, 1, 0, 2, "abcdef">>,
+          <<0x81, 47, 1, 3, 1, long::binary, "rest">>,
+          <<0x80, 3, 1, 3, 1, 7>>,
+          <<0x80, 2, 1, 3, 1, 7>>,
+          <<0x80, 0, 1, 3, 1, 7>>,
+          <<0xFF, 0xFF, 1, 3, 1, 7>>,
+          # The first bit without the type of a client hello.
+          <<0x80, 46, 2, 0, 1, "ab">>
+        ],
+        o <- [
+          [],
+          [packet_size: 0],
+          [packet_size: 2],
+          [packet_size: 3],
+          [packet_size: 6],
+          [line_length: 2]
+        ],
+        do: show(:ssl_tls, b, o)
+
+    show(:ssl_tls, <<22, 3, 1, 0, 1, 5>>, line_delimiter: ?a)
+    show(:ssl_tls, ~c"abcdef", [])
   end
 
   defp limits do

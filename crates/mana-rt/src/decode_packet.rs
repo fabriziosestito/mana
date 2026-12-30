@@ -198,8 +198,49 @@ fn frame(ty: u64, bytes: &[u8]) -> Option<Frame> {
             }
             bytes.starts_with(b"GIOP").then(|| big_endian(&size))
         }),
+        b"ssl_tls" => sized(5, &|| match is_ssl2_hello(bytes) {
+            true => (big_endian(&bytes[..2]) & 0x7fff).checked_sub(3),
+            false => Some(big_endian(&bytes[3..5])),
+        }),
         _ => return None,
     })
+}
+
+/// `<<1:1, Length:15, 1, Major, Minor, _/binary>>`, the client hello of SSL 2.
+fn is_ssl2_hello(record: &[u8]) -> bool {
+    record[0] & 0x80 != 0 && record[2] == 1
+}
+
+/// `{ssl_tls, [], ContentType, {Major, Minor}, Data}`. The hello of SSL 2 becomes a
+/// handshake record of TLS with the type and the length of a client hello.
+fn ssl_record(ctx: &mut ProcCtx, record: &[u8]) -> Promoted {
+    const HANDSHAKE: u8 = 22;
+    const CLIENT_HELLO: u8 = 1;
+    let (content_type, version, data) = if is_ssl2_hello(record) {
+        let hello = &record[3..];
+        let mut data = (hello.len() as u32).to_be_bytes().to_vec();
+        data[0] = CLIENT_HELLO;
+        data.extend_from_slice(hello);
+        (HANDSHAKE, &record[3..5], shared_bin(ctx, &data))
+    } else {
+        (record[0], &record[1..3], shared_bin(ctx, &record[5..]))
+    };
+    let small = |n: u8| Promoted::immediate(small_of(n as i64));
+    let version = shared_tuple(ctx, &[small(version[0]), small(version[1])]);
+    let tag = Promoted::immediate(atom_intern(b"ssl_tls"));
+    let nil = Promoted::immediate(NIL);
+    shared_tuple(ctx, &[tag, nil, small(content_type), version, data])
+}
+
+/// `{ok, Record, Rest}` for the type `ssl_tls`.
+fn dp_ssl(ctx: &mut ProcCtx, bin: u64, total: usize) -> u64 {
+    let record = bin_bytes(ctx, bin)[..total].to_vec();
+    let rest = mana_rt_bin_slice(ctx, bin, total as u64, WHOLE_BINARY as i64);
+    // Nothing from here on collects.
+    let rest = promote_term(ctx, rest);
+    let record = ssl_record(ctx, &record);
+    let ok = Promoted::immediate(known().ok);
+    shared_tuple(ctx, &[ok, record, rest]).term()
 }
 
 fn dp_frame(
@@ -226,6 +267,9 @@ fn dp_frame(
     }
     if total > len {
         return pair_term(ctx, b"more", small_of(total as i64));
+    }
+    if ty == atom_intern(b"ssl_tls") {
+        return dp_ssl(ctx, bin, total);
     }
     // Only these types drop the header.
     let start = if small_int(ty).is_some() { head } else { 0 };
