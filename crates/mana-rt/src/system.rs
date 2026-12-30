@@ -316,10 +316,13 @@ pub extern "C" fn mana_rt_process_flag(ctx: *mut ProcCtx, flag: u64, value: u64)
 /// `logger`.
 static SYSTEM_LOGGER: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn system_logger() -> Option<usize> {
+/// The process `logger` takes the place of one that has ended.
+pub(crate) fn system_logger(g: &Global) -> Option<usize> {
+    let logger = || whereis_id(atom_intern(b"logger"));
     match SYSTEM_LOGGER.load(Ordering::Relaxed) {
-        0 => whereis_id(atom_intern(b"logger")),
-        set => pid_id(set),
+        0 => logger(),
+        set if set == known().undefined => None,
+        set => pid_id(set).filter(|&id| is_open(g, id)).or_else(logger),
     }
 }
 

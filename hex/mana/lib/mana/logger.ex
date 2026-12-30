@@ -51,14 +51,17 @@ defmodule Mana.Logger do
   def flush do
     # The runtime sends the crash of a process to one of these.
     for name <- [:logger, :logger_proxy], Process.whereis(name) do
-      try do
-        :sys.get_state(name)
-      catch
-        :exit, _ -> :ok
-      end
+      try_flush(fn -> :sys.get_state(name) end)
     end
 
-    Logger.flush()
+    try_flush(&Logger.flush/0)
+  end
+
+  # The program must end even if a process of the logger does not answer.
+  defp try_flush(fun) do
+    fun.()
+  catch
+    _, _ -> :ok
   end
 
   defp add_handlers do

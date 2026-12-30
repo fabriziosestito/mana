@@ -327,6 +327,8 @@ pub(crate) fn finish_entry(ctx: &mut ProcCtx, v: u64) -> u64 {
         }
     }
     if HAS_LOGGER.load(Ordering::Relaxed) {
+        // The status is final, so the exit signal of a linked process comes too late.
+        cur_proc(roots.ctx).lstate.lock().trap_exit = true;
         call_logger(roots.ctx, b"flush");
     }
     if status != 0 {
