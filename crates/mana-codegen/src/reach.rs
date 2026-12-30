@@ -44,15 +44,25 @@ pub(crate) enum Edge {
     Compiled(String, FunName),
     /// A function of the generated module, if the build has it.
     Applications(String),
-    /// The `'start App'/0` of every application.
-    AnyApplication,
+    /// Its function with this prefix for every application.
+    AnyApplication(String),
 }
 
 /// The module that `mix mana.compile` generates. `rows/0` and `files/0` return
-/// data for the runtime, and `'start App'/0` names what the start of the
-/// application calls.
+/// data for the runtime, `'start App'/0` names what the start of the
+/// application calls, and `'env App'/0` names what its environment holds.
 const APPLICATIONS: &str = "Elixir.Mana.Applications";
-const START: &str = "start ";
+
+/// The prefix of the function that a call with the name of an application needs.
+fn application_use(module: &str, name: &str) -> Option<&'static str> {
+    if starts_application(module, name) {
+        Some("start ")
+    } else if reads_environment(module, name) {
+        Some("env ")
+    } else {
+        None
+    }
+}
 
 pub(crate) struct Reach {
     pub funs: HashSet<(String, FunName)>,
@@ -123,12 +133,14 @@ pub(crate) fn reachable_funs(
     let project_set: HashSet<&str> = project_modules.iter().map(|s| s.as_str()).collect();
     let names_module =
         |a: &str| a.starts_with("Elixir.") || (project_set.contains(a) && !is_native_module(a));
-    let generated = mod_by_name.get(APPLICATIONS).into_iter();
-    let starts: Vec<(String, FunName)> = generated
-        .flat_map(|m| &m.exports)
-        .filter(|f| f.name.starts_with(START))
-        .map(|f| (APPLICATIONS.to_string(), f.clone()))
-        .collect();
+    let all_applications = |prefix: &str| -> Vec<(String, FunName)> {
+        let generated = mod_by_name.get(APPLICATIONS).into_iter();
+        generated
+            .flat_map(|m| &m.exports)
+            .filter(|f| f.name.starts_with(prefix))
+            .map(|f| (APPLICATIONS.to_string(), f.clone()))
+            .collect()
+    };
     // Behaviour callback dispatch needs a finer rule.
     // TODO(behaviour-seeding): write that rule.
     let mut mentioned: BTreeSet<String> = BTreeSet::new();
@@ -203,8 +215,9 @@ pub(crate) fn reachable_funs(
                 }
             }
             for (pm, pf) in &fun.arg_pairs {
-                if starts_application(pm, pf) {
-                    edges.push((Edge::AnyApplication, module.clone(), fname.clone()));
+                if let Some(prefix) = application_use(pm, pf) {
+                    let edge = Edge::AnyApplication(prefix.into());
+                    edges.push((edge, module.clone(), fname.clone()));
                 }
                 if is_bif_module(pm) || is_native_module(pm) {
                     dyn_called.insert((pm.clone(), pf.clone()));
@@ -345,16 +358,19 @@ pub(crate) fn reachable_funs(
                     }
                     continue;
                 }
-                Edge::AnyApplication => {
+                Edge::AnyApplication(prefix) => {
                     // They pass the argument of their caller on.
-                    if !matches!(module.as_str(), "application" | "Elixir.Application") {
-                        work.extend(starts.iter().cloned());
+                    if !matches!(
+                        module.as_str(),
+                        "application" | "application_controller" | "Elixir.Application"
+                    ) {
+                        work.extend(all_applications(&prefix));
                     }
                     continue;
                 }
                 Edge::RemoteAnyArity(m, fa) => {
-                    if starts_application(&m, &fa) {
-                        work.extend(starts.iter().cloned());
+                    if let Some(prefix) = application_use(&m, &fa) {
+                        work.extend(all_applications(prefix));
                     }
                     if is_bif_module(&m) || is_native_module(&m) {
                         dyn_called.insert((m.clone(), fa.clone()));
@@ -433,7 +449,13 @@ pub(crate) fn reachable_funs(
                 (module.to_string(), FunName { name, arity })
             };
             let reached = server.clients.iter().copied().map(fun);
-            let Some((client, call)) = reached.into_iter().find(|key| seen.contains(key)) else {
+            let own = |(m, f): &(String, FunName)| {
+                m == server.module && defs.contains_key(&(m.as_str(), f))
+            };
+            let Some((client, call)) = reached
+                .into_iter()
+                .find(|key| seen.contains(key) || own(key))
+            else {
                 continue;
             };
             servers.push(server);
@@ -456,6 +478,7 @@ pub(crate) fn reachable_funs(
             break;
         }
     }
+    servers.sort_by_key(|server| SERVERS.iter().position(|s| s.name == server.name));
     for h in &tuple_heads {
         if !module_names.contains(h.as_str()) {
             missing_dyn.insert(h.clone());
@@ -810,17 +833,17 @@ pub(crate) fn static_list_len(e: &Expr) -> Option<usize> {
     }
 }
 
-/// The edges for the first argument of a function that starts applications.
-fn started_applications(names: &Expr) -> Vec<Edge> {
+/// The edges for the first argument of a function that takes applications.
+fn named_applications(prefix: &str, names: &Expr) -> Vec<Edge> {
     match names {
-        Expr::Lit(Literal::Atom(name)) => vec![Edge::Applications(format!("{START}{name}"))],
+        Expr::Lit(Literal::Atom(name)) => vec![Edge::Applications(format!("{prefix}{name}"))],
         Expr::Lit(Literal::Nil) => Vec::new(),
         Expr::Cons(name, rest) => {
-            let mut edges = started_applications(name);
-            edges.extend(started_applications(rest));
+            let mut edges = named_applications(prefix, name);
+            edges.extend(named_applications(prefix, rest));
             edges
         }
-        _ => vec![Edge::AnyApplication],
+        _ => vec![Edge::AnyApplication(prefix.into())],
     }
 }
 
@@ -831,8 +854,8 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
             Some(m) => {
                 out.push(Edge::Remote(m.clone(), fun.clone()));
                 out.extend(native_edges(m, fun));
-                if starts_application(m, &fun.name) {
-                    out.push(Edge::AnyApplication);
+                if let Some(prefix) = application_use(m, &fun.name) {
+                    out.push(Edge::AnyApplication(prefix.into()));
                 }
             }
             None => {
@@ -887,8 +910,14 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
                     .filter(|e| !(standard && matches!(e, Edge::Compiled(..)))),
             );
             out.push(Edge::Remote(module.clone(), fun));
-            if starts_application(module, name) {
-                out.extend(args.first().into_iter().flat_map(started_applications));
+            if let Some(prefix) = application_use(module, name) {
+                // `application:get_env(Key)` reads that of the calling process.
+                let own =
+                    (module.as_str(), name.as_str(), args.len()) == ("application", "get_env", 1);
+                match args.first() {
+                    Some(names) if !own => out.extend(named_applications(prefix, names)),
+                    _ => out.push(Edge::AnyApplication(prefix.into())),
+                }
             }
             let mfa_args = match (module.as_str(), name.as_str(), args.len()) {
                 ("erlang", "spawn", 3)

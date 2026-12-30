@@ -95,6 +95,14 @@ pub(crate) const SERVERS: &[Server] = &[
             ("application_controller", "start_application_request", 2),
         ],
     },
+    // The task generates `start/0` if the program sets its config at the start.
+    Server {
+        behaviour: Behaviour::Own,
+        name: "config",
+        module: "Elixir.Mana.Config",
+        arg: None,
+        clients: &[("Elixir.Mana.Config", "start", 0)],
+    },
     Server {
         behaviour: Behaviour::GenServer,
         name: "elixir_config",
@@ -453,6 +461,18 @@ pub(crate) fn starts_application(module: &str, name: &str) -> bool {
             name,
             "start" | "start_boot" | "ensure_started" | "ensure_all_started"
         )
+}
+
+/// The functions that read the environment of the application that the first
+/// argument names.
+pub(crate) fn reads_environment(module: &str, name: &str) -> bool {
+    matches!(
+        module,
+        "application" | "application_controller" | "Elixir.Application"
+    ) && matches!(
+        name,
+        "get_env" | "get_all_env" | "fetch_env" | "fetch_env!" | "compile_env" | "compile_env!"
+    )
 }
 
 /// The callees of a dynamic call that no other rule finds: the layers of a raw

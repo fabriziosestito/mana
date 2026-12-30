@@ -183,22 +183,29 @@ File operations and stdout break the rule against blocking calls (`TODO(io-pool)
 
 `application`, `application_controller`, and `application_master` are compiled from the beam files of OTP. So the masters, the group leaders, the start phases, the restart types, and the stop order are those of BEAM. The task generates the module `Mana.Applications` with the data that the controller reads from files on BEAM:
 
-- `rows/0` holds the rows of the table `ac_tab` for the applications that a plain `elixir -e` runs. The runtime creates the table before the entry function.
+- `rows/0` holds the rows of the table `ac_tab` for the applications that a plain `elixir -e` runs, and for the values of `config/config.exs`. The runtime creates the table before the entry function.
 - `state/0` holds the state of the controller with these applications. They have no master.
 - `files/0` holds the data of the `.app` files. The runtime decodes it at the first use, and `application_controller:prim_consult/1` reads it.
 - `'start App'/0` calls the callback module of one application and the `'start App'/0` of the applications that it needs. The program never runs it. It exists for the analysis of reachable functions, because only the data names the callback modules.
+- `'env App'/0` holds the environment of one application. It also exists only for the analysis, because the environment can name modules. A call of `Application.get_env` with a literal name keeps the function of that application, and a call with another argument keeps all of them.
 
 `rows/0` and `files/0` return binaries in the external term format. The names of the modules would otherwise keep every module of each application in the program.
 
 A call of `Application.ensure_all_started`, `Application.start`, or their Erlang versions with a literal name keeps the `'start App'/0` of that application. A call with another argument keeps those of all applications that the project depends on. A program without such a call contains none of them.
 
-An `--entry` build does not apply the configuration of the project.
+### Configuration
 
-`mix mana.compile --app` generates a `Mana.AppBoot` module that replaces the boot script of a release:
+Every build contains the whole configuration of the project, also for a name that is no application, as the `sys.config` of a release does. The table and the controller have the values of `config/config.exs` from the start. So they cost no code, and the start of an application does not replace them.
 
-- It holds the merged compile-time configuration as data and sets it before it starts an application.
-- It contains the code of `config/runtime.exs`, which runs at boot and reads the environment of the process.
-- It starts the applications in dependency order with `application:start(App, permanent)`. If one of them ends or cannot start, the program ends with status 1.
+The task takes `runtime.exs` from the directory of `:config_path`, as Mix does. If the file exists, the task generates the module `Mana.Config` with its code. The main process runs it after the start of the controller and before anything else. The code calls the functions of `Config`, and the result merges into the values of `config.exs` as in `Config.Provider`. If the code raises, the program ends with status 1. `import_config` raises, as in a release.
+
+An `--app` build follows `:runtime_config_path` and `:config_providers` of the release. The provider `Config.Reader` is an error at build time, because it evaluates a file. The task ignores the other options of a release, such as `:applications`.
+
+A value that only exists in the VM of the build, such as a local fun or a pid, is an error at build time that names the application and the key.
+
+An `--entry` build has the configuration of `mix run --no-start`, but the project and its dependencies are not loaded, so the defaults of their `.app` files are not visible before `Application.load/1`.
+
+`mix mana.compile --app` generates a `Mana.AppBoot` module that replaces the boot script of a release. It starts the applications in dependency order with `application:start(App, permanent)`. If one of them ends or cannot start, the program ends with status 1.
 
 The task removes the code reloader, live reload, and watchers from the configuration, because a native binary has no build tools. Plugs initialize at compile time.
 

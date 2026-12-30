@@ -63,7 +63,6 @@ for program <- ["Conf.Exit", "Conf.AppEnd"] do
 end
 
 # BEAM has no counterpart, so these tests state the expected output.
-# BEAM has no counterpart, so these tests state the expected output.
 defmodule ConformanceTest.Native do
   use ExUnit.Case, async: true
 
@@ -114,6 +113,19 @@ defmodule ConformanceTest.BootApp do
       native = System.cmd(Path.join(out, "app"), [], env: env)
       assert {mode, native} == {mode, boot_app_on_beam(out, "Mana.AppBoot.main()", env)}
     end
+
+    for mode <- ~w(import config_raises) do
+      env = [{"BOOT_MODE", mode}]
+      assert {"", 1} = System.cmd(Path.join(out, "app"), [], env: env)
+    end
+  end
+
+  test "the configuration is that of mix run" do
+    out = compile_boot_app("settings", ["--entry", "BootApp.Settings.go/0"])
+    env = [{"MIX_ENV", "mana"}, {"BOOT_MODE", "stop"}]
+    args = ["run", "--no-compile", "--no-start", "-e", "BootApp.Settings.go()"]
+    beam = System.cmd("mix", args, cd: @boot_app, env: env)
+    assert System.cmd(Path.join(out, "app"), [], env: env) == beam
   end
 
   test "a program starts an application that only its .app file describes" do
@@ -135,7 +147,8 @@ defmodule ConformanceTest.BootApp do
 
   defp boot_app_on_beam(out, expr, env) do
     ebins = Path.wildcard(Path.join(@boot_app, "_build/mana/lib/*/ebin"))
-    System.cmd("elixir", Enum.flat_map([out | ebins], &["-pa", &1]) ++ ["-e", expr], env: env)
+    paths = Enum.flat_map([out | ebins], &["-pa", &1])
+    System.cmd("elixir", paths ++ ["-e", "Mana.Config.put(); " <> expr], env: env)
   end
 end
 
@@ -193,7 +206,7 @@ defmodule ConformanceTest.PhxApp do
             |> Enum.flat_map(&["-pa", &1])
 
           {System.find_executable("elixir"),
-           pa ++ ["-e", ":logger.remove_handler(:default); Mana.AppBoot.start_all(); Process.sleep(:infinity)"]}
+           pa ++ ["-e", ":logger.remove_handler(:default); Mana.Config.put(); Mana.AppBoot.start_all(); Process.sleep(:infinity)"]}
       end
 
     {exe, args} = spawn_args

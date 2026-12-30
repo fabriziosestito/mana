@@ -12,8 +12,10 @@ defmodule Mix.Tasks.Mana.Compile do
   and `mod:fun/0` (Erlang style, the module name is used as written).
 
   `--app` boots the project like a release. A generated `Mana.AppBoot` module
-  bakes the compile-time config and starts the applications in dependency
-  order. Then it parks (see `Mana.Boot`).
+  starts the applications in dependency order. Then it parks (see `Mana.Boot`).
+
+  Both builds contain the values of `config/config.exs` and the code of
+  `config/runtime.exs`, which runs before the entry function.
 
   `--no-compile` uses the beams of the last `mix mana.compile`. Concurrent
   builds of one project need it, because Mix rewrites the consolidated protocols
@@ -77,7 +79,9 @@ defmodule Mix.Tasks.Mana.Compile do
         {mod, fun, arity, beams}
       end
 
-    applications = Mana.Boot.generate_applications!(out)
+    config = Mana.Boot.config()
+    applications = Mana.Boot.generate_applications!(out, config)
+    config_beam = Mana.Boot.generate_config!(out, config, opts[:app] == true)
     protocols = consolidated_dir!(out)
 
     cores =
@@ -85,7 +89,8 @@ defmodule Mix.Tasks.Mana.Compile do
         dump(consolidated(beam, protocols), out)
       end
 
-    cores = cores ++ [applications]
+    generated = if config_beam, do: [applications, dump(config_beam, out)], else: [applications]
+    cores = cores ++ generated
 
     path_dep_mods =
       for {dep_app, dep_path} <- Mix.Project.deps_paths(),

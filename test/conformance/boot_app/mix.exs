@@ -6,6 +6,8 @@ defmodule BootApp.MixProject do
       app: :boot_app,
       version: "0.1.0",
       elixirc_options: [debug_info: true],
+      # As in an application of an umbrella.
+      config_path: "umbrella/config/config.exs",
       deps: [
         {:mana, path: "../../../hex/mana"},
         {:boot_dep, path: "dep"}
