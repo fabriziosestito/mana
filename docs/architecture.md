@@ -114,6 +114,7 @@ Each scheduler owns a nursery. All schedulers share one old space. A minor colle
 
 - There is no remembered set. An old object must never point at a young object, so the runtime promotes a term before it stores it into the old space or into another process. Terms are immutable, so no other store can create such a pointer.
 - A minor collection scans a parked process only if it ran or received a message since the last one.
+- A minor collection marks the root frames that it visits. If it finds a mark, the frames behind it have waited for a call since then and cannot have changed, so it stops there. The cost of deep recursion that allocates stays linear.
 - An exception reason is allocated in the old space. The next minor collection reads its fields once, because nothing writes to it after construction. A major collection frees it like any other term there.
 - A row of ETS, a persistent term, a value in the environment of an application, and the message of a timer each live in a block of their own. A block holds a complete copy of the term and never moves. A collection does not trace the blocks that belong to a table, so a large table does not make a pause longer.
 - When a table drops a block, a process can still hold a pointer into it, so the runtime retires the block and does not free it. A major collection sorts the retired blocks by address before it stops the schedulers. For each live pointer that leads out of the old space, it looks for the retired block around the address. After the trace it frees the blocks that it did not find. The size of the retired blocks counts toward the limit that starts a major collection.
@@ -257,16 +258,19 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 ## Known divergences from BEAM
 
 - The keys of a map are always in term order. BEAM uses another order for atom keys and for maps of more than 32 keys.
+- A map is a flat array (see [Term representation](#term-representation)), so an update copies the whole map. To build a map key by key takes quadratic time: 100,000 calls of `Map.put` take 4 s, and 0.03 s on BEAM. `Map.new` and `:maps.from_list` do not have this cost.
 - If several keys of a `:=` update are missing, `{badkey, K}` names the first one in the source. The key that BEAM names depends on its atom table.
 - `module_info(attributes)` has no `vsn`, unless the source gives one, and lacks an attribute with a map or a large integer. `module_info(md5)` raises `badarg`.
 - A function of OTP or Elixir is missing if no rule of [Reachability](#reachability) finds it, for example when both its module and its name come from input. The call raises `undef`.
+- The message of an `ArgumentError` from a BIF is only `argument error`. BEAM adds which argument is wrong.
+- `MANA_SCHEDULERS` is 1 by default, so `System.schedulers_online/0` is 1 and `Task.async_stream` runs one task at a time unless the program sets `max_concurrency`.
 - `is_port/1` returns false for a socket handle.
 - `open_port/2` does not support `{fd, In, Out}`, `{packet, N}`, and `nouse_stdio`. It raises an error that names the option.
 - `file:open/2` does not support the mode `compressed`, and `zlib:inflateInit/2` does not support gzip data.
 - Standard input cannot be read.
 - `init:get_argument/1` knows `home`, `progname`, and `root`. `progname` is the name of the binary, and `root` is `/mana`, a directory that does not exist.
 - `inet` supports addresses and `gethostname/0`, but no lookup of a host. There is no `gen_udp`.
-- A bitstring that is not a whole number of bytes is not supported, also not as the rest of a pattern or as an intermediate result (see [Binaries](#binaries)).
+- A bitstring that is not a whole number of bytes is not supported, also not as the rest of a pattern or as an intermediate result (see [Binaries](#binaries)). HTTP/2 needs them for its headers, so a server such as Bandit serves HTTP/1.1 only.
 - `crypto` supports hashes, HMAC, and PBKDF2. Another algorithm raises an error that names it.
 - The memory of `atomics`, `counters`, and compiled regular expressions is never freed (`TODO(resources)`). A program compiles each different pattern once.
 - The hooks of `System.at_exit/1` do not run if a signal kills the main process.
