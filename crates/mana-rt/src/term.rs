@@ -4,6 +4,10 @@ pub use mana_abi::*;
 
 pub(crate) const NURSERY_WORDS: usize = 16 * 1024;
 
+/// A nursery grows past this size only for an object that does not fit. Each
+/// scheduler has one.
+pub(crate) const MAX_NURSERY_WORDS: usize = 4 * 1024 * 1024;
+
 pub(crate) fn nursery_words_override() -> Option<usize> {
     std::env::var("MANA_NURSERY_WORDS").ok()?.parse().ok()
 }

@@ -68,7 +68,7 @@ pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 
     major_collect_if_full(ctx);
     let grow_to = if words > ctx.nursery_words {
         usize::max(ctx.nursery_words * 2, words * 2)
-    } else if promoted > ctx.nursery_words / 16 {
+    } else if promoted > ctx.nursery_words / 16 && ctx.nursery_words < MAX_NURSERY_WORDS {
         ctx.nursery_words * 2
     } else {
         0
