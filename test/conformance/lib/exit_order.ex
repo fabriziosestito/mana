@@ -197,7 +197,8 @@ defmodule Conf.ExitOrder do
       label: "restart"
     )
 
-    # Two processes ask each other, both after an exit signal or not.
+    # Two processes ask each other, both after an exit signal or not. Their answers
+    # depend on the time on BEAM too.
     IO.inspect(
       rep(200, fn ->
         f = fn ->
@@ -222,11 +223,11 @@ defmodule Conf.ExitOrder do
           end
         end
 
-        l = Enum.sort([wait.(a, ma), wait.(b, mb)])
+        wait.(a, ma)
+        wait.(b, mb)
         Process.exit(a, :kill)
         Process.exit(b, :kill)
-        ok = Enum.all?(l, &(&1 in [:killed, {false, nil}]))
-        {ok, Process.alive?(a), Process.alive?(b)}
+        {Process.alive?(a), Process.alive?(b)}
       end),
       label: "mutual"
     )

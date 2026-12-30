@@ -49,6 +49,7 @@ defmodule Conf.Links do
     end
 
     demonitor_options()
+    link_and_monitor()
 
     # exit/2 with kill: the target cannot trap it, and the reason becomes killed.
     {victim, vref} = :erlang.spawn_monitor(fn -> waiter() end)
@@ -103,6 +104,27 @@ defmodule Conf.Links do
 
   # Each option list runs on a live monitor, and on one whose DOWN message is in
   # the mailbox.
+  # The exit signal comes before the 'DOWN' message, in both orders of the calls.
+  defp link_and_monitor do
+    for reason <- [:normal, :oops, :kill], first <- [:link, :monitor] do
+      pid = spawn(fn -> waiter() end)
+      if first == :link, do: Process.link(pid)
+      ref = Process.monitor(pid)
+      if first == :monitor, do: Process.link(pid)
+      if reason == :normal, do: send(pid, :never), else: Process.exit(pid, reason)
+
+      signals =
+        for _ <- 1..2 do
+          receive do
+            {:EXIT, ^pid, reason} -> {:EXIT, reason}
+            {:DOWN, ^ref, _, _, reason} -> {:DOWN, reason}
+          end
+        end
+
+      IO.inspect({first, signals})
+    end
+  end
+
   defp demonitor_options do
     for opts <- [[], [:info], [:flush], [:flush, :info], [:info, :flush]] do
       {pid, ref} = :erlang.spawn_monitor(fn -> receive do: (:go -> :ok) end)
@@ -119,7 +141,13 @@ defmodule Conf.Links do
 
     ref = :erlang.make_ref()
 
-    for args <- [[ref, [:nope]], [ref, [:info | :flush]], [ref, :info], [:not_a_ref, []], [:not_a_ref]] do
+    for args <- [
+          [ref, [:nope]],
+          [ref, [:info | :flush]],
+          [ref, :info],
+          [:not_a_ref, []],
+          [:not_a_ref]
+        ] do
       result =
         try do
           :erlang.apply(:erlang, :demonitor, args)

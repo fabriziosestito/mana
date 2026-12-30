@@ -181,6 +181,13 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         std::mem::replace(&mut *p.lstate.lock(), dead)
     };
     let noproc = Promoted::immediate(known().noproc);
+    // As on BEAM, a process with a link and a monitor gets the exit signal first.
+    for linked in ls.links {
+        exit_signal(ctx, pid, linked, reason, ExitVia::Link);
+    }
+    for linked in ls.late_links {
+        exit_signal(ctx, pid, linked, noproc, ExitVia::Link);
+    }
     for Watcher {
         ref_id,
         pid: watcher,
@@ -208,12 +215,6 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
             push(w, msg);
         }
         wake(ctx, watcher, w);
-    }
-    for linked in ls.links {
-        exit_signal(ctx, pid, linked, reason, ExitVia::Link);
-    }
-    for linked in ls.late_links {
-        exit_signal(ctx, pid, linked, noproc, ExitVia::Link);
     }
     if p.has_aliases {
         ALIASES.lock().unwrap().retain(|_, alias| alias.pid != pid);
