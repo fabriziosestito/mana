@@ -85,6 +85,7 @@
 //!   process, and `group_leader.rs` the I/O server of the runtime.
 //! * `arith.rs` holds numbers, and `bigint.rs` holds the limb math.
 //!   `compare.rs` holds term order, equality, and the list and tuple BIFs.
+//!   `segment.rs` holds the float and utf segments of a binary.
 //!   `maps.rs`, `binary.rs`, `convert.rs`, `io.rs`, `etf.rs`, `re.rs`,
 //!   `crypto.rs`, and `codec.rs` (zlib) hold the other data BIFs.
 //! * `reactor.rs` holds the mio thread. `tcp.rs` and `inet_opts.rs` hold
@@ -155,6 +156,7 @@ mod ram_file;
 mod re;
 mod reactor;
 mod sched;
+mod segment;
 mod signals;
 mod stacktrace;
 mod stats;

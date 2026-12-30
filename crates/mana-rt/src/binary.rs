@@ -159,59 +159,6 @@ fn negate_le(le: &mut [u8]) {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_bin_read_utf8(bin: u64, off: u64) -> i64 {
-    let Some((p, len)) = bin_parts(bin) else {
-        return -1;
-    };
-    let off = off as usize;
-    if off >= len {
-        return -1;
-    }
-    let bytes = unsafe { std::slice::from_raw_parts(p.add(off), len - off) };
-    let width = match bytes[0] {
-        0x00..=0x7f => 1,
-        0xc0..=0xdf => 2,
-        0xe0..=0xef => 3,
-        0xf0..=0xf7 => 4,
-        _ => return -1,
-    };
-    if bytes.len() < width {
-        return -1;
-    }
-    match std::str::from_utf8(&bytes[..width]) {
-        Ok(s) => {
-            let cp = s.chars().next().unwrap() as u32;
-            ((width as i64) << 32) | cp as i64
-        }
-        Err(_) => -1,
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_utf8_width(cp: u64) -> u64 {
-    if cp & TAG_MASK != TAG_SMALL {
-        return 0;
-    }
-    u32::try_from(cp as i64 >> 3)
-        .ok()
-        .and_then(char::from_u32)
-        .map(|c| c.len_utf8() as u64)
-        .unwrap_or(0)
-}
-
-#[no_mangle]
-pub extern "C" fn mana_rt_bin_write_utf8(bin: u64, off: u64, cp: u64) -> u64 {
-    let c = char::from_u32((cp as i64 >> 3) as u32).unwrap();
-    let mut buf = [0u8; 4];
-    let s = c.encode_utf8(&mut buf);
-    let (p, _) = bin_parts(bin).unwrap();
-    unsafe {
-        std::ptr::copy_nonoverlapping(s.as_ptr(), (p as *mut u8).add(off as usize), s.len());
-    }
-    s.len() as u64
-}
-
-#[no_mangle]
 pub extern "C" fn mana_rt_bin_slice(ctx: *mut ProcCtx, bin: u64, off: u64, len: i64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let Some((_, total)) = bin_parts(bin) else {

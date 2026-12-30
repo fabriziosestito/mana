@@ -232,6 +232,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 }
                 | SegKind::Bin {
                     size: SegSize::Bytes(n),
+                }
+                | SegKind::Float {
+                    size: SegSize::Bytes(n),
                 } => 8 * n,
                 SegKind::Int {
                     size: SegSize::Bits(b),
@@ -640,12 +643,74 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         off = self.builder.build_int_add(off, len, "boff").map_err(be)?;
                     }
                 }
-                SegKind::Utf8 => {
+                SegKind::Float { size } => {
+                    let nbytes = match size {
+                        SegSize::Dyn { size, unit } => {
+                            let size = self.compile_value(f, size, scope)?;
+                            let unit = self.i64t.const_int(*unit as u64, false);
+                            let call = self
+                                .builder
+                                .build_call(
+                                    self.rt_tt_i64("mana_rt_float_segment_match"),
+                                    &[size.into(), unit.into()],
+                                    "brf.n",
+                                )
+                                .map_err(be)?;
+                            let nbytes = call_result(call)?.into_int_value();
+                            let ok = self
+                                .builder
+                                .build_int_compare(
+                                    IntPredicate::SGE,
+                                    nbytes,
+                                    self.i64t.const_zero(),
+                                    "brf.nok",
+                                )
+                                .map_err(be)?;
+                            self.branch_test(f, ok, fail)?;
+                            nbytes
+                        }
+                        _ => self.seg_bytes(f, size, scope, fail)?,
+                    };
+                    let little = self.i64t.const_int(spec.little as u64, false);
+                    let callee = self.rt_fn("mana_rt_bin_read_float", || self.c_fn_type(4));
+                    let ctx = self.ctx_val();
                     let call = self
                         .builder
                         .build_call(
-                            self.rt_tt_i64("mana_rt_bin_read_utf8"),
-                            &[subject.into(), off.into()],
+                            callee,
+                            &[
+                                ctx.into(),
+                                subject.into(),
+                                off.into(),
+                                nbytes.into(),
+                                little.into(),
+                            ],
+                            "brf",
+                        )
+                        .map_err(be)?;
+                    let v = call_result(call)?.into_int_value();
+                    let ok = self
+                        .builder
+                        .build_int_compare(IntPredicate::NE, v, self.sentinel(), "brf.ok")
+                        .map_err(be)?;
+                    self.branch_test(f, ok, fail)?;
+                    self.match_pattern(f, v, &seg.value, scope, fail)?;
+                    off = self
+                        .builder
+                        .build_int_add(off, nbytes, "boff")
+                        .map_err(be)?;
+                }
+                SegKind::Utf { width } => {
+                    let width = self.i64t.const_int(*width as u64, false);
+                    let little = self.i64t.const_int(spec.little as u64, false);
+                    let call = self
+                        .builder
+                        .build_call(
+                            self.rt_fn("mana_rt_bin_read_utf", || {
+                                self.i64t
+                                    .fn_type(&[BasicMetadataTypeEnum::IntType(self.i64t); 4], false)
+                            }),
+                            &[subject.into(), off.into(), width.into(), little.into()],
                             "bru",
                         )
                         .map_err(be)?;
@@ -673,6 +738,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     size: SegSize::Bytes(n),
                 }
                 | SegKind::Bin {
+                    size: SegSize::Bytes(n),
+                }
+                | SegKind::Float {
                     size: SegSize::Bytes(n),
                 } => static_bits += 8 * n,
                 _ => prefix_static = false,

@@ -97,7 +97,7 @@ pub(crate) fn parse_seg_spec(spec: &mana_syntax::BinSpec) -> Result<SegSpec, Str
     let unit = match &spec.unit {
         Expr::Lit(Literal::Int(u)) => *u,
         // A utf8/utf16/utf32 segment carries 'undefined' as its size and unit.
-        _ if ty == "utf8" => 0,
+        _ if ty.starts_with("utf") => 0,
         _ => return Err("bitstring segment unit is not a constant".into()),
     };
     let mut flags = Vec::new();
@@ -114,8 +114,11 @@ pub(crate) fn parse_seg_spec(spec: &mana_syntax::BinSpec) -> Result<SegSpec, Str
         }
         Ok((bits / 8) as u64)
     };
+    let utf = |width| SegKind::Utf { width };
     let kind = match (ty, &spec.size) {
-        ("utf8", _) => SegKind::Utf8,
+        ("utf8", _) => utf(UtfWidth::Utf8),
+        ("utf16", _) => utf(UtfWidth::Utf16),
+        ("utf32", _) => utf(UtfWidth::Utf32),
         ("integer", Expr::Lit(Literal::Int(sz))) => {
             let bits = sz * unit;
             if bits >= 0 && bits % 8 != 0 && bits <= 57 && !little && !signed {
@@ -146,7 +149,19 @@ pub(crate) fn parse_seg_spec(spec: &mana_syntax::BinSpec) -> Result<SegSpec, Str
                 unit,
             },
         },
-        ("float", _) => return Err("TODO: float bitstring segments".into()),
+        ("float", Expr::Lit(Literal::Int(sz)))
+            if matches!(sz.checked_mul(unit), Some(16 | 32 | 64)) =>
+        {
+            SegKind::Float {
+                size: SegSize::Bytes((sz * unit / 8) as u64),
+            }
+        }
+        ("float", e) => SegKind::Float {
+            size: SegSize::Dyn {
+                size: e.clone(),
+                unit,
+            },
+        },
         (other, _) => return Err(format!("unsupported bitstring segment type '{}'", other)),
     };
     Ok(SegSpec {
@@ -225,13 +240,34 @@ pub(crate) fn seg_const_bytes(
     }
 }
 
+/// The bytes of a literal code point. `None` for a term that raises `badarg`.
+fn utf_const_bytes(value: &Expr, width: UtfWidth, little: bool) -> Option<Vec<u8>> {
+    let Expr::Lit(Literal::Int(cp)) = value else {
+        return None;
+    };
+    let c = char::from_u32(u32::try_from(*cp).ok()?)?;
+    let unit_bytes = |unit: &u16| match little {
+        true => unit.to_le_bytes(),
+        false => unit.to_be_bytes(),
+    };
+    Some(match width {
+        UtfWidth::Utf8 => c.encode_utf8(&mut [0; 4]).as_bytes().to_vec(),
+        UtfWidth::Utf16 => c
+            .encode_utf16(&mut [0; 2])
+            .iter()
+            .flat_map(unit_bytes)
+            .collect(),
+        UtfWidth::Utf32 if little => (c as u32).to_le_bytes().to_vec(),
+        UtfWidth::Utf32 => (c as u32).to_be_bytes().to_vec(),
+    })
+}
+
 pub(crate) fn binary_all_const(segs: &[mana_syntax::BinSegment<Box<Expr>>]) -> bool {
     segs.iter().all(|s| match parse_seg_spec(&s.spec) {
         Ok(spec) => match spec.kind {
-            SegKind::Utf8 => matches!(
-                s.value.as_ref(),
-                Expr::Lit(Literal::Int(cp)) if char::from_u32(*cp as u32).is_some()
-            ),
+            SegKind::Utf { width } => {
+                utf_const_bytes(s.value.as_ref(), width, spec.little).is_some()
+            }
             SegKind::Int {
                 size: SegSize::Bytes(n),
             } => {
@@ -319,15 +355,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let mut const_bytes: Vec<Option<Vec<u8>>> = Vec::with_capacity(specs.len());
         for (spec, seg) in specs.iter().zip(segs) {
             const_bytes.push(match &spec.kind {
-                SegKind::Utf8 => match seg.value.as_ref() {
-                    Expr::Lit(Literal::Int(cp)) => {
-                        let c = char::from_u32(*cp as u32)
-                            .ok_or("invalid utf8 code point in bitstring")?;
-                        let mut buf = [0u8; 4];
-                        Some(c.encode_utf8(&mut buf).as_bytes().to_vec())
-                    }
-                    _ => None,
-                },
+                SegKind::Utf { width } => utf_const_bytes(seg.value.as_ref(), *width, spec.little),
                 SegKind::Int {
                     size: SegSize::Bytes(n),
                 } => seg_const_bytes(seg.value.as_ref(), *n, spec.little)?,
@@ -340,7 +368,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 SegKind::Int { size: SegSize::All } => {
                     return Err("bitstring: integer segment with size 'all'".into())
                 }
-                SegKind::Bin { .. } => None,
+                SegKind::Bin { .. } | SegKind::Float { .. } => None,
             });
         }
         if const_bytes.iter().all(|c| c.is_some()) {
@@ -364,6 +392,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 }
                 | SegKind::Bin {
                     size: SegSize::Dyn { size, .. },
+                }
+                | SegKind::Float {
+                    size: SegSize::Dyn { size, .. },
                 } if cb.is_none() => children.push(size),
                 _ => children.push(&nil_expr),
             }
@@ -380,6 +411,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         size: SegSize::Bytes(n),
                     }
                     | SegKind::Bin {
+                        size: SegSize::Bytes(n),
+                    }
+                    | SegKind::Float {
                         size: SegSize::Bytes(n),
                     },
                 ) => const_total += n,
@@ -427,23 +461,30 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         self.call_runtime(f, "mana_rt_segment_bytes", &[size, unit, source])?;
                     Some(self.untag_int(bytes)?)
                 }
-                SegKind::Utf8 => {
+                SegKind::Float {
+                    size: SegSize::Dyn { unit, .. },
+                } => {
+                    let size = self.rooted_get(&rooted[2 * i + 1])?;
+                    let unit = self.i64t.const_int(*unit as u64, false);
+                    let bytes =
+                        self.call_runtime(f, "mana_rt_float_segment_bytes", &[size, unit])?;
+                    Some(self.untag_int(bytes)?)
+                }
+                SegKind::Utf { width } => {
                     let v = self.rooted_get(value_of(i))?;
+                    let width = self.i64t.const_int(*width as u64, false);
                     let call = self
                         .builder
                         .build_call(
-                            self.rt_fn("mana_rt_utf8_width", || {
-                                self.i64t
-                                    .fn_type(&[BasicMetadataTypeEnum::IntType(self.i64t)], false)
-                            }),
-                            &[v.into()],
-                            "u8w",
+                            self.rt_tt_i64("mana_rt_utf_bytes"),
+                            &[v.into(), width.into()],
+                            "utfw",
                         )
                         .map_err(be)?;
                     let w = call_result(call)?.into_int_value();
                     let ok = self
                         .builder
-                        .build_int_compare(IntPredicate::NE, w, self.i64t.const_zero(), "u8w.ok")
+                        .build_int_compare(IntPredicate::NE, w, self.i64t.const_zero(), "utfw.ok")
                         .map_err(be)?;
                     self.guard_badarg(f, ok)?;
                     Some(w)
@@ -606,21 +647,36 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     self.check_exc(f, r)?;
                     off = self.builder.build_int_add(off, adv, "boff").map_err(be)?;
                 }
-                SegKind::Utf8 => {
+                SegKind::Float { size } => {
+                    let nbytes = match size {
+                        SegSize::Bytes(n) => self.i64t.const_int(*n, false),
+                        _ => dyn_sizes[i].unwrap(),
+                    };
+                    let little = self.i64t.const_int(spec.little as u64, false);
+                    let args = [bin, off, v, nbytes, little];
+                    self.call_runtime(f, "mana_rt_bin_write_float", &args)?;
+                    off = self
+                        .builder
+                        .build_int_add(off, nbytes, "boff")
+                        .map_err(be)?;
+                }
+                SegKind::Utf { width } => {
+                    let width = self.i64t.const_int(*width as u64, false);
+                    let little = self.i64t.const_int(spec.little as u64, false);
                     let call = self
                         .builder
                         .build_call(
-                            self.rt_fn("mana_rt_bin_write_utf8", || {
-                                self.i64t.fn_type(
-                                    &[
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                    ],
-                                    false,
-                                )
+                            self.rt_fn("mana_rt_bin_write_utf", || {
+                                self.i64t
+                                    .fn_type(&[BasicMetadataTypeEnum::IntType(self.i64t); 5], false)
                             }),
-                            &[bin.into(), off.into(), v.into()],
+                            &[
+                                bin.into(),
+                                off.into(),
+                                v.into(),
+                                width.into(),
+                                little.into(),
+                            ],
                             "bwu",
                         )
                         .map_err(be)?;

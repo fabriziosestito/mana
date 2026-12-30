@@ -234,9 +234,27 @@ pub(crate) struct SegSpec {
 }
 
 pub(crate) enum SegKind {
-    Int { size: SegSize },
-    Bin { size: SegSize },
-    Utf8,
+    Int {
+        size: SegSize,
+    },
+    Bin {
+        size: SegSize,
+    },
+    /// `size` is 2, 4 or 8 bytes, or `Dyn` for any other size.
+    Float {
+        size: SegSize,
+    },
+    Utf {
+        width: UtfWidth,
+    },
+}
+
+/// The bits of a code unit.
+#[derive(Clone, Copy)]
+pub(crate) enum UtfWidth {
+    Utf8 = 8,
+    Utf16 = 16,
+    Utf32 = 32,
 }
 
 pub(crate) enum SegSize {
@@ -253,8 +271,11 @@ impl SegKind {
     pub(crate) fn dynamic(&self) -> bool {
         matches!(
             self,
-            SegKind::Utf8
+            SegKind::Utf { .. }
                 | SegKind::Int {
+                    size: SegSize::Dyn { .. }
+                }
+                | SegKind::Float {
                     size: SegSize::Dyn { .. }
                 }
                 | SegKind::Bin {
