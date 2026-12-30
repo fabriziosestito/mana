@@ -496,6 +496,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 total = self.builder.build_int_add(total, a, "btot").map_err(be)?;
             }
         }
+        // The runtime copies the first segment.
+        let appends = !self.reason_alloc.get()
+            && specs.len() > 1
+            && matches!(specs[0].kind, SegKind::Bin { size: SegSize::All })
+            && const_bytes[0].is_none();
         let alloc_name = if self.reason_alloc.get() {
             "mana_rt_bin_alloc_reason"
         } else {
@@ -510,13 +515,30 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 false,
             )
         });
-        let call = self
-            .builder
-            .build_call(alloc_fn, &[self.ctx_val().into(), total.into()], "bin")
-            .map_err(be)?;
-        let bin = call_result(call)?.into_int_value();
+        let bin = if appends {
+            let first = self.rooted_get(value_of(0))?;
+            let call = self
+                .builder
+                .build_call(
+                    self.rt_fn("mana_rt_bin_append", || self.c_fn_type(2)),
+                    &[self.ctx_val().into(), first.into(), total.into()],
+                    "bin",
+                )
+                .map_err(be)?;
+            call_result(call)?.into_int_value()
+        } else {
+            let call = self
+                .builder
+                .build_call(alloc_fn, &[self.ctx_val().into(), total.into()], "bin")
+                .map_err(be)?;
+            call_result(call)?.into_int_value()
+        };
         let mut off = self.i64t.const_zero();
         let mut i = 0usize;
+        if appends {
+            off = dyn_sizes[0].unwrap();
+            i = 1;
+        }
         while i < specs.len() {
             let spec = &specs[i];
             if const_bytes[i].is_some() {

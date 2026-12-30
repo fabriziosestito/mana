@@ -62,6 +62,79 @@ pub extern "C" fn mana_rt_bin_alloc(ctx: *mut ProcCtx, nbytes: u64) -> u64 {
     alloc_bin(unsafe { &mut *ctx }, nbytes as usize) as u64
 }
 
+/// A result of this size gets space for the next append.
+const MIN_BUFFER_BYTES: usize = 256;
+
+/// A binary of `total` bytes that starts with `first`. The caller writes the rest.
+/// Without the free space, a loop that appends to a binary would be quadratic.
+#[no_mangle]
+pub extern "C" fn mana_rt_bin_append(ctx: *mut ProcCtx, first: u64, total: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let total = total as usize;
+    let len = bin_bytes(ctx, first).len();
+    if total < MIN_BUFFER_BYTES {
+        // No `Roots` here, because it allocates.
+        let saved = ctx.roots_head;
+        let frame = [saved, 1, first];
+        ctx.roots_head = frame.as_ptr() as u64;
+        let p = alloc_bin(ctx, total);
+        ctx.roots_head = saved;
+        let first = unsafe { std::ptr::read_volatile(&frame[2]) };
+        let bytes = unsafe { bin_bytes_unguarded(first) };
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(1).cast(), len) };
+        return p as u64;
+    }
+    let mut roots = Roots::new(ctx);
+    let first = roots.push(first);
+    let (buffer, offset) = match reserve(roots.get(first), total - len) {
+        Some((parent, offset)) => (roots.push(parent), offset),
+        None => {
+            let bytes = 8 + 2 * total;
+            let p = alloc_nursery(roots.ctx, 1 + bytes.div_ceil(8));
+            let source = unsafe { bin_bytes_unguarded(roots.get(first)) };
+            unsafe {
+                *p = BIN_BUFFER | ((bytes as u64) << 8) | KIND_BIN;
+                *p.add(1) = total as u64;
+                std::ptr::copy_nonoverlapping(source.as_ptr(), p.add(2).cast(), len);
+            }
+            (roots.push(p as u64), 8)
+        }
+    };
+    let sub = alloc_nursery(roots.ctx, 3);
+    unsafe {
+        *sub = ((total as u64) << 8) | KIND_SUBBIN;
+        *sub.add(1) = roots.get(buffer);
+        *sub.add(2) = offset;
+    }
+    sub as u64
+}
+
+/// Takes `extra` bytes after `bin` if it ends where the used part of its buffer
+/// ends. Two processes can share the buffer, and only one of them gets the bytes.
+fn reserve(bin: u64, extra: usize) -> Option<(u64, u64)> {
+    let p = bin as *const u64;
+    let header = unsafe { *p };
+    if header & 0xff != KIND_SUBBIN {
+        return None;
+    }
+    let (parent, offset) = unsafe { (*p.add(1), *p.add(2)) };
+    let buffer = parent as *mut u64;
+    let buffer_header = unsafe { *buffer };
+    if buffer_header & BIN_BUFFER == 0 {
+        return None;
+    }
+    let capacity = ((buffer_header & !BIN_BUFFER) >> 8) - 8;
+    let end = offset - 8 + (header >> 8);
+    let new_end = end + extra as u64;
+    if new_end > capacity {
+        return None;
+    }
+    let used = unsafe { AtomicU64::from_ptr(buffer.add(1)) };
+    used.compare_exchange(end, new_end, Ordering::Relaxed, Ordering::Relaxed)
+        .ok()?;
+    Some((parent, offset))
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_bin_alloc_reason(ctx: *mut ProcCtx, nbytes: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };

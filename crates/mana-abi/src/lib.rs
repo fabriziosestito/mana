@@ -55,6 +55,9 @@ pub const KIND_MAP: u64 = 4;
 /// Byte binary: `[header(bytes<<8 | 5) | data words]`.
 pub const KIND_BIN: u64 = 5;
 /// Sub-binary view: `[header(len<<8 | 13) | parent | offset]`.
+/// Set in the header of a `KIND_BIN` that only sub-binaries point to. Its first
+/// word is the number of bytes in use, and an append can write after them.
+pub const BIN_BUFFER: u64 = 1 << 63;
 pub const KIND_SUBBIN: u64 = 13;
 /// The only bit that differs between `KIND_BIN` and `KIND_SUBBIN`, so
 /// `(kind | SUBBIN_BIT) == KIND_SUBBIN` tests for both.

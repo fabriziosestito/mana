@@ -272,7 +272,10 @@ fn heap_words(ctx: &ProcCtx, limit: HeapLimit) -> usize {
         let header = unsafe { *object };
         words += match header & 0xff {
             _ if is_cons => 2,
-            KIND_BIN if header >> 8 > HEAP_BIN_BYTES && limit.0 & INCLUDE_SHARED_BINARIES == 0 => {
+            KIND_BIN
+                if (header & !BIN_BUFFER) >> 8 > HEAP_BIN_BYTES
+                    && limit.0 & INCLUDE_SHARED_BINARIES == 0 =>
+            {
                 LARGE_BIN_WORDS
             }
             _ => 1 + payload_words(header),

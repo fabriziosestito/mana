@@ -56,7 +56,7 @@ pub(crate) fn payload_words(header: u64) -> usize {
         KIND_FLOAT => 1,
         KIND_FUN => 1 + fun_captures(header),
         KIND_MAP => 2 * (header >> 8) as usize,
-        KIND_BIN => ((header >> 8) as usize).div_ceil(8),
+        KIND_BIN => (((header & !BIN_BUFFER) >> 8) as usize).div_ceil(8),
         KIND_SUBBIN => 2,
         KIND_BIGNUM => (header >> 9) as usize,
         _ => 0,
