@@ -68,8 +68,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             {
                 if self.is_missing(module, name, args.len()) {
                     let v = self.compile_missing_call(f, module, name, args, scope)?;
-                    self.builder.build_return(Some(&v)).map_err(be)?;
-                    return Ok(());
+                    return self.emit_ret(v);
                 }
                 let callee = self.remote_fn(module, name, args.len());
                 let argv = self.eval_args(f, args, scope)?;

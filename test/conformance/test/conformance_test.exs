@@ -80,11 +80,22 @@ defmodule ConformanceTest.Native do
     end
   end
 
+  test "the reports of a program without the logger get lost" do
+    app = Conformance.compile("SilentReports.main/0", "mana_silent_reports")
+    counts = "%{active: 0, specs: 0, supervisors: 0, workers: 0}"
+
+    for schedulers <- ["1", "8"], words <- [nil, "512"] do
+      env = [{"MANA_SCHEDULERS", schedulers}, {"MANA_NURSERY_WORDS", words}]
+      assert System.cmd(app, [], env: env) == {"true\n#{counts}\ntrue\n", 0}
+    end
+  end
+
   test "a segment that is not a whole number of bytes raises an error" do
     app = Conformance.compile("UnalignedSegment.main/0", "mana_unaligned_segment")
 
     for {mode, message} <- [
-          {"match", "Elixir.UnalignedSegment: a binary segment that is not a whole number of bytes"},
+          {"match",
+           "Elixir.UnalignedSegment: a binary segment that is not a whole number of bytes"},
           {"build", "a binary segment of 10 bits"}
         ] do
       env = [{"SEGMENT_MODE", mode}, {"SEGMENT_BITS", "10"}]
