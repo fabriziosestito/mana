@@ -437,13 +437,13 @@ pub(crate) fn in_time_unit(ctx: &mut ProcCtx, nanos: i128, unit: u64) -> u64 {
         if hz <= 0 {
             return raise_badarg(ctx);
         }
-        nanos * hz as i128 / 1_000_000_000
+        (nanos * hz as i128).div_euclid(1_000_000_000)
     } else if unit & TAG_MASK == TAG_ATOM {
         match atom_bytes(unit) {
             b"native" | b"nanosecond" | b"nano_seconds" => nanos,
-            b"microsecond" | b"micro_seconds" => nanos / 1_000,
-            b"millisecond" | b"milli_seconds" => nanos / 1_000_000,
-            b"second" | b"seconds" => nanos / 1_000_000_000,
+            b"microsecond" | b"micro_seconds" => nanos.div_euclid(1_000),
+            b"millisecond" | b"milli_seconds" => nanos.div_euclid(1_000_000),
+            b"second" | b"seconds" => nanos.div_euclid(1_000_000_000),
             b"perf_counter" => nanos,
             _ => return raise_badarg(ctx),
         }
@@ -571,42 +571,40 @@ pub extern "C" fn mana_rt_system_time(ctx: *mut ProcCtx, unit: u64) -> u64 {
     in_time_unit(unsafe { &mut *ctx }, unix_nanos(), unit)
 }
 
+/// The parts per second of a time unit. Another positive number is a unit too.
+fn time_unit_hz(unit: u64) -> Option<u64> {
+    let hz = match unit & TAG_MASK {
+        TAG_ATOM => match atom_bytes(unit) {
+            b"native" | b"perf_counter" | b"nanosecond" | b"nano_seconds" => 1_000_000_000,
+            b"microsecond" | b"micro_seconds" => 1_000_000,
+            b"millisecond" | b"milli_seconds" => 1_000,
+            b"second" | b"seconds" => 1,
+            _ => return None,
+        },
+        _ => {
+            let (negative, mag) = int_mag(unit)?;
+            return (!negative && !mag.is_empty()).then_some(unit);
+        }
+    };
+    Some((hz << 3) | TAG_SMALL)
+}
+
+/// The formula of `erlang:convert_time_unit/3`. It rounds down.
 #[no_mangle]
 pub extern "C" fn mana_rt_convert_time_unit(ctx: *mut ProcCtx, t: u64, from: u64, to: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let v: i128 = if t & TAG_MASK == TAG_SMALL {
-        (t as i64 >> 3) as i128
-    } else if let Some((neg, mag)) = bignum_parts(t) {
-        if mag.len() > 2 {
-            return raise_badarg(ctx);
-        }
-        let uv = mag[0] as i128 | ((*mag.get(1).unwrap_or(&0) as i128) << 64);
-        if neg {
-            -uv
-        } else {
-            uv
-        }
-    } else {
+    let (Some(from), Some(to), Some((negative, _))) =
+        (time_unit_hz(from), time_unit_hz(to), int_mag(t))
+    else {
         return raise_badarg(ctx);
     };
-    let nanos: i128 = if from & TAG_MASK == TAG_SMALL {
-        let hz = from as i64 >> 3;
-        if hz <= 0 {
-            return raise_badarg(ctx);
-        }
-        v * 1_000_000_000 / hz as i128
-    } else if from & TAG_MASK != TAG_ATOM {
-        return raise_badarg(ctx);
-    } else {
-        match atom_bytes(from) {
-            b"native" | b"nanosecond" | b"nano_seconds" | b"perf_counter" => v,
-            b"microsecond" | b"micro_seconds" => v * 1_000,
-            b"millisecond" | b"milli_seconds" => v * 1_000_000,
-            b"second" | b"seconds" => v * 1_000_000_000,
-            _ => return raise_badarg(ctx),
-        }
-    };
-    in_time_unit(ctx, nanos, to)
+    // Integer arithmetic does not collect.
+    let mut parts = int_arith(ctx, AR_MUL, to, t);
+    if negative {
+        let last = int_arith(ctx, AR_SUB, from, (1 << 3) | TAG_SMALL);
+        parts = int_arith(ctx, AR_SUB, parts, last);
+    }
+    int_arith(ctx, AR_IDIV, parts, from)
 }
 
 pub(crate) struct TimerEntry {
