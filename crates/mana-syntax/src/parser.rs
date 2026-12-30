@@ -454,6 +454,10 @@ impl Parser {
                     clauses.push(self.parse_clause()?);
                 }
                 self.expect(Tok::End)?;
+                for i in 1..clauses.len() {
+                    let (clause, next) = clauses.split_at_mut(i);
+                    join_split_pattern(&mut clause[i - 1], &next[0]);
+                }
                 Ok(Expr::Case {
                     arg: Box::new(arg),
                     clauses,
@@ -857,6 +861,97 @@ fn bind(vars: Vec<String>, mut arg: Expr, body: Expr) -> Expr {
     }
 }
 
+/// `erlc` splits a binary pattern after a variable that is also the size of a later
+/// segment. The clause then matches the rest of the binary, which can have any
+/// number of bits, and a second `case` matches that rest. Both go on in the same
+/// way without a match. This function makes one pattern again.
+fn join_split_pattern(clause: &mut Clause, next: &Clause) {
+    let is_true = |e: &Expr| *e == Expr::Lit(Literal::Atom("true".into()));
+    let is_default =
+        |c: &Clause| is_true(&c.guard) && c.patterns.iter().all(|p| matches!(p, Pattern::Var(_)));
+    let Expr::Case { arg, clauses } = &mut clause.body else {
+        return;
+    };
+    let (Expr::Var(rest), [inner, default]) = (&**arg, &mut clauses[..]) else {
+        return;
+    };
+    let goes_on = matches!(
+        &next.body,
+        Expr::Apply { target: ApplyTarget::LocalFun(_), args } if args.is_empty()
+    );
+    if !goes_on
+        || !is_true(&clause.guard)
+        || !is_default(next)
+        || !is_default(default)
+        || default.body != next.body
+        || mentions(&inner.guard, rest)
+        || mentions(&inner.body, rest)
+    {
+        return;
+    }
+    let [Pattern::Binary(segs)] = &mut inner.patterns[..] else {
+        return;
+    };
+    let Some(split) = clause
+        .patterns
+        .iter_mut()
+        .find_map(|p| split_segments(p, rest))
+    else {
+        return;
+    };
+    split.pop();
+    split.append(segs);
+    let (guard, body) = (
+        inner.guard.clone(),
+        std::mem::replace(&mut inner.body, Expr::Lit(Literal::Nil)),
+    );
+    clause.guard = guard;
+    clause.body = body;
+}
+
+/// The segments of the binary in `p` that end with `rest/bitstring`.
+fn split_segments<'a>(
+    p: &'a mut Pattern,
+    rest: &str,
+) -> Option<&'a mut Vec<BinSegment<Box<Pattern>>>> {
+    match p {
+        Pattern::Var(_) | Pattern::Lit(_) => None,
+        Pattern::Alias(_, inner) => split_segments(inner, rest),
+        Pattern::Tuple(items) => items.iter_mut().find_map(|p| split_segments(p, rest)),
+        Pattern::Cons(head, tail) => {
+            split_segments(head, rest).or_else(|| split_segments(tail, rest))
+        }
+        Pattern::Map(pairs) => pairs.iter_mut().find_map(|(_, p)| split_segments(p, rest)),
+        Pattern::Binary(segs) => {
+            let last = segs.last()?;
+            let is_rest = matches!(&*last.value, Pattern::Var(v) if v == rest)
+                && last.spec.size == Expr::Lit(Literal::Atom("all".into()))
+                && last.spec.unit == Expr::Lit(Literal::Int(1));
+            is_rest.then_some(segs)
+        }
+    }
+}
+
+fn mentions(e: &Expr, name: &str) -> bool {
+    let mut found = match e {
+        Expr::Var(v) => v == name,
+        Expr::Apply {
+            target: ApplyTarget::Var(v),
+            ..
+        } => v == name,
+        Expr::Case { clauses, .. } => {
+            let mut found = false;
+            for p in clauses.iter().flat_map(|c| &c.patterns) {
+                p.for_each_expr(&mut |e| found |= mentions(e, name));
+            }
+            found
+        }
+        _ => false,
+    };
+    e.for_each_child(&mut |e| found = found || mentions(e, name));
+    found
+}
+
 /// The name in `[{'id',{_,_,Name}}]`.
 fn fun_name(annotation: &Expr) -> Option<String> {
     let Expr::Cons(first, rest) = annotation else {
@@ -1034,6 +1129,56 @@ end
 
         let long = format!("{}[]{}", "[1|".repeat(1000), "]".repeat(1000));
         assert!(body(&long).is_ok());
+    }
+
+    #[test]
+    fn joins_a_split_binary_pattern() {
+        let module = |used: &str| {
+            format!(
+                "module 'm' ['f'/1]
+    attributes []
+'f'/1 =
+    fun (_0) ->
+        letrec 'l'/0 = fun () -> 'none' in
+        case _0 of
+          <{{T,#{{#<N>(4,1,'integer',['unsigned'|['big']]),
+              #<_1>('all',1,'binary',['unsigned'|['big']])}}#}}> when 'true' ->
+              case _1 of
+                <#{{#<X>(N,1,'integer',['unsigned'|['big']]),
+                   #<_2>('all',1,'binary',['unsigned'|['big']])}}#> when 'true' ->
+                    case _2 of
+                      <#{{#<Y>(X,1,'integer',['unsigned'|['big']])}}#> when T -> {{X,Y,{used}}}
+                      <_3> when 'true' -> apply 'l'/0()
+                    end
+                <_4> when 'true' -> apply 'l'/0()
+              end
+          <_5> when 'true' -> apply 'l'/0()
+        end
+end
+"
+            )
+        };
+        let segments = |used| {
+            let m = parse_module(&module(used)).expect("parse");
+            let Expr::LetRec { body, .. } = &m.definitions[0].1.body else {
+                panic!("no letrec");
+            };
+            let Expr::Case { clauses, .. } = &**body else {
+                panic!("no case");
+            };
+            assert_eq!(clauses.len(), 2);
+            let [Pattern::Tuple(items)] = &clauses[0].patterns[..] else {
+                panic!("no tuple");
+            };
+            let Pattern::Binary(segs) = &items[1] else {
+                panic!("no binary");
+            };
+            (segs.len(), clauses[0].guard == Expr::Var("T".into()))
+        };
+        assert_eq!(segments("T"), (3, true));
+        // The body needs the rest, so the pattern stays split.
+        assert_eq!(segments("_1"), (2, false));
+        assert_eq!(segments("_2"), (3, false));
     }
 
     #[test]
