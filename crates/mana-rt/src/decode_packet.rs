@@ -67,7 +67,8 @@ pub(crate) fn canonical_field(name: &[u8]) -> Vec<u8> {
     for &b in name {
         if b == b'-' {
             out.push(b'-');
-            start_of_token = true;
+            // BEAM keeps the letter after a second dash in lower case.
+            start_of_token = !start_of_token;
         } else if start_of_token {
             out.push(b.to_ascii_uppercase());
             start_of_token = false;
@@ -82,15 +83,241 @@ pub(crate) fn small_of(v: i64) -> u64 {
     ((v << 3) as u64) | TAG_SMALL
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_decode_packet(ctx: *mut ProcCtx, ty: u64, bin: u64, _opts: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if ty & TAG_MASK != TAG_ATOM {
-        return raise_badarg(ctx);
+#[derive(Default)]
+struct PacketOptions {
+    /// The largest body, or 0 for no limit.
+    packet_size: usize,
+    /// A longer line is cut, unless this is 0.
+    line_length: usize,
+    line_delimiter: Option<u8>,
+}
+
+impl PacketOptions {
+    fn parse(opts: u64) -> Option<PacketOptions> {
+        let mut options = PacketOptions::default();
+        for option in list_items(opts)? {
+            let (name, value) = option_pair(option)?;
+            let value = small_int(value)?;
+            match name {
+                b"packet_size" => options.packet_size = u32::try_from(value).ok()? as usize,
+                b"line_length" => options.line_length = u32::try_from(value).ok()? as usize,
+                b"line_delimiter" => options.line_delimiter = Some(u8::try_from(value).ok()?),
+                _ => return None,
+            }
+        }
+        Some(options)
     }
+}
+
+/// The start of a packet with a length.
+enum Frame {
+    More,
+    Invalid,
+    /// The bytes before the body, those of the body, and those after it.
+    Known {
+        head: usize,
+        body: usize,
+        padding: usize,
+    },
+}
+
+impl Frame {
+    fn known(head: usize, body: usize) -> Frame {
+        let padding = 0;
+        Frame::Known {
+            head,
+            body,
+            padding,
+        }
+    }
+}
+
+fn big_endian(bytes: &[u8]) -> usize {
+    bytes.iter().fold(0, |n, &b| n << 8 | b as usize)
+}
+
+fn asn1_frame(bytes: &[u8]) -> Frame {
+    let mut at = 1;
+    if bytes.first().is_some_and(|tag| tag & 0x1f == 0x1f) {
+        while bytes.get(at).is_some_and(|b| b & 0x80 != 0) {
+            at += 1;
+        }
+        at += 1;
+    }
+    let Some(&length) = bytes.get(at) else {
+        return Frame::More;
+    };
+    at += 1;
+    if length & 0x80 == 0 {
+        return Frame::known(at, length as usize);
+    }
+    let size = (length & 0x7f) as usize;
+    match bytes.get(at..at + size) {
+        _ if size > 4 => Frame::Invalid,
+        None => Frame::More,
+        Some(length) => Frame::known(at + size, big_endian(length)),
+    }
+}
+
+/// The frame of a packet type with a header, or `None` for another type.
+fn frame(ty: u64, bytes: &[u8]) -> Option<Frame> {
+    let sized = |head: usize, body: &dyn Fn() -> Option<usize>| match bytes.len() >= head {
+        false => Frame::More,
+        true => body().map_or(Frame::Invalid, |body| Frame::known(head, body)),
+    };
+    if let Some(head @ (1 | 2 | 4)) = small_int(ty) {
+        let head = head as usize;
+        return Some(sized(head, &|| Some(big_endian(&bytes[..head]))));
+    }
+    if ty & TAG_MASK != TAG_ATOM {
+        return None;
+    }
+    Some(match atom_bytes(ty) {
+        b"asn1" => asn1_frame(bytes),
+        b"tpkt" => sized(4, &|| {
+            let total = big_endian(&bytes[2..4]);
+            (bytes[0] == 3).then(|| total.checked_sub(4))?
+        }),
+        b"sunrm" => sized(4, &|| Some(big_endian(&bytes[..4]) & 0x7fff_ffff)),
+        b"fcgi" => match bytes {
+            [version, _, _, _, high, low, padding, _, ..] if *version == 1 => Frame::Known {
+                head: 8,
+                body: big_endian(&[*high, *low]),
+                padding: *padding as usize,
+            },
+            _ => sized(8, &|| None),
+        },
+        b"cdr" => sized(12, &|| {
+            let mut size = [bytes[8], bytes[9], bytes[10], bytes[11]];
+            if bytes[6] & 1 != 0 {
+                size.reverse();
+            }
+            bytes.starts_with(b"GIOP").then(|| big_endian(&size))
+        }),
+        _ => return None,
+    })
+}
+
+fn dp_frame(
+    ctx: &mut ProcCtx,
+    ty: u64,
+    bin: u64,
+    len: usize,
+    options: &PacketOptions,
+    f: Frame,
+) -> u64 {
+    let (head, body, padding) = match f {
+        Frame::More => return dp_more(ctx),
+        Frame::Invalid => return dp_invalid(ctx),
+        Frame::Known {
+            head,
+            body,
+            padding,
+        } => (head, body, padding),
+    };
+    let total = head + body + padding;
+    let too_large = options.packet_size != 0 && body + padding > options.packet_size;
+    if too_large || total > i32::MAX as usize {
+        return dp_invalid(ctx);
+    }
+    if total > len {
+        return pair_term(ctx, b"more", small_of(total as i64));
+    }
+    // Only these types drop the header.
+    let start = if small_int(ty).is_some() { head } else { 0 };
+    dp_split(ctx, bin, start..head + body, total)
+}
+
+fn dp_whole_line(ctx: &mut ProcCtx, bin: u64, bytes: &[u8], options: &PacketOptions) -> u64 {
+    let delimiter = options.line_delimiter.unwrap_or(b'\n');
+    let line = bytes.iter().position(|&b| b == delimiter).map(|i| i + 1);
+    let seen = line.unwrap_or(bytes.len());
+    if options.packet_size != 0 && seen > options.packet_size {
+        return dp_invalid(ctx);
+    }
+    if options.line_length != 0 && seen >= options.line_length {
+        return dp_split(ctx, bin, 0..options.line_length, options.line_length);
+    }
+    match line {
+        Some(end) => dp_split(ctx, bin, 0..end, end),
+        None => dp_more(ctx),
+    }
+}
+
+fn dp_invalid(ctx: &mut ProcCtx) -> u64 {
+    pair_term(ctx, b"error", atom_intern(b"invalid"))
+}
+
+/// `{ok, Packet, Rest}` with those bytes as the packet, and the bytes from `rest`.
+fn dp_split(ctx: &mut ProcCtx, bin: u64, packet: std::ops::Range<usize>, rest: usize) -> u64 {
+    let mut roots = Roots::new(ctx);
+    let bin = roots.push(bin);
+    let packet = mana_rt_bin_slice(
+        roots.ctx,
+        roots.get(bin),
+        packet.start as u64,
+        packet.len() as i64,
+    );
+    let packet = roots.push(packet);
+    let rest = mana_rt_bin_slice(roots.ctx, roots.get(bin), rest as u64, WHOLE_BINARY as i64);
+    let rest = roots.push(rest);
+    let t = alloc_nursery(roots.ctx, 4);
+    unsafe {
+        *t = (3 << 8) | KIND_TUPLE;
+        *t.add(1) = atom_intern(b"ok");
+        *t.add(2) = roots.get(packet);
+        *t.add(3) = roots.get(rest);
+    }
+    t as u64
+}
+
+/// A copy of `t` with lists of bytes in the place of the binaries.
+fn with_lists(ctx: &mut ProcCtx, t: u64) -> Promoted {
+    if let Some((data, len)) = bin_parts(t) {
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+        return shared_byte_list(ctx, &bytes);
+    }
+    match tuple_elems(t) {
+        // Nothing here collects, so the elements stay where they are.
+        Some(items) => {
+            let items: Vec<Promoted> = items.iter().map(|&item| with_lists(ctx, item)).collect();
+            shared_tuple(ctx, &items)
+        }
+        None => Promoted::immediate(t),
+    }
+}
+
+/// The types `http` and `httph`: `{ok, Packet, Rest}` with the text in lists.
+fn packet_with_lists(ctx: &mut ProcCtx, result: u64) -> u64 {
+    let Some(&[ok, packet, rest]) = tuple_elems(result) else {
+        return result;
+    };
+    let packet = with_lists(ctx, packet);
+    let rest = promote_term(ctx, rest);
+    shared_tuple(ctx, &[Promoted::immediate(ok), packet, rest]).term()
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_decode_packet(ctx: *mut ProcCtx, ty: u64, bin: u64, opts: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
     let Some((bp, blen)) = bin_parts(bin) else {
         return raise_badarg(ctx);
     };
+    let Some(options) = PacketOptions::parse(opts) else {
+        return raise_badarg(ctx);
+    };
+    if let Some(f) = frame(ty, unsafe { std::slice::from_raw_parts(bp, blen) }) {
+        return dp_frame(ctx, ty, bin, blen, &options, f);
+    }
+    if small_int(ty) == Some(0) || ty == atom_intern(b"raw") {
+        return match blen {
+            0 => dp_more(ctx),
+            _ => dp_split(ctx, bin, 0..blen, blen),
+        };
+    }
+    if ty & TAG_MASK != TAG_ATOM {
+        return raise_badarg(ctx);
+    }
     let bytes: Vec<u8> = unsafe { std::slice::from_raw_parts(bp, blen) }.to_vec();
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, bin];
@@ -99,8 +326,17 @@ pub extern "C" fn mana_rt_decode_packet(ctx: *mut ProcCtx, ty: u64, bin: u64, _o
     let slot = &fr[2] as *const u64;
     let base = bytes.as_ptr();
     let r = match atom_bytes(ty) {
+        b"line" => dp_whole_line(ctx, bin, &bytes, &options),
         b"http_bin" => dp_http(ctx, slot, base, &bytes),
         b"httph_bin" => dp_httph(ctx, slot, base, &bytes),
+        b"http" => {
+            let r = dp_http(ctx, slot, base, &bytes);
+            packet_with_lists(ctx, r)
+        }
+        b"httph" => {
+            let r = dp_httph(ctx, slot, base, &bytes);
+            packet_with_lists(ctx, r)
+        }
         _ => {
             ctx.roots_head = saved;
             return raise_badarg(ctx);
@@ -182,21 +418,8 @@ pub(crate) fn dp_http(
     if line.starts_with(b"HTTP/") {
         return dp_response(ctx, bin_slot, base, line, full_line, rest);
     }
-    let mut parts = line.splitn(3, |&b| b == b' ');
-    let method = parts.next().unwrap_or(b"");
-    let Some(uri) = parts.next() else {
+    let Some((method, uri, ver)) = request_line(line) else {
         return dp_http_error(ctx, bin_slot, base, full_line, rest);
-    };
-    let version = parts.next();
-    if method.is_empty() || uri.is_empty() {
-        return dp_http_error(ctx, bin_slot, base, full_line, rest);
-    }
-    let ver = match version {
-        None => (0i64, 9i64),
-        Some(v) => match dp_version(v) {
-            Some(v) => v,
-            None => return dp_http_error(ctx, bin_slot, base, full_line, rest),
-        },
     };
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, NIL, NIL, NIL];
@@ -227,15 +450,67 @@ pub(crate) fn dp_http(
     dp_ok(ctx, req as u64, bin_slot, base, rest)
 }
 
-pub(crate) fn dp_version(v: &[u8]) -> Option<(i64, i64)> {
-    let v = v.strip_prefix(b"HTTP/")?;
-    let dot = v.iter().position(|&b| b == b'.')?;
-    let major = std::str::from_utf8(&v[..dot]).ok()?.parse::<i64>().ok()?;
-    let minor = std::str::from_utf8(&v[dot + 1..])
-        .ok()?
-        .parse::<i64>()
-        .ok()?;
-    Some((major, minor))
+fn is_blank(b: &u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+
+/// The bytes before the first one that `stop` accepts, and the others.
+fn split_before(bytes: &[u8], stop: impl Fn(&u8) -> bool) -> (&[u8], &[u8]) {
+    bytes.split_at(bytes.iter().position(stop).unwrap_or(bytes.len()))
+}
+
+fn skip_blanks(bytes: &[u8]) -> &[u8] {
+    split_before(bytes, |b| !is_blank(b)).1
+}
+
+/// Splits a method or a header name off. A server that accepts another byte in
+/// a header name can disagree with a proxy on where a request ends.
+fn split_token(bytes: &[u8]) -> (&[u8], &[u8]) {
+    split_before(bytes, |b| {
+        !b.is_ascii_graphic() || b"()<>@,;:\\\"/[]?={}".contains(b)
+    })
+}
+
+fn split_number(bytes: &[u8]) -> Option<(i64, &[u8])> {
+    let (digits, rest) = split_before(bytes, |b| !b.is_ascii_digit());
+    let number = std::str::from_utf8(digits).ok()?.parse::<u32>().ok()?;
+    Some((number as i64, rest))
+}
+
+fn split_version(line: &[u8]) -> Option<((i64, i64), &[u8])> {
+    let (major, rest) = split_number(line.strip_prefix(b"HTTP/")?)?;
+    let (minor, rest) = split_number(rest.strip_prefix(b".")?)?;
+    Some(((major, minor), rest))
+}
+
+/// The method, the URI, and the version.
+fn request_line(line: &[u8]) -> Option<(&[u8], &[u8], (i64, i64))> {
+    let (method, rest) = split_token(line);
+    if method.is_empty() || !rest.first().is_some_and(is_blank) {
+        return None;
+    }
+    let (uri, rest) = split_before(skip_blanks(rest), is_blank);
+    if uri.is_empty() {
+        return None;
+    }
+    let version = skip_blanks(rest);
+    if version.is_empty() {
+        return Some((method, uri, (0, 9)));
+    }
+    let (version, rest) = split_version(version)?;
+    skip_blanks(rest)
+        .is_empty()
+        .then_some((method, uri, version))
+}
+
+/// The version, the status, and the reason phrase.
+fn status_line(line: &[u8]) -> Option<((i64, i64), i64, &[u8])> {
+    let (version, rest) = split_version(line)?;
+    if !rest.first().is_some_and(is_blank) {
+        return None;
+    }
+    let (status, rest) = split_number(skip_blanks(rest))?;
+    (rest.is_empty() || is_blank(&rest[0])).then(|| (version, status, skip_blanks(rest)))
 }
 
 pub(crate) fn dp_response(
@@ -246,18 +521,9 @@ pub(crate) fn dp_response(
     full_line: &[u8],
     rest: &[u8],
 ) -> u64 {
-    let mut parts = line.splitn(3, |&b| b == b' ');
-    let ver = parts.next().unwrap_or(b"");
-    let Some(vt) = dp_version(ver) else {
+    let Some((vt, code, phrase)) = status_line(line) else {
         return dp_http_error(ctx, bin_slot, base, full_line, rest);
     };
-    let Some(status) = parts.next() else {
-        return dp_http_error(ctx, bin_slot, base, full_line, rest);
-    };
-    let Ok(code) = std::str::from_utf8(status).unwrap_or("x").parse::<i64>() else {
-        return dp_http_error(ctx, bin_slot, base, full_line, rest);
-    };
-    let phrase = parts.next().unwrap_or(b"");
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, NIL, NIL];
     fr[0] = saved;
@@ -300,7 +566,13 @@ pub(crate) fn dp_uri(ctx: &mut ProcCtx, uri: &[u8]) -> u64 {
             } else {
                 &after[path_at..]
             };
-            let (host, port) = match hostport.iter().position(|&b| b == b':') {
+            // The address of IPv6 has colons too.
+            let address = match hostport.first() {
+                Some(b'[') => hostport.iter().position(|&b| b == b']').unwrap_or(0),
+                _ => 0,
+            };
+            let colon = hostport[address..].iter().position(|&b| b == b':');
+            let (host, port) = match colon.map(|c| address + c) {
                 Some(c) => {
                     let p = std::str::from_utf8(&hostport[c + 1..])
                         .ok()
@@ -331,13 +603,17 @@ pub(crate) fn dp_uri(ctx: &mut ProcCtx, uri: &[u8]) -> u64 {
             return t as u64;
         }
     }
-    if let Some(pos) = uri.windows(3).position(|w| w == b"://") {
+    if uri.len() == 1 || uri.starts_with(b"/") {
+        let p = bytes_to_new_bin(ctx, uri);
+        return pair_term(ctx, b"abs_path", p);
+    }
+    if let Some(pos) = uri.iter().position(|&b| b == b':') {
         let saved = ctx.roots_head;
         let mut fr = [0u64, 2, NIL, NIL];
         fr[0] = saved;
         ctx.roots_head = fr.as_ptr() as u64;
         fr[2] = bytes_to_new_bin(ctx, &uri[..pos]);
-        fr[3] = bytes_to_new_bin(ctx, &uri[pos + 3..]);
+        fr[3] = bytes_to_new_bin(ctx, &uri[pos + 1..]);
         let t = alloc_nursery(ctx, 4);
         unsafe {
             *t = (3 << 8) | KIND_TUPLE;
@@ -347,10 +623,6 @@ pub(crate) fn dp_uri(ctx: &mut ProcCtx, uri: &[u8]) -> u64 {
         }
         ctx.roots_head = saved;
         return t as u64;
-    }
-    if uri.first() == Some(&b'/') {
-        let p = bytes_to_new_bin(ctx, uri);
-        return pair_term(ctx, b"abs_path", p);
     }
     bytes_to_new_bin(ctx, uri)
 }
@@ -379,15 +651,11 @@ pub(crate) fn dp_httph(
         return dp_more(ctx);
     }
     let full_line = &bytes[..rest_at];
-    let Some(colon) = line.iter().position(|&b| b == b':') else {
+    let (name, value) = split_token(line);
+    let Some(value) = value.strip_prefix(b":") else {
         return dp_http_error(ctx, bin_slot, base, full_line, &bytes[rest_at..]);
     };
-    let name = &line[..colon];
-    let mut value: Vec<u8> = line[colon + 1..]
-        .iter()
-        .copied()
-        .skip_while(|&b| b == b' ' || b == b'\t')
-        .collect();
+    let mut value = skip_blanks(value).to_vec();
     // obs-fold: a continuation line starts with SP or HT and extends the value
     // RAW. BEAM keeps the CRLF and the leading whitespace unchanged.
     while rest_at < bytes.len() && (bytes[rest_at] == b' ' || bytes[rest_at] == b'\t') {
