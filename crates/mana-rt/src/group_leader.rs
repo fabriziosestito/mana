@@ -23,7 +23,7 @@ fn start_server(ctx: &mut ProcCtx) -> usize {
         arity: 1,
         ..Origin::fun(None)
     };
-    let id = register_process(global, Process::new(home, coro, None, origin));
+    let id = register_process(global, Process::new(home, Some(coro), None, origin));
     ctx.run_q.push_back(id);
     id
 }

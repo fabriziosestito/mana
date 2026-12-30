@@ -90,6 +90,8 @@ An append to a binary, `<<Bin/binary, ...>>`, whose result has 256 bytes or more
 
 A process is a stackful coroutine from the `corosensei` crate. Schedulers are OS threads. `MANA_SCHEDULERS=N` sets their number, and the default is 1. A process belongs to one home scheduler for its whole life, and schedulers do not steal work. Only the home thread touches the coroutine and the saved state. Another scheduler can push a message, change the run state, or wake the thread.
 
+A process gets its stack when it first runs. A new mapping costs more than the rest of a spawn, so a scheduler keeps up to 256 stacks of dead processes for new ones. A free stack keeps the memory of its first 64 KB and gives the rest back to the system. A process that calls `erlang:hibernate/3` gives up its stack until a message arrives.
+
 A function that may collect decrements a reduction counter on entry and yields when the counter runs out. A yield is a GC point. A loop of tail calls could run forever, so the analysis counts every function on such a cycle as one that may collect. If nothing else in it collects, the function needs no root frame and saves its arguments only when it yields. Recursion outside tail position does not yield if it allocates nothing (`TODO(preempt)`).
 
 A mailbox has two parts. Senders push into a lock-free ingress queue. The receiver drains that queue into a private list that only the home thread reads. A send to a process on the same scheduler passes the pointer. A send to another scheduler first promotes the message to the old space, so no scheduler holds a pointer into the nursery of another one.
@@ -278,7 +280,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - `process_info` gives `undefined` for the current function. The `current_stacktrace` of a process is its initial call. It does not support `backtrace` and `garbage_collection_info`. It raises an error that names the item, and so do `statistics` and `system_info` for the items that have no meaning here.
 - `term_to_binary` does not support a local fun and raises an error that names it. `binary_to_term` accepts a reference of another program. Like an atom, such a reference is never freed.
 - An `--entry` build knows the applications of `elixir -e`, the project with its dependencies, and the common ones of OTP. The callback module of an application of OTP or Elixir never runs, and `Application.spec(App, :mod)` is `[]` for those that `elixir -e` does not start.
-- Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
+- Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70. A process that waits costs about 33 KB on macOS, and 2.5 KB on BEAM: one page of 16 KB for its stack, one for the page table of the stack, and 1 KB for the rest. A process that hibernates with `erlang:hibernate/3` costs 1 KB.
 - `max_heap_size` limits the live words of a process (see [Heap limits](#heap-limits)). BEAM also counts the garbage and the stack, so a process can grow further here before it ends. The report of `error_logger` goes to standard error.
 - `fun_info` cannot tell the name of a named fun of Erlang, such as `fun F() -> F() end`. It gives `undefined` for the name and the index and an empty environment, and the text of such a fun is `#Fun<mana>`.
 - `list_to_pid/1` raises `badarg` for a pid with a serial, because no pid has one here.

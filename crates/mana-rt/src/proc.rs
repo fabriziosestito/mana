@@ -73,7 +73,7 @@ fn spawn_process(ctx: &mut ProcCtx, closure: Promoted, mut origin: Origin, opts:
         global,
         Process::new(
             home,
-            make_coroutine(global, home, new_stack(STACK_BYTES)),
+            None, // The first run makes it.
             Some(closure),
             origin,
         ),

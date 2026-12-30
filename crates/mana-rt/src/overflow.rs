@@ -19,6 +19,10 @@ const SIGNAL_STACK_BYTES: usize = 128 * 1024;
 
 static PAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+pub(crate) fn page_bytes() -> usize {
+    PAGE_BYTES.load(Ordering::Relaxed)
+}
+
 thread_local! {
     // Const and without a destructor, so the signal handler can read it.
     static RUNNING: Cell<Running> = const { Cell::new(NOTHING) };
@@ -64,7 +68,7 @@ pub(crate) fn leave_stack() {
 extern "C" fn on_fault(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut libc::c_void) {
     let address = unsafe { (*info).si_addr() } as usize;
     let Running { guard, pid } = RUNNING.get();
-    let page = PAGE_BYTES.load(Ordering::Relaxed);
+    let page = page_bytes();
     if guard == 0 || !(guard..guard + page).contains(&address) {
         // The default action follows when this function returns.
         unsafe {

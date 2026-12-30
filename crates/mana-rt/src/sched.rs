@@ -45,6 +45,7 @@ pub(crate) type ProcCoro = Coroutine<(), (), u64, DefaultStack>;
 
 pub(crate) struct Process {
     pub(crate) home: usize,
+    /// None before the first run and while the process hibernates or runs.
     pub(crate) coro: Option<ProcCoro>,
     /// The lowest address of the stack, where its guard page starts.
     pub(crate) stack_guard: usize,
@@ -57,8 +58,8 @@ pub(crate) struct Process {
     pub(crate) cursor: usize,
     pub(crate) state: Mutex<PState>,
     pub(crate) pending_closure: Option<Promoted>,
-    /// The process hibernates: its stack is to be dropped, and
-    /// `pending_closure` runs when a message is there.
+    /// The process hibernates: it gives up its stack, and `pending_closure`
+    /// runs when a message is there.
     pub(crate) hibernating: bool,
     pub(crate) lstate: Mutex<LinkState>,
     pub(crate) pdict: Mutex<Vec<(u64, u64)>>,
@@ -122,14 +123,15 @@ impl Origin {
 impl Process {
     pub(crate) fn new(
         home: usize,
-        (coro, stack_guard): (ProcCoro, usize),
+        coro: Option<(ProcCoro, usize)>,
         pending_closure: Option<Promoted>,
         origin: Origin,
     ) -> Process {
+        let (coro, stack_guard) = coro.unzip();
         Process {
             home,
-            coro: Some(coro),
-            stack_guard,
+            coro,
+            stack_guard: stack_guard.unwrap_or(0),
             yielder: std::ptr::null(),
             saved_roots: 0,
             saved_exc_class: 0,
@@ -275,6 +277,7 @@ pub struct ProcCtx {
     /// `(address, is_cons)` of what `mana_rt_alloc_reason` has allocated since the
     /// last minor collection. No other old term can have young fields.
     pub(crate) fresh_reasons: Vec<(usize, bool)>,
+    pub(crate) free_stacks: FreeStacks,
     pub(crate) error_site: Option<ErrorSite>,
     /// The place of `heap_top` since when the allocations of the current
     /// process are not counted, or null if the process has no heap limit.
@@ -385,6 +388,7 @@ pub(crate) fn new_sched_ctx(global: &'static Global, sched_id: usize) -> *mut Pr
         homed: Vec::new(),
         retired: VecDeque::new(),
         fresh_reasons: Vec::new(),
+        free_stacks: FreeStacks::default(),
         error_site: None,
         watched_from: std::ptr::null_mut(),
     }));
@@ -472,10 +476,6 @@ fn reclaim_processes(ctx: &mut ProcCtx) {
     }
 }
 
-pub(crate) fn new_stack(bytes: usize) -> DefaultStack {
-    DefaultStack::new(bytes).expect("stack allocation failed")
-}
-
 /// Returns a coroutine and the lowest address of its stack.
 fn coroutine_with_stack(
     stack: DefaultStack,
@@ -485,18 +485,12 @@ fn coroutine_with_stack(
     (Coroutine::with_stack(stack, body), guard)
 }
 
-pub(crate) fn make_coroutine(
-    global: &'static Global,
-    home: usize,
-    stack: DefaultStack,
-) -> (ProcCoro, usize) {
+/// A coroutine that runs the `pending_closure` of a process.
+fn make_coroutine(global: &'static Global, home: usize, stack: DefaultStack) -> (ProcCoro, usize) {
     coroutine_with_stack(stack, move |yielder, _| {
         let ctx = global.scheds[home].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
         let ctx_ref = unsafe { &mut *ctx };
         cur_proc(ctx_ref).yielder = yielder as *const _;
-        if std::mem::take(&mut cur_proc(ctx_ref).hibernating) {
-            wait_for_message(ctx_ref);
-        }
         let p = cur_proc(ctx_ref);
         let cl = p.pending_closure.take().expect("spawned process").term();
         let header = unsafe { *((cl & !TAG_MASK) as *const u64) };
@@ -540,7 +534,7 @@ pub extern "C" fn mana_rt_run(ctx: *mut ProcCtx, entry: extern "C" fn(*mut ProcC
             let v = entry(ctx);
             finish_entry(ctx_ref, v)
         });
-        let pid = register_process(global, Process::new(0, coro, None, Origin::fun(None)));
+        let pid = register_process(global, Process::new(0, Some(coro), None, Origin::fun(None)));
         debug_assert_eq!(pid, 0);
         unsafe { (*ctx).run_q.push_back(0) };
     }
@@ -610,6 +604,9 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
             }
             *st = PState::Running;
         }
+        if p.hibernating && !end_hibernation(ctx, pid, p) {
+            continue;
+        }
         ctx.roots_head = p.saved_roots;
         ctx.exc_class = p.saved_exc_class;
         ctx.exc_reason = p.saved_exc_reason;
@@ -618,7 +615,11 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
         ctx.current = pid;
         ctx.current_cell = (cell as *const ProcessCell) as usize;
 
-        let mut coro = p.coro.take().unwrap();
+        let mut coro = p.coro.take().unwrap_or_else(|| {
+            let (coro, guard) = make_coroutine(global, p.home, ctx.free_stacks.take());
+            p.stack_guard = guard;
+            coro
+        });
         counters.running.store(true, Ordering::Relaxed);
         enter_stack(p.stack_guard, pid);
         watch_heap(ctx);
@@ -636,10 +637,11 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                 if p.hibernating {
                     // As in `process_death`, without an unwind.
                     unsafe { coro.force_reset() };
-                    (coro, p.stack_guard) = make_coroutine(global, p.home, coro.into_stack());
+                    ctx.free_stacks.give(coro);
                     ctx.roots_head = 0;
+                } else {
+                    p.coro = Some(coro);
                 }
-                p.coro = Some(coro);
                 p.saved_roots = ctx.roots_head;
                 p.saved_exc_class = ctx.exc_class;
                 p.saved_exc_reason = ctx.exc_reason;
@@ -666,6 +668,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                 }
             }
             CoroutineResult::Return(v) => {
+                ctx.free_stacks.give(coro);
                 let reason = if v == EXC_SENTINEL {
                     // BEAM logs an exit only for a process of proc_lib.
                     let quiet = ctx.exc_class == atom_intern(b"exit")

@@ -75,7 +75,8 @@
 //!   helpers.
 //! * `sched.rs` holds `ProcCtx`, processes, and schedulers. `gc.rs` holds
 //!   minor and major collection and the always-on heap checks.
-//!   `heap_limit.rs` holds the flag `max_heap_size`. `overflow.rs` reports the overflow of a process stack.
+//!   `heap_limit.rs` holds the flag `max_heap_size`. `stacks.rs` keeps the stacks of dead processes
+//!   for new ones, and `overflow.rs` reports the overflow of a stack.
 //!   `gc_verify.rs` holds the `MANA_GC_VERIFY` heap walk. `promoted.rs`
 //!   holds promotion and the types of the terms that can leave a scheduler.
 //!   `blocks.rs` holds the terms that belong to a table and not to a process.
@@ -162,6 +163,7 @@ mod segment;
 mod signals;
 mod sockaddr;
 mod stacktrace;
+mod stacks;
 mod stats;
 mod system;
 mod tcp;
@@ -204,6 +206,7 @@ pub(crate) use signals::*;
 pub(crate) use sockaddr::*;
 pub(crate) use stacktrace::*;
 pub(crate) use stats::*;
+pub(crate) use stacks::*;
 pub(crate) use system::*;
 pub(crate) use tcp::*;
 pub(crate) use term::*;

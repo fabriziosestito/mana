@@ -155,9 +155,10 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         map.retain(|_, &mut p| p != pid);
     }
     if let Some(mut coro) = p.coro.take() {
-        // Frees the stack of a killed process. An unwind would cross the
-        // compiled frames.
+        // The process was killed. An unwind would cross the compiled frames.
         unsafe { coro.force_reset() };
+        p.saved_roots = 0;
+        ctx.free_stacks.give(coro);
     }
     ets_owner_died(ctx, pid);
     if p.fixes_tables.load(Ordering::Acquire) {
@@ -842,13 +843,29 @@ pub(crate) fn wait_for_message(ctx: &mut ProcCtx) {
     }
 }
 
+/// Whether a hibernating process has a message. If not, the scheduler parks it,
+/// because the process has no stack to wait on.
+pub(crate) fn end_hibernation(ctx: &mut ProcCtx, pid: usize, p: &mut Process) -> bool {
+    drain_ingress(p);
+    if !p.private.is_empty() {
+        p.hibernating = false;
+        return true;
+    }
+    *p.state.lock() = PState::Waiting(None);
+    // As in `park`: an event before the change of the state woke nothing.
+    if !p.ingress.is_empty() || p.lstate.lock().pending_kill.is_some() {
+        wake(ctx, pid, p);
+    }
+    false
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_hibernate0(ctx: *mut ProcCtx) -> u64 {
     wait_for_message(unsafe { &mut *ctx });
     known().ok
 }
 
-/// Returns only to raise. The scheduler drops the stack, with its handlers, and
+/// Returns only to raise. The scheduler takes the stack, with its handlers, and
 /// `m:f` becomes the first call of the process.
 #[no_mangle]
 pub extern "C" fn mana_rt_hibernate(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
