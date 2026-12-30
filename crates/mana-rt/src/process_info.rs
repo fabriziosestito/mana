@@ -344,6 +344,9 @@ fn check_item(item: u64) -> Option<&'static [u8]> {
 /// Appends the pair of each item to the root frame. Returns false if the
 /// process is dead. `items` is the index of the rooted list of items.
 fn push_pairs(roots: &mut Roots, pid: usize, items: usize) -> bool {
+    if !outlives_signals(roots.ctx, pid) {
+        return false;
+    }
     let names = list_items(roots.get(items)).unwrap_or_default();
     let wants = |name: &[u8]| {
         names
@@ -474,11 +477,7 @@ fn pid_list(ctx: &mut ProcCtx, ids: impl DoubleEndedIterator<Item = usize>) -> u
 #[no_mangle]
 pub extern "C" fn mana_rt_processes(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let ids: Vec<usize> = {
-        let procs = ctx.global.procs.read();
-        let live = procs.iter().enumerate().filter(|(_, p)| p.is_some());
-        live.map(|(id, _)| id).collect()
-    };
+    let ids = open_processes(ctx.global);
     pid_list(ctx, ids.into_iter())
 }
 

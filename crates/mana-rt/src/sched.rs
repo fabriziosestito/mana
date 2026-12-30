@@ -63,6 +63,9 @@ pub(crate) struct Process {
     pub(crate) lstate: Mutex<LinkState>,
     pub(crate) pdict: Mutex<Vec<(u64, u64)>>,
     pub(crate) dirty: std::sync::atomic::AtomicBool,
+    /// Set by `process_death` before it releases what the process owns. See
+    /// `is_open`.
+    pub(crate) closing: AtomicBool,
     /// The current receive has clauses and reads the mailbox.
     pub(crate) recv_scanning: bool,
     pub(crate) recv_deadline: Option<Instant>,
@@ -136,6 +139,7 @@ impl Process {
             lstate: Mutex::new(LinkState::default()),
             pdict: Mutex::new(Vec::new()),
             dirty: AtomicBool::new(true),
+            closing: AtomicBool::new(false),
             recv_scanning: false,
             recv_deadline: None,
             has_aliases: false,
@@ -157,6 +161,8 @@ pub(crate) struct Watcher {
     pub(crate) name: Option<u64>,
     /// The first element of the message.
     pub(crate) tag: Block,
+    /// The monitor came after the exit signal, so the reason is `noproc`.
+    pub(crate) late: bool,
 }
 
 pub(crate) struct Monitoring {
@@ -169,12 +175,16 @@ pub(crate) struct Monitoring {
 #[derive(Default)]
 pub(crate) struct LinkState {
     pub(crate) links: Vec<usize>,
+    /// The links that came after the exit signal. Their reason is `noproc`.
+    pub(crate) late_links: Vec<usize>,
     pub(crate) monitors_on_me: Vec<Watcher>,
     pub(crate) monitoring: Vec<Monitoring>,
     pub(crate) trap_exit: bool,
     pub(crate) pending_kill: Option<Promoted>,
     /// `process_death` took the links and monitors. A later one gets `noproc`.
     pub(crate) dead: bool,
+    /// The processes to wake when the process is out of the table.
+    pub(crate) end_waiters: Vec<usize>,
 }
 
 pub(crate) struct ProcessCell(pub(crate) UnsafeCell<Process>);
@@ -271,6 +281,23 @@ const _: () = {
 
 pub(crate) fn proc_ref(g: &Global, pid: usize) -> Option<&'static ProcessCell> {
     g.procs.read().get(pid).copied().flatten()
+}
+
+/// Whether the process can still get a name, a table, or another resource. Ask
+/// under the lock of the resource, or after the resource has its new owner:
+/// `process_death` closes the process before it looks for the resources.
+pub(crate) fn is_open(g: &Global, pid: usize) -> bool {
+    proc_ref(g, pid).is_some_and(|cell| !unsafe { &*cell.0.get() }.closing.load(Ordering::SeqCst))
+}
+
+/// The processes that have not begun to exit.
+pub(crate) fn open_processes(g: &Global) -> Vec<usize> {
+    let procs = g.procs.read();
+    let open = |p: &Option<&ProcessCell>| {
+        p.is_some_and(|cell| !unsafe { &*cell.0.get() }.closing.load(Ordering::SeqCst))
+    };
+    let open = procs.iter().enumerate().filter(|(_, p)| open(p));
+    open.map(|(id, _)| id).collect()
 }
 
 #[allow(clippy::mut_from_ref)]

@@ -281,7 +281,7 @@ fn erlang_never_gc(name: &str, arity: usize) -> bool {
             | ("link" | "unlink", 1)
             | ("monitor" | "exit" | "process_flag" | "register", 2)
             | ("demonitor", 1 | 2)
-            | ("whereis" | "unregister" | "is_process_alive", 1)
+            | ("whereis" | "unregister", 1)
             | ("put", 2)
             | ("get" | "erase", 1)
             | ("send_after", 3 | 4)

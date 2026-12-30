@@ -113,23 +113,44 @@ pub(crate) fn port_exit_signal(ctx: &mut ProcCtx, port: Promoted, target: usize,
     wake(ctx, target, p);
 }
 
+/// Waits for the end of a process that an earlier signal ends, and returns
+/// whether the process lives on. BEAM keeps the order of the signals between two
+/// processes, so a question that follows an exit signal finds no process. The
+/// call can suspend the current process.
+pub(crate) fn outlives_signals(ctx: &mut ProcCtx, pid: usize) -> bool {
+    let (g, me) = (ctx.global, ctx.current);
+    loop {
+        let Some(cell) = proc_ref(g, pid) else {
+            return false;
+        };
+        let p = unsafe { proc_mut(cell) };
+        {
+            let mut ls = p.lstate.lock();
+            let ends = ls.dead || ls.pending_kill.is_some() || p.closing.load(Ordering::SeqCst);
+            if !ends {
+                return true;
+            }
+            if !ls.end_waiters.contains(&me) {
+                ls.end_waiters.push(me);
+            }
+        }
+        drain_ingress(cur_proc(ctx));
+        park(ctx, None, || proc_ref(g, pid).is_some());
+    }
+}
+
+/// Ends a process of this scheduler. Its names and resources are gone before
+/// another process can learn of the end from a message or an answer.
 pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     let g = ctx.global;
     let Some(cell) = proc_ref(g, pid) else {
         return;
     };
+    let p = unsafe { proc_mut(cell) };
+    p.closing.store(true, Ordering::SeqCst);
     if let Some(map) = NAME_REGISTRY.lock().unwrap().as_mut() {
         map.retain(|_, &mut p| p != pid);
     }
-    let p = unsafe { proc_mut(cell) };
-    let ls = {
-        let dead = LinkState {
-            dead: true,
-            ..LinkState::default()
-        };
-        std::mem::replace(&mut *p.lstate.lock(), dead)
-    };
-    retire_process(ctx, pid);
     if let Some(mut coro) = p.coro.take() {
         // Frees the stack of a killed process. An unwind would cross the
         // compiled frames.
@@ -148,11 +169,20 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     if p.has_ports.load(Ordering::Acquire) {
         port_owner_died(ctx, pid, reason);
     }
+    let ls = {
+        let dead = LinkState {
+            dead: true,
+            ..LinkState::default()
+        };
+        std::mem::replace(&mut *p.lstate.lock(), dead)
+    };
+    let noproc = Promoted::immediate(known().noproc);
     for Watcher {
         ref_id,
         pid: watcher,
         name,
         tag,
+        late,
     } in ls.monitors_on_me
     {
         let Some(cell) = proc_ref(g, watcher) else {
@@ -161,6 +191,7 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         let w = unsafe { proc_mut(cell) };
         let ref_term = (ref_id << 4) | REF_TAG4;
         let object = monitored_object(ctx, pid, name);
+        let reason = if late { noproc } else { reason };
         let msg = down_message(ctx, &tag, ref_term, object, reason);
         end_monitor_alias(ref_term);
         {
@@ -177,11 +208,22 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
     for linked in ls.links {
         exit_signal(ctx, pid, linked, reason, ExitVia::Link);
     }
+    for linked in ls.late_links {
+        exit_signal(ctx, pid, linked, noproc, ExitVia::Link);
+    }
     if p.has_aliases {
         ALIASES.lock().unwrap().retain(|_, alias| alias.pid != pid);
     }
     for Monitoring { ref_id, pid, .. } in ls.monitoring {
         forget_watcher(g, pid, ref_id);
+    }
+    retire_process(ctx, pid);
+    let mut waiters = ls.end_waiters;
+    waiters.append(&mut p.lstate.lock().end_waiters);
+    for waiter in waiters {
+        if let Some(cell) = proc_ref(g, waiter) {
+            wake(ctx, waiter, unsafe { &*cell.0.get() });
+        }
     }
 }
 
@@ -221,9 +263,17 @@ pub extern "C" fn mana_rt_link(ctx: *mut ProcCtx, pid: u64) -> u64 {
         mine.links.push(id);
     }
     let linked = proc_ref(ctx.global, id).is_some_and(|cell| {
-        let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
-        if !ls.dead && !ls.links.contains(&me) {
-            ls.links.push(me);
+        let p = unsafe { proc_mut(cell) };
+        let mut ls = p.lstate.lock();
+        let late = ls.pending_kill.is_some() || p.closing.load(Ordering::SeqCst);
+        let known = ls.links.contains(&me) || ls.late_links.contains(&me);
+        if !ls.dead && !known {
+            let links = if late {
+                &mut ls.late_links
+            } else {
+                &mut ls.links
+            };
+            links.push(me);
         }
         !ls.dead
     });
@@ -252,11 +302,9 @@ pub extern "C" fn mana_rt_unlink(ctx: *mut ProcCtx, pid: u64) -> u64 {
     };
     let me = ctx.current;
     if let Some(cell) = proc_ref(ctx.global, id) {
-        unsafe { proc_mut(cell) }
-            .lstate
-            .lock()
-            .links
-            .retain(|&x| x != me);
+        let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
+        ls.links.retain(|&x| x != me);
+        ls.late_links.retain(|&x| x != me);
     }
     if let Some(cell) = proc_ref(ctx.global, me) {
         unsafe { proc_mut(cell) }
@@ -336,13 +384,16 @@ pub(crate) fn monitor_process(
             name,
         });
         if let Some(cell) = proc_ref(ctx.global, id) {
-            let mut ls = unsafe { proc_mut(cell) }.lstate.lock();
+            let p = unsafe { proc_mut(cell) };
+            let mut ls = p.lstate.lock();
             if !ls.dead {
+                let late = ls.pending_kill.is_some() || p.closing.load(Ordering::SeqCst);
                 ls.monitors_on_me.extend(tag.take().map(|tag| Watcher {
                     ref_id,
                     pid: me,
                     name,
                     tag,
+                    late,
                 }));
             }
         }

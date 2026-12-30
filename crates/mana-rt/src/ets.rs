@@ -586,12 +586,12 @@ pub extern "C" fn mana_rt_ets_drop(ctx: *mut ProcCtx, tab: u64) -> u64 {
 pub extern "C" fn mana_rt_ets_give_away(ctx: *mut ProcCtx, tab: u64, pid: u64, data: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let (me, global) = (ctx.current, ctx.global);
-    // A process that is alive under the lock has yet to run ets_owner_died.
+    // A process that is open under the lock has yet to run ets_owner_died.
     let given = {
         let mut tables = TABLES.write();
         let id = tables.id(tab);
         let table = tables.by_id.get_mut(&id).filter(|t| t.owner == Some(me));
-        let to = pid_id(pid).filter(|&to| to != me && proc_ref(global, to).is_some());
+        let to = pid_id(pid).filter(|&to| to != me && is_open(global, to));
         table.zip(to).map(|(table, to)| {
             table.owner = Some(to);
             (table.handle(), to)
@@ -612,7 +612,7 @@ fn send_transfer(ctx: &mut ProcCtx, to: usize, handle: u64, from: usize, data: P
 }
 
 /// Gives the tables of a dead process to their heirs, or deletes them. `pid`
-/// must be out of the process table, so that no table can still be given to it.
+/// must be closing, so that no table can still be given to it.
 pub(crate) fn ets_owner_died(ctx: &mut ProcCtx, pid: usize) {
     let is_owner = |t: &Table| t.owner == Some(pid);
     if !TABLES.read().by_id.values().any(is_owner) {
@@ -628,7 +628,7 @@ pub(crate) fn ets_owner_died(ctx: &mut ProcCtx, pid: usize) {
                 return true;
             }
             let heir = table.heir.as_ref();
-            let Some(heir) = heir.filter(|h| proc_ref(global, h.pid).is_some()) else {
+            let Some(heir) = heir.filter(|h| is_open(global, h.pid)) else {
                 ids.remove(&table.handle());
                 return false;
             };

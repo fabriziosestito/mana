@@ -277,12 +277,9 @@ pub extern "C" fn mana_rt_register(ctx: *mut ProcCtx, name: u64, pid: u64) -> u6
         return raise_badarg(ctx);
     }
     let id = (pid >> 4) as usize;
-    if proc_ref(ctx.global, id).is_none() {
-        return raise_badarg(ctx);
-    }
     let mut guard = NAME_REGISTRY.lock().unwrap();
     let map = guard.get_or_insert_with(Default::default);
-    if map.contains_key(&name) || map.values().any(|&p| p == id) {
+    if !is_open(ctx.global, id) || map.contains_key(&name) || map.values().any(|&p| p == id) {
         return raise_badarg(ctx);
     }
     map.insert(name, id);

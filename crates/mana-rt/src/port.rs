@@ -780,12 +780,16 @@ fn connect(ctx: &mut ProcCtx, port: u64, pid: usize) -> bool {
     let p = unsafe { &*cell.0.get() };
     p.has_ports.store(true, Ordering::Release);
     with_port(port, |port| {
-        port.owner = pid;
-        if !port.links.contains(&pid) {
-            port.links.push(pid);
+        let open = is_open(ctx.global, pid);
+        if open {
+            port.owner = pid;
+            if !port.links.contains(&pid) {
+                port.links.push(pid);
+            }
         }
+        open
     })
-    .is_some()
+    .unwrap_or(false)
 }
 
 #[no_mangle]

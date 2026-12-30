@@ -594,7 +594,8 @@ pub extern "C" fn mana_rt_is_process_alive(ctx: *mut ProcCtx, pid: u64) -> u64 {
     if pid & 0xF != PID_TAG4 {
         return raise_badarg(ctx);
     }
-    if proc_ref(ctx.global, (pid >> 4) as usize).is_some() {
+    let id = (pid >> 4) as usize;
+    if id == ctx.current || outlives_signals(ctx, id) {
         known().true_a
     } else {
         known().false_a

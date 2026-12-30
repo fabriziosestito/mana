@@ -229,10 +229,7 @@ pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
         b"multi_scheduling" if schedulers > 1 => atom(b"enabled"),
         b"multi_scheduling" => atom(b"disabled"),
         b"multi_scheduling_blockers" | b"normal_multi_scheduling_blockers" => nil,
-        b"process_count" => {
-            let procs = ctx.global.procs.read();
-            int(procs.iter().filter(|p| p.is_some()).count() as u64)
-        }
+        b"process_count" => int(open_processes(ctx.global).len() as u64),
         b"atom_count" => int(interned_atom_count()),
         b"port_count" => int(port_count() as u64),
         b"ets_count" => int(table_count() as u64),

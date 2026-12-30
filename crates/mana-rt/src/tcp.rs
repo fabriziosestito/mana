@@ -874,7 +874,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             if let Some(entry) = SOCKETS.lock().unwrap().get_mut(idx) {
                 entry.owner = pid;
             }
-            if proc_ref(ctx.global, pid).is_none() {
+            if !is_open(ctx.global, pid) {
                 close_socket(ctx, idx); // It died before it was the owner.
             }
             atom_intern(b"ok")
