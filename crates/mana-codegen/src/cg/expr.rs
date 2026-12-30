@@ -468,9 +468,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = self.call_apply3(&rooted)?;
                 self.check_exc(f, v)
             }
-            // `bind_try_evars` built it.
             Expr::PrimOp { name, args } if name == "build_stacktrace" && args.len() == 1 => {
-                self.compile_value(f, &args[0], scope)
+                let caught = self.compile_value(f, &args[0], scope)?;
+                self.call_runtime(f, "mana_rt_caught_stacktrace", &[caught])
             }
             // The writable-binary accumulator seed for <<acc/binary, ...>>
             // append loops (for example Base.decode64). The argument is only a

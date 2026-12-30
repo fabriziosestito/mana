@@ -69,20 +69,50 @@ pub(crate) fn note_undef(ctx: &mut ProcCtx, module: u64, function: u64, args: u6
     });
 }
 
-/// The stacktrace of the pending exception, when a handler starts that uses it.
-/// Later, a collection or another exception can drop the site. Must not collect.
+/// What a handler that uses the stacktrace gets in its third variable: a list of
+/// the class and the frames. Later, a collection or another exception can drop the
+/// site. Must not collect.
 #[no_mangle]
 pub extern "C" fn mana_rt_catch(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    let mut caught = vec![Promoted::immediate(ctx.exc_class)];
+    caught.extend(pending_frame(ctx));
+    shared_list(ctx, &caught).term()
+}
+
+/// The class in the third variable of a handler. The variable is the class itself
+/// if the handler does not use the stacktrace.
+#[no_mangle]
+pub extern "C" fn mana_rt_caught_class(_: *mut ProcCtx, caught: u64) -> u64 {
+    match caught & TAG_MASK {
+        TAG_CONS => unsafe { *((caught & !TAG_MASK) as *const u64) },
+        _ => caught,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_caught_stacktrace(_: *mut ProcCtx, caught: u64) -> u64 {
+    match caught & TAG_MASK {
+        TAG_CONS => unsafe { *((caught & !TAG_MASK) as *const u64).add(1) },
+        _ => NIL,
+    }
+}
+
+/// The stacktrace of the pending exception. Must not collect.
+pub(crate) fn pending_stacktrace(ctx: &mut ProcCtx) -> Promoted {
+    let frames: Vec<Promoted> = pending_frame(ctx).into_iter().collect();
+    shared_list(ctx, &frames)
+}
+
+fn pending_frame(ctx: &mut ProcCtx) -> Option<Promoted> {
     let Some(site) = ctx.error_site.filter(|s| s.reason == ctx.exc_reason) else {
         // For these two, Elixir takes the first frame for the function.
         if ctx.exc_reason == known().undef || ctx.exc_reason == atom_intern(b"function_clause") {
-            return NIL;
+            return None;
         }
         let [module, function, arity] = initial_call(cur_proc(ctx));
         let frame = [module, function, arity, Promoted::immediate(NIL)];
-        let frame = shared_tuple(ctx, &frame);
-        return shared_list(ctx, &[frame]).term();
+        return Some(shared_tuple(ctx, &frame));
     };
     let args = match site.args {
         SiteArgs::Term(args) => promote_term(ctx, args),
@@ -93,6 +123,5 @@ pub extern "C" fn mana_rt_catch(ctx: *mut ProcCtx) -> u64 {
     };
     let atom = Promoted::immediate;
     let frame = [atom(site.module), atom(site.function), args, atom(NIL)];
-    let frame = shared_tuple(ctx, &frame);
-    shared_list(ctx, &[frame]).term()
+    Some(shared_tuple(ctx, &frame))
 }

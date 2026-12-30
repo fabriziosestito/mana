@@ -84,7 +84,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(ret)
     }
 
-    /// The third variable holds the stacktrace only if `handler` uses it.
+    /// The third variable holds what `raise` needs, the class. If `handler` uses
+    /// the stacktrace, it holds the list of the class and the stacktrace.
     pub(crate) fn bind_try_evars(
         &self,
         scope: &mut Scope<'ctx>,
@@ -100,18 +101,18 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bind_var(scope, &evars[1], reason)
             }
             3 => {
-                let mut stacktrace = class;
+                let mut caught = class;
                 if builds_stacktrace(handler) {
                     let callee = self.rt_fn("mana_rt_catch", || self.c_fn_type(0));
                     let call = self
                         .builder
-                        .build_call(callee, &[self.ctx_val().into()], "stacktrace")
+                        .build_call(callee, &[self.ctx_val().into()], "caught")
                         .map_err(be)?;
-                    stacktrace = call_result(call)?.into_int_value();
+                    caught = call_result(call)?.into_int_value();
                 }
                 self.bind_var(scope, &evars[0], class)?;
                 self.bind_var(scope, &evars[1], reason)?;
-                self.bind_var(scope, &evars[2], stacktrace)
+                self.bind_var(scope, &evars[2], caught)
             }
             n => Err(format!("try with {} catch variables is not supported", n)),
         }
@@ -157,15 +158,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
-    /// The class is an atom, so a collection in the reason does not move it.
-    /// TODO(stacktraces): the slot does not hold a real stacktrace.
+    /// The first argument of `raise` is the third variable of the handler, and that
+    /// of `raw_raise` is the class. The class is an atom, so a collection in the
+    /// reason does not move it.
     fn raise_args(
         &self,
         f: FunctionValue<'ctx>,
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<(IntValue<'ctx>, IntValue<'ctx>)> {
-        let class = self.compile_value(f, &args[0], scope)?;
+        let caught = self.compile_value(f, &args[0], scope)?;
+        let class = self.call_runtime(f, "mana_rt_caught_class", &[caught])?;
         let reason = self.compile_value(f, &args[1], scope)?;
         Ok((class, reason))
     }

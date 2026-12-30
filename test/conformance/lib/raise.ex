@@ -47,6 +47,56 @@ defmodule Conf.Raise do
     show(:throw, fn -> throw({:ball, name}) end)
     show(:error, fn -> :erlang.error({:badmatch, name}) end)
     in_a_process(name)
+    unmatched(name)
+  end
+
+  # The handlers use the stacktrace and have no clause for these.
+  defp unmatched(name) do
+    for raise <- [
+          fn -> throw({:ball, name}) end,
+          fn -> exit({:bad, name}) end,
+          fn -> :erlang.error({:odd, name}) end,
+          fn -> raise ArgumentError, name end
+        ],
+        handler <- [&rescue_key/1, &catch_one/1, &with_after/1] do
+      IO.inspect(
+        try do
+          handler.(raise)
+        rescue
+          e in ArgumentError -> e.message
+        catch
+          kind, value -> {kind, value}
+        end
+      )
+
+      {pid, monitor} = spawn_monitor(fn -> handler.(raise) end)
+
+      receive do
+        {:DOWN, ^monitor, _, ^pid, {reason, [_ | _]}} -> IO.inspect({:with_stacktrace, reason})
+        {:DOWN, ^monitor, _, ^pid, reason} -> IO.inspect(reason)
+      end
+    end
+  end
+
+  defp rescue_key(fun) do
+    fun.()
+  rescue
+    e in KeyError -> {e.key, is_list(__STACKTRACE__)}
+  end
+
+  defp catch_one(fun) do
+    fun.()
+  catch
+    :throw, :one -> __STACKTRACE__
+    :exit, {:one, _} -> __STACKTRACE__
+  end
+
+  defp with_after(fun) do
+    fun.()
+  catch
+    :throw, :one -> __STACKTRACE__
+  after
+    IO.puts("after")
   end
 
   defp literal(_, _), do: raise("literal")
