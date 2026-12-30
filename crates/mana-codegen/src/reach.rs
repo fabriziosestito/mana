@@ -40,6 +40,9 @@ pub(crate) enum Edge {
     Local(FunName),
     Remote(String, FunName),
     RemoteAnyArity(String, String),
+    /// A function of the module that only the run knows, with its arity if the call
+    /// shows it.
+    AnyFunction(String, Option<usize>),
     /// The compiled function behind a native one of the same name.
     Compiled(String, FunName),
     /// A function of the generated module, if the build has it.
@@ -189,6 +192,9 @@ fn reach(
     let project_set: HashSet<&str> = project_modules.iter().map(|s| s.as_str()).collect();
     let names_module =
         |a: &str| a.starts_with("Elixir.") || (project_set.contains(a) && !is_native_module(a));
+    // The atoms of the project modules that make a call with an unknown name. Such an
+    // atom can also name a module of OTP.
+    let mut project_dyn: BTreeSet<String> = BTreeSet::new();
     let all_applications = |prefix: &str| -> Vec<(String, FunName)> {
         let generated = mod_by_name.get(APPLICATIONS).into_iter();
         generated
@@ -278,12 +284,14 @@ fn reach(
                     if mentioned.insert(a.clone()) {
                         new_mentioned.push(a.clone());
                     }
+                } else if names_module(a) {
+                    missing_dyn.insert(a.clone());
+                }
+                if in_project || module_names.contains(a.as_str()) {
                     module_atoms
                         .entry(module.clone())
                         .or_default()
                         .insert(a.clone());
-                } else if names_module(a) {
-                    missing_dyn.insert(a.clone());
                 }
             }
             for (pm, pf) in &fun.arg_pairs {
@@ -325,7 +333,9 @@ fn reach(
             if dyn_modules.contains(&module) {
                 if let Some(atoms) = module_atoms.get(&module) {
                     for a in atoms {
-                        if mentioned_dyn.insert(a.clone()) {
+                        let of_project =
+                            in_project && !is_native_module(a) && project_dyn.insert(a.clone());
+                        if mentioned_dyn.insert(a.clone()) || of_project {
                             new_dyn.push(a.clone());
                         }
                     }
@@ -338,6 +348,7 @@ fn reach(
             {
                 for a in std::mem::take(&mut new_mentioned) {
                     let full = (mentioned_dyn.contains(&a) && names_module(&a))
+                        || project_dyn.contains(&a)
                         || seed_set.contains(a.as_str());
                     let m = mod_by_name[a.as_str()];
                     for ex in &m.exports {
@@ -358,7 +369,8 @@ fn reach(
                     }
                 }
                 for a in std::mem::take(&mut new_dyn) {
-                    if !(names_module(&a) && mentioned.contains(&a)) {
+                    let named = names_module(&a) || project_dyn.contains(&a);
+                    if !(named && mentioned.contains(&a)) {
                         continue;
                     }
                     let m = mod_by_name[a.as_str()];
@@ -442,6 +454,23 @@ fn reach(
                     );
                     if !passes_on && (prefix != "env " || project_set.contains(module.as_str())) {
                         work.extend(all_applications(&prefix));
+                    }
+                    continue;
+                }
+                Edge::AnyFunction(m, arity) => {
+                    if is_native_module(&m) || silent && m == LOGGER {
+                        continue;
+                    }
+                    if let Some(target) = mod_by_name.get(m.as_str()) {
+                        let exports = target.exports.iter().filter(|ex| {
+                            ex.name != "module_info"
+                                && arity.is_none_or(|arity| arity == ex.arity)
+                                && !is_bif(&m, &ex.name, ex.arity)
+                                && defs.contains_key(&(m.as_str(), *ex))
+                        });
+                        work.extend(exports.map(|ex| (m.clone(), ex.clone())));
+                    } else if !is_bif_module(&m) || is_partial_module(&m) {
+                        missing_dyn.insert(m);
                     }
                     continue;
                 }
@@ -574,6 +603,11 @@ fn reach(
             for a in &project_atoms {
                 if !module_names.contains(a) && !a.contains(['\t', '\n']) {
                     report += &format!("atom\t{}\n", a);
+                }
+            }
+            for a in &project_dyn {
+                if !module_names.contains(a.as_str()) && !a.contains(['\t', '\n']) {
+                    report += &format!("module\t{}\n", a);
                 }
             }
             let calls: BTreeSet<&(String, usize)> = dyn_pairs.iter().collect();
@@ -1013,6 +1047,13 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
                     .filter(|e| !(standard && matches!(e, Edge::Compiled(..)))),
             );
             out.push(Edge::Remote(module.clone(), fun));
+            // Each element is a call of the function with its name in the callback module.
+            if module == "xmerl" && name.starts_with("export") {
+                let mut atoms = BTreeSet::new();
+                args.iter().for_each(|a| collect_atoms(a, &mut atoms));
+                atoms.retain(|a| a.starts_with("xmerl_"));
+                out.extend(atoms.into_iter().map(|a| Edge::AnyFunction(a, None)));
+            }
             if let Some(prefix) = application_use(module, name) {
                 // `application:get_env(Key)` reads that of the calling process.
                 let own =
@@ -1043,6 +1084,8 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
                         )),
                         _ => out.push(Edge::RemoteAnyArity(m.clone(), fa.clone())),
                     }
+                } else if let Expr::Lit(Literal::Atom(m)) = m {
+                    out.push(Edge::AnyFunction(m.clone(), static_list_len(alist)));
                 }
             }
             args.iter()
@@ -1056,6 +1099,11 @@ pub(crate) fn collect_edges(e: &Expr, out: &mut Vec<Edge>, letrec_bound: &mut Ha
                     arity: 3,
                 },
             ));
+            if let (Expr::Lit(Literal::Atom(m)), false) =
+                (module.as_ref(), matches!(name.as_ref(), Expr::Lit(_)))
+            {
+                out.push(Edge::AnyFunction(m.clone(), Some(args.len())));
+            }
             collect_edges(module, out, letrec_bound);
             collect_edges(name, out, letrec_bound);
             args.iter()

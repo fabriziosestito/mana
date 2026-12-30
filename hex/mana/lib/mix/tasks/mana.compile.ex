@@ -292,7 +292,7 @@ defmodule Mix.Tasks.Mana.Compile do
 
     t0 = System.monotonic_time(:millisecond)
     {output, status} = System.cmd(manac, args, stderr_to_stdout: true)
-    {called, dynamic, atoms, calls} = read_missing_report(report)
+    {called, dynamic, modules, atoms, calls} = read_missing_report(report)
     known? = &(MapSet.member?(tried, &1) or MapSet.member?(have, &1))
     missing = called |> Enum.map(&elem(&1, 0)) |> Enum.reject(known?)
 
@@ -310,7 +310,8 @@ defmodule Mix.Tasks.Mana.Compile do
       status == 0 ->
         skip? = &(known?.(&1) or MapSet.member?(cut, &1))
         reached = Enum.filter(atoms, &(not skip?.(&1) and otp_target?(&1, calls)))
-        candidates = Enum.uniq(Enum.reject(dynamic, known?) ++ missing ++ reached)
+        named = Enum.filter(modules, &(not skip?.(&1) and Map.has_key?(otp_beams(), &1)))
+        candidates = Enum.uniq(Enum.reject(dynamic, known?) ++ missing ++ named ++ reached)
 
         {pulled, tried, have} = pull_all(candidates, out, cut, tried, have, " (dynamic)")
 
@@ -443,6 +444,7 @@ defmodule Mix.Tasks.Mana.Compile do
     {
       for(["called", m, caller] <- lines, do: {m, caller}),
       for(["dynamic", m] <- lines, do: m),
+      for(["module", m] <- lines, do: m),
       for(["atom", a] <- lines, do: a),
       for(["call", f, a] <- lines, into: MapSet.new(), do: {f, String.to_integer(a)})
     }

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 /// If the summary contents or the encoding change, bump this value. It is
 /// part of the key.
-pub const SUMMARY_FORMAT: u32 = 8;
+pub const SUMMARY_FORMAT: u32 = 9;
 
 const MAGIC: u32 = 0x4d41_4e53;
 
@@ -226,6 +226,12 @@ fn encode(s: &ModuleSummary) -> Vec<u8> {
                     b.push(5);
                     wstr(&mut b, prefix);
                 }
+                Edge::AnyFunction(m, arity) => {
+                    b.push(6);
+                    wstr(&mut b, m);
+                    b.push(arity.is_some() as u8);
+                    w32(&mut b, arity.unwrap_or(0) as u32);
+                }
             }
         }
         b.push(f.gc_base as u8);
@@ -277,6 +283,12 @@ fn decode(b: &[u8]) -> Option<ModuleSummary> {
                 3 => Edge::Compiled(rstr(b, &mut p)?, rfun(b, &mut p)?),
                 4 => Edge::Applications(rstr(b, &mut p)?),
                 5 => Edge::AnyApplication(rstr(b, &mut p)?),
+                6 => {
+                    let module = rstr(b, &mut p)?;
+                    let known = rbool(b, &mut p)?;
+                    let arity = r32(b, &mut p)? as usize;
+                    Edge::AnyFunction(module, known.then_some(arity))
+                }
                 _ => return None,
             });
         }
