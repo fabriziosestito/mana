@@ -5,8 +5,9 @@ defmodule Mana.CoreText do
 
   `:core_pp` indents each element of a list or tuple by the width of the
   elements before it. A long literal is then quadratic in time and in size. This
-  printer writes lists flat, and writes no indentation and no annotations.
-  `manac` ignores both.
+  printer writes lists flat and writes no indentation. It writes only the
+  annotations that `manac` reads: the name of a fun, and the `md5` and the `funs`
+  that `Mana.CoreDump` adds to the module.
   """
 
   @doc "Returns the text of a node as iodata of Unicode characters."
@@ -69,7 +70,8 @@ defmodule Mana.CoreText do
   end
 
   defp node(:fun, n) do
-    ["fun (", commas(:cerl.fun_vars(n)), ") ->\n", format(:cerl.fun_body(n))]
+    text = ["fun (", commas(:cerl.fun_vars(n)), ") ->\n", format(:cerl.fun_body(n))]
+    annotated(text, Enum.filter(:cerl.get_ann(n), &match?({:id, _}, &1)))
   end
 
   defp node(:apply, n), do: ["apply ", format(:cerl.apply_op(n)), args(:cerl.apply_args(n))]
@@ -96,11 +98,15 @@ defmodule Mana.CoreText do
   end
 
   defp node(:module, n) do
-    [
+    facts = for {key, _} = fact <- :cerl.get_ann(n), key in [:md5, :funs], do: fact
+
+    text = [
       ["module ", format(:cerl.module_name(n)), " [", commas(:cerl.module_exports(n)), "]\n"],
       ["attributes [", join(:cerl.module_attrs(n), &definition/1), "]\n"],
-      [defs(:cerl.module_defs(n)), "end\n"]
+      [defs(:cerl.module_defs(n)), "end"]
     ]
+
+    [annotated(text, facts), "\n"]
   end
 
   defp node(type, _n), do: raise(ArgumentError, "unsupported Core Erlang node: #{type}")
@@ -121,6 +127,9 @@ defmodule Mana.CoreText do
     [module: m, name: f, arity: a] = Enum.map([:module, :name, :arity], &Function.info(v, &1))
     ["fun ", atom(m), ?:, atom(f), ?/, Integer.to_string(a)]
   end
+
+  defp annotated(text, []), do: text
+  defp annotated(text, facts), do: ["( ", text, "\n-| ", literal(facts), " )"]
 
   defp literal_tail([]), do: "]"
   defp literal_tail([head | tail]), do: [?,, literal(head) | literal_tail(tail)]

@@ -199,6 +199,20 @@ pub(crate) fn has_captures(fun: &Fun, letrec_bound: &HashSet<FunName>) -> bool {
                 .any(|f| letrec_bound.contains(f)))
 }
 
+/// The variable for a closure that codegen makes, which the source does not name.
+pub(crate) fn is_closure_var(name: &str) -> bool {
+    name.starts_with("closure$")
+}
+
+/// The order of the captures on BEAM: `_1` is a number there, and numbers come
+/// first. The closures that codegen makes come last.
+fn capture_order(name: &String) -> (bool, u64, &str) {
+    match name.strip_prefix('_').map(str::parse) {
+        Some(Ok(number)) => (false, number, ""),
+        _ => (is_closure_var(name), u64::MAX, name),
+    }
+}
+
 impl<'ctx, 'p> Cg<'ctx, 'p> {
     /// The variables that the functions capture, and the letrec functions of
     /// `scope` that they call. A closure of such a function is a capture too.
@@ -221,7 +235,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
         }
         vars.extend(called.values().map(|lf| lf.closure.clone()));
-        (vars.into_iter().collect(), called.into_iter().collect())
+        let mut vars: Vec<String> = vars.into_iter().collect();
+        vars.sort_by(|a, b| capture_order(a).cmp(&capture_order(b)));
+        (vars, called.into_iter().collect())
     }
 
     pub(crate) fn compile_apply(

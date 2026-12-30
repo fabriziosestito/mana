@@ -5,6 +5,8 @@ pub struct Module {
     /// Each value is a literal.
     pub attributes: Vec<(String, Expr)>,
     pub definitions: Vec<(FunName, Fun)>,
+    /// A literal, or nil without an annotation. `Mana.CoreDump` writes it.
+    pub annotation: Expr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -15,6 +17,8 @@ pub struct FunName {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fun {
+    /// The name on BEAM, from the annotation `{'id',{_,_,Name}}`.
+    pub name: Option<String>,
     pub params: Vec<String>,
     pub body: Expr,
 }

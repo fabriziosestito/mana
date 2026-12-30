@@ -93,7 +93,8 @@
 //!   `decode_packet.rs` hold files and packet decoding.
 //! * `port.rs` holds the ports, which run external programs, and
 //!   `ram_file.rs` the driver of the files in memory.
-//! * `system.rs` holds time and timers. `phash2.rs` holds the portable hash.
+//! * `fun_info.rs` holds the origin of a fun.
+//!   `system.rs` holds time and timers. `phash2.rs` holds the portable hash.
 //!   `stats.rs` holds `statistics/1` and `system_info/1`. `ets.rs` holds ets and persistent_term, and
 //!   `match_spec.rs` the match specs of ets. `app.rs` holds the data of
 //!   the applications. `atomics.rs` holds atomics and counters. `apply.rs`
@@ -134,6 +135,7 @@ mod entry;
 mod etf;
 mod ets;
 mod file;
+mod fun_info;
 mod gc;
 mod gc_verify;
 mod group_leader;
@@ -176,6 +178,7 @@ pub(crate) use convert::*;
 pub(crate) use entry::*;
 pub(crate) use ets::*;
 pub(crate) use file::*;
+pub(crate) use fun_info::*;
 pub(crate) use gc::*;
 pub(crate) use gc_verify::*;
 pub(crate) use group_leader::*;

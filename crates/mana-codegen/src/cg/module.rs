@@ -56,6 +56,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         entry: Option<&FunName>,
     ) -> CgResult<()> {
         self.atom_global(&ast.name);
+        self.fun_origins
+            .replace(FunOrigins::from_annotation(&ast.annotation)?);
         for (fname, _) in &ast.definitions {
             if include.contains(fname) {
                 self.atom_global(&fname.name);
@@ -93,6 +95,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 }
                 // A call inside the module reaches this body.
                 native = Fun {
+                    name: None,
                     params: fun.params.clone(),
                     body: Expr::Call {
                         module: self.module_name.clone(),

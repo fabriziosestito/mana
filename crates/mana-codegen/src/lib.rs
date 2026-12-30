@@ -13,7 +13,7 @@
 //! modules. `summary.rs` holds the analysis
 //! summaries (`<cache>/summary/`). The `cg/` directory holds the code
 //! emitters: `abi.rs`, `statics.rs`, `frame.rs`, `exc.rs`, `module.rs`,
-//! `expr.rs`, `closure.rs`, `arith.rs`, `case.rs`, `pattern.rs`,
+//! `expr.rs`, `closure.rs`, `fun_origin.rs`, `arith.rs`, `case.rs`, `pattern.rs`,
 //! `binary.rs`, `bif.rs`, `bif_erlang.rs`, `bif_erlang_proc.rs`,
 //! `bif_native.rs`, `maps.rs`, and `zip.rs`.
 //!
@@ -190,6 +190,7 @@ pub(crate) struct Cg<'ctx, 'p> {
     /// wrapper, and its fun code.
     pub(crate) native_exports:
         RefCell<Vec<(String, FunName, FunctionValue<'ctx>, FunctionValue<'ctx>)>>,
+    pub(crate) fun_origins: RefCell<FunOrigins<'ctx>>,
     /// The list that `module_info(attributes)` returns for the module.
     pub(crate) attributes: Cell<Option<IntValue<'ctx>>>,
     pub(crate) is_entry_module: Cell<bool>,
@@ -364,6 +365,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             missing: RefCell::new(HashSet::new()),
             warnings: RefCell::new(Vec::new()),
             native_exports: RefCell::new(Vec::new()),
+            fun_origins: RefCell::default(),
             attributes: Cell::new(None),
             is_entry_module: Cell::new(false),
             servers: RefCell::new(Vec::new()),

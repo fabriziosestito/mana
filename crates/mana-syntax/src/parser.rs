@@ -86,6 +86,12 @@ impl Parser {
     }
 
     fn parse_module(&mut self) -> PResult<Module> {
+        if self.eat(&Tok::LParen) {
+            let mut module = self.parse_module()?;
+            module.annotation = self.parse_annotation()?;
+            self.expect(Tok::RParen)?;
+            return Ok(module);
+        }
         self.expect(Tok::Module)?;
         let name = self.parse_atom()?;
         self.expect(Tok::LBracket)?;
@@ -124,6 +130,7 @@ impl Parser {
             exports,
             attributes,
             definitions,
+            annotation: Expr::Lit(Literal::Nil),
         })
     }
 
@@ -170,11 +177,15 @@ impl Parser {
         }
     }
 
-    fn skip_annotation(&mut self) -> PResult<()> {
+    fn parse_annotation(&mut self) -> PResult<Expr> {
         if self.eat(&Tok::AnnoBar) {
-            self.parse_expr()?;
+            return self.parse_expr();
         }
-        Ok(())
+        Ok(Expr::Lit(Literal::Nil))
+    }
+
+    fn skip_annotation(&mut self) -> PResult<()> {
+        self.parse_annotation().map(drop)
     }
 
     fn parse_expr(&mut self) -> PResult<Expr> {
@@ -190,9 +201,12 @@ impl Parser {
                         fun: f,
                     });
                 }
-                let e = self.parse_expr()?;
-                self.skip_annotation()?;
+                let mut e = self.parse_expr()?;
+                let annotation = self.parse_annotation()?;
                 self.expect(Tok::RParen)?;
+                if let Expr::Fun(fun) = &mut e {
+                    fun.name = fun.name.take().or_else(|| fun_name(&annotation));
+                }
                 Ok(e)
             }
             Tok::Int(n) => {
@@ -331,7 +345,11 @@ impl Parser {
                 }
                 self.expect(Tok::Arrow)?;
                 let body = self.parse_expr()?;
-                Ok(Expr::Fun(Box::new(Fun { params, body })))
+                Ok(Expr::Fun(Box::new(Fun {
+                    name: None,
+                    params,
+                    body,
+                })))
             }
             Tok::Let => {
                 self.bump();
@@ -839,6 +857,23 @@ fn bind(vars: Vec<String>, mut arg: Expr, body: Expr) -> Expr {
     }
 }
 
+/// The name in `[{'id',{_,_,Name}}]`.
+fn fun_name(annotation: &Expr) -> Option<String> {
+    let Expr::Cons(first, rest) = annotation else {
+        return None;
+    };
+    match &**first {
+        Expr::Tuple(pair) => match &pair[..] {
+            [Expr::Lit(Literal::Atom(key)), Expr::Tuple(id)] if key == "id" => match &id[..] {
+                [_, _, Expr::Lit(Literal::Atom(name))] => Some(name.clone()),
+                _ => None,
+            },
+            _ => fun_name(rest),
+        },
+        _ => fun_name(rest),
+    }
+}
+
 fn has_letrec_tail(e: &Expr) -> bool {
     match e {
         Expr::LetRec { .. } => true,
@@ -894,6 +929,28 @@ end
                 arity: 1
             }
         );
+    }
+
+    #[test]
+    fn keeps_the_annotations_of_a_fun_and_of_the_module() {
+        let src = r#"
+( module 'm' ['f'/0]
+    attributes []
+'f'/0 =
+    ( fun () ->
+        ( fun (_1) -> _1
+          -| [{'id',{0,0,'-f/0-fun-0-'}}] )
+      -| [{'function',{'f',0}}] )
+end
+-| [{'md5',340282366920938463463374607431768211455}] )
+"#;
+        let m = parse_module(src).expect("parse");
+        assert_eq!(m.definitions[0].1.name, None);
+        let Expr::Fun(fun) = &m.definitions[0].1.body else {
+            panic!("no fun");
+        };
+        assert_eq!(fun.name.as_deref(), Some("-f/0-fun-0-"));
+        assert!(matches!(m.annotation, Expr::Cons(..)));
     }
 
     #[test]

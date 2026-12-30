@@ -276,6 +276,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     body: fun.body.clone(),
                 });
                 let fv = self.lifted.borrow()[lifted];
+                self.note_fun(fv, fun.name.as_deref(), fun.params.len(), &captures);
                 self.make_closure(fv, fun.params.len(), &captures, scope)
             }
             Expr::FunRef { module, fun } => {
@@ -287,13 +288,20 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         target: ApplyTarget::LocalFun(fun.clone()),
                         args: params.iter().cloned().map(Expr::Var).collect(),
                     };
-                    let value = Expr::Fun(Box::new(Fun { params, body: call }));
+                    let value = Expr::Fun(Box::new(Fun {
+                        name: None,
+                        params,
+                        body: call,
+                    }));
                     return self.compile_value(f, &value, scope);
                 }
                 let shim = self.fun_shim(module.as_deref(), fun)?;
                 match module {
                     Some(m) => self.external_fun(shim, m, fun),
-                    None => self.make_closure(shim, fun.arity, &[], scope),
+                    None => {
+                        self.note_fun(shim, Some(&fun.name), fun.arity, &[]);
+                        self.make_closure(shim, fun.arity, &[], scope)
+                    }
                 }
             }
             Expr::Let { vars, arg, body } => {

@@ -2,7 +2,7 @@ use crate::*;
 
 /// A Mach-O section name must carry its segment. The runtime reads the bounds
 /// of these sections through `section$start$__DATA$<name>`.
-fn table_section(name: &str) -> String {
+pub(crate) fn table_section(name: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("__DATA,{name}")
     } else {
@@ -207,14 +207,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
     /// The llvm.used list pins the globals. Without the pin, O2 can discard
     /// them, because nothing else references them.
-    pub(crate) fn emit_atom_table(&self) {
+    pub(crate) fn emit_atom_table(&self) -> CgResult<()> {
+        let fun_origins = self.emit_fun_origins()?;
         let atoms = self.atoms.borrow();
         if atoms.is_empty() {
-            return;
+            return Ok(());
         }
         // The entry module anchors the section, so its __start/__stop symbols
         // always exist.
         let mut used: Vec<PointerValue<'ctx>> = Vec::with_capacity(atoms.len());
+        used.extend(fun_origins);
         let anchor = self.is_entry_module.get().then(|| self.nil());
         if let Some(list) = self.attributes.get().or(anchor) {
             let module = atoms[self.module_name.as_str()].as_pointer_value();
@@ -289,10 +291,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         lu.set_initializer(&arr);
         lu.set_linkage(Linkage::Appending);
         lu.set_section(Some("llvm.metadata"));
+        Ok(())
     }
 
     pub(crate) fn emit_object(&self, out: &Path) -> CgResult<()> {
-        self.emit_atom_table();
+        self.emit_atom_table()?;
         Target::initialize_native(&InitializationConfig::default())
             .map_err(|e| format!("target init: {}", e))?;
         let triple = TargetMachine::get_default_triple();

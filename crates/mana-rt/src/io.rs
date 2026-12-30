@@ -214,7 +214,11 @@ pub(crate) fn write_term(t: u64, out: &mut Vec<u8>) {
                         write_term(name, out);
                         out.extend_from_slice(format!("/{}", (header >> 8) & 0xff).as_bytes());
                     }
-                    None => out.extend_from_slice(b"#Fun<mana>"),
+                    None => {
+                        out.extend_from_slice(b"#Fun<");
+                        out.extend(local_fun_text(t).unwrap_or_else(|| b"mana".to_vec()));
+                        out.push(b'>');
+                    }
                 },
                 KIND_MAP => {
                     let n = (header >> 8) as usize;
