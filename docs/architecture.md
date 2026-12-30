@@ -245,4 +245,4 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - An `--entry` build knows the applications of `elixir -e`, the project with its dependencies, and the common ones of OTP. The callback module of an application of OTP or Elixir never runs, and `Application.spec(App, :mod)` is `[]` for those that `elixir -e` does not start.
 - Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70.
 - `max_heap_size` limits the live words of a process (see [Heap limits](#heap-limits)). BEAM also counts the garbage and the stack, so a process can grow further here before it ends. The report of `error_logger` goes to standard error.
-- There is no distribution.
+- There is no distribution. The functions of `global`, `global_group`, and `net_kernel` raise an error that names them.
