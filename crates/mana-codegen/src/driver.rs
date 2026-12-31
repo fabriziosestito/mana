@@ -374,6 +374,20 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
+/// The CPU and its features. A program must run on other machines than the one
+/// that builds it, so the default is the baseline of the architecture.
+/// `MANA_NATIVE_CPU` selects the CPU of this machine.
+pub(crate) fn target_cpu() -> (String, String) {
+    if std::env::var_os("MANA_NATIVE_CPU").is_some() {
+        (
+            TargetMachine::get_host_cpu_name().to_string(),
+            TargetMachine::get_host_cpu_features().to_string(),
+        )
+    } else {
+        ("generic".to_string(), String::new())
+    }
+}
+
 pub(crate) fn action_key(
     cache: &ObjCache,
     m: &ModuleSummary,
@@ -393,6 +407,8 @@ pub(crate) fn action_key(
     h.update(b"mana-action-v3\0");
     h.update(&cache.tool_hash);
     h.update(TargetMachine::get_default_triple().as_str().to_bytes());
+    let (cpu, features) = target_cpu();
+    h.update(format!("{cpu} {features}\0").as_bytes());
     h.update(b"O2/PIC\0");
     h.update(source_hash);
     h.update(b"\0include\0");

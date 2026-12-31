@@ -247,6 +247,8 @@ The binary does not contain the `priv` directories (`TODO(embed-priv)`). It read
 
 `MANA_CACHE_DIR` sets the directory of both caches.
 
+The code runs on every CPU of the architecture. `MANA_NATIVE_CPU=1` compiles for the CPU of the build machine, and the program can then crash on another one.
+
 ## Correctness
 
 BEAM defines the correct behavior. The conformance suite runs each program once on BEAM and once as a native binary and compares the two outputs, ignoring trailing whitespace. It holds no expected output, so a test cannot encode a wrong answer. Collector and scheduler bugs depend on timing and on nursery size, so changes there also need the runs with a pinned nursery and several schedulers that `AGENTS.md` lists.
