@@ -112,6 +112,53 @@ pub struct CompileStats {
     pub misses: usize,
 }
 
+fn check_program(units: &[ModuleUnit], entry: &FunName) -> CgResult<()> {
+    if entry.arity != 0 {
+        return Err(format!(
+            "entry function {}/{} must have arity 0",
+            entry.name, entry.arity
+        ));
+    }
+    {
+        let mut names = HashSet::new();
+        for u in units {
+            if !names.insert(&u.summary.name) {
+                return Err(format!(
+                    "module '{}' provided more than once",
+                    u.summary.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes the missing report of `compile_program` and generates no code. The
+/// mix task repeats this until no module is missing.
+pub fn discover_program(
+    units: &[ModuleUnit],
+    entry_mod: &str,
+    entry: &FunName,
+    poisoned: &HashMap<String, String>,
+    seed_exports: &[String],
+    project_modules: &[String],
+    missing_report: Option<&Path>,
+    logger: bool,
+) -> CgResult<()> {
+    check_program(units, entry)?;
+    reachable_funs(
+        units,
+        entry_mod,
+        entry,
+        poisoned,
+        seed_exports,
+        project_modules,
+        missing_report,
+        logger,
+    )?;
+    Ok(())
+}
+
 /// Compile a program to one object file per module in `out_dir`. Returns
 /// the object paths. The compiler compiles only the functions that are
 /// reachable from `entry` (closed world). A C `main` (init ctx, call entry)
@@ -145,23 +192,7 @@ pub fn compile_program(
     missing_report: Option<&Path>,
     logger: bool,
 ) -> CgResult<(Vec<PathBuf>, CompileStats)> {
-    if entry.arity != 0 {
-        return Err(format!(
-            "entry function {}/{} must have arity 0",
-            entry.name, entry.arity
-        ));
-    }
-    {
-        let mut names = HashSet::new();
-        for u in units {
-            if !names.insert(&u.summary.name) {
-                return Err(format!(
-                    "module '{}' provided more than once",
-                    u.summary.name
-                ));
-            }
-        }
-    }
+    check_program(units, entry)?;
     let t = std::time::Instant::now();
     let Reach {
         funs: reachable,
