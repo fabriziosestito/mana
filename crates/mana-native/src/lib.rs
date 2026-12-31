@@ -228,7 +228,7 @@ impl Env {
         let n = (self.roots.len() - 2) as u64;
         self.roots[1] = n;
         unsafe {
-            *(self.ctx as *mut u64).add(CTX_ROOTS as usize) = self.roots.as_ptr() as u64;
+            *(self.ctx as *mut u64).add(CTX_ROOTS as usize) = self.roots.as_mut_ptr() as u64;
         }
     }
 

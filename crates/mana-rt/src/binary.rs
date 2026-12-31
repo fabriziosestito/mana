@@ -76,8 +76,8 @@ pub extern "C" fn mana_rt_bin_append(ctx: *mut ProcCtx, first: u64, total: u64) 
     if total < MIN_BUFFER_BYTES {
         // No `Roots` here, because it allocates.
         let saved = ctx.roots_head;
-        let frame = [saved, 1, first];
-        ctx.roots_head = frame.as_ptr() as u64;
+        let mut frame = [saved, 1, first];
+        ctx.roots_head = frame.as_mut_ptr() as u64;
         let p = alloc_bin(ctx, total);
         ctx.roots_head = saved;
         let first = unsafe { std::ptr::read_volatile(&frame[2]) };
@@ -345,7 +345,7 @@ pub extern "C" fn mana_rt_bin_slice(ctx: *mut ProcCtx, bin: u64, off: u64, len: 
         let saved = ctx.roots_head;
         let mut fr = [0u64, 1, bin];
         fr[0] = saved;
-        ctx.roots_head = fr.as_ptr() as u64;
+        ctx.roots_head = fr.as_mut_ptr() as u64;
         let newp = alloc_bin(ctx, len);
         ctx.roots_head = saved;
         let (p, _) = bin_parts(fr[2]).unwrap();
@@ -365,7 +365,7 @@ pub extern "C" fn mana_rt_bin_slice(ctx: *mut ProcCtx, bin: u64, off: u64, len: 
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, parent];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let vp = alloc_nursery(ctx, 3);
     ctx.roots_head = saved;
     unsafe {
@@ -584,7 +584,7 @@ pub extern "C" fn mana_rt_list_to_tuple(ctx: *mut ProcCtx, l: u64) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, l];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let t = alloc_nursery(ctx, 1 + n);
     ctx.roots_head = saved;
     unsafe {
@@ -611,7 +611,7 @@ pub extern "C" fn mana_rt_tuple_to_list(ctx: *mut ProcCtx, t: u64) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, t, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     for i in (0..n).rev() {
         let cell = alloc_nursery(ctx, 2);
         let tp = fr[2] as *const u64;
@@ -641,7 +641,7 @@ pub extern "C" fn mana_rt_split_binary(ctx: *mut ProcCtx, bin: u64, pos: u64) ->
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, bin, 0, 0];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     fr[3] = mana_rt_bin_slice(ctx, fr[2], 0, at);
     fr[4] = mana_rt_bin_slice(ctx, fr[2], at as u64, WHOLE_BINARY as i64);
     let t = alloc_nursery(ctx, 3);
@@ -684,7 +684,7 @@ pub extern "C" fn mana_rt_binary_to_list(ctx: *mut ProcCtx, bin: u64) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, bin, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     for i in (0..n).rev() {
         let cell = alloc_nursery(ctx, 2);
         let (p, _) = bin_parts(fr[2]).unwrap();
@@ -914,7 +914,7 @@ pub extern "C" fn mana_rt_binary_split(ctx: *mut ProcCtx, bin: u64, pat: u64, op
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, bin, NIL, 0];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     for &(off, len) in parts.iter().rev() {
         fr[4] = mana_rt_bin_slice(ctx, fr[2], off as u64, len as i64);
         let cell = alloc_nursery(ctx, 2);
@@ -1003,7 +1003,7 @@ pub extern "C" fn mana_rt_binary_match(
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, NIL, 0];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     for &(at, len) in hits.iter().rev() {
         fr[3] = mk_pair(ctx, at, len);
         let cell = alloc_nursery(ctx, 2);

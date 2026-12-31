@@ -101,7 +101,7 @@ pub(crate) fn bytes_to_charlist(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     for &b in bytes.iter().rev() {
         let cell = alloc_nursery(ctx, 2);
         unsafe {
@@ -120,7 +120,7 @@ pub(crate) fn utf8_to_codepoint_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     for &cp in cps.iter().rev() {
         let cell = alloc_nursery(ctx, 2);
         unsafe {

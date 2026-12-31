@@ -255,7 +255,7 @@ pub extern "C" fn mana_rt_setelement(ctx: *mut ProcCtx, i: u64, tup: u64, v: u64
         let saved = ctx.roots_head;
         let mut fr = frame;
         fr[0] = saved;
-        ctx.roots_head = fr.as_ptr() as u64;
+        ctx.roots_head = fr.as_mut_ptr() as u64;
         let newp = alloc_nursery(ctx, 1 + n as usize);
         ctx.roots_head = saved;
         let (tup, v) = (fr[2], fr[3]);
@@ -300,7 +300,7 @@ pub extern "C" fn mana_rt_append(ctx: *mut ProcCtx, left: u64, right: u64) -> u6
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, left, right];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let block = alloc_nursery(ctx, 2 * n);
     ctx.roots_head = saved;
     let (left, right) = (fr[2], fr[3]);
@@ -361,7 +361,7 @@ pub extern "C" fn mana_rt_subtract(ctx: *mut ProcCtx, left: u64, right: u64) -> 
     fr.push(saved);
     fr.push(kept.len() as u64);
     fr.extend_from_slice(&kept);
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let block = alloc_nursery(ctx, 2 * kept.len());
     ctx.roots_head = saved;
     unsafe {
@@ -384,7 +384,7 @@ pub extern "C" fn mana_rt_lists_reverse(ctx: *mut ProcCtx, l: u64, acc0: u64) ->
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, l, acc0];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     while fr[2] != NIL {
         if fr[2] & TAG_MASK != TAG_CONS {
             ctx.roots_head = saved;
@@ -454,7 +454,7 @@ pub extern "C" fn mana_rt_lists_keyfind(
                             let saved = ctx.roots_head;
                             let mut fr = [0u64, 1, h];
                             fr[0] = saved;
-                            ctx.roots_head = fr.as_ptr() as u64;
+                            ctx.roots_head = fr.as_mut_ptr() as u64;
                             let t = alloc_nursery(ctx, 3);
                             ctx.roots_head = saved;
                             unsafe {
