@@ -1,0 +1,86 @@
+name: CI
+
+# A pull request runs the tests on Linux. A push to main and a manual run add
+# macOS, the stress runs, and the check of the effect analysis.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  MANA_SHARDS: 8
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-15"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: make fmt-check
+      - run: make build
+      - run: make test
+      - run: make example-elixir
+
+  conformance:
+    name: Conformance (${{ matrix.os }}, ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04"]' || '["ubuntu-24.04", "macos-15"]') }}
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TEST_ARGS: --only shard:${{ matrix.shard }}
+      MANA_CACHE_DIR: ${{ github.workspace }}/.mana-cache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      # The keys of the object cache contain the hash of manac, so the objects
+      # of another compiler are useless.
+      - id: key
+        run: |
+          hash() { git ls-files -s -- "$@" | sha256sum | cut -c1-16; }
+          echo "compiler=$(hash Cargo.lock Cargo.toml rust-toolchain.toml crates/mana-abi crates/mana-syntax crates/mana-codegen crates/manac)" >> "$GITHUB_OUTPUT"
+          echo "programs=$(hash hex test/conformance examples)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .mana-cache
+          key: mana-${{ matrix.os }}-${{ matrix.shard }}-${{ steps.key.outputs.compiler }}-${{ steps.key.outputs.programs }}
+          restore-keys: mana-${{ matrix.os }}-${{ matrix.shard }}-${{ steps.key.outputs.compiler }}-
+      - run: make test-conformance
+
+      # These runs use the binaries of the first one again.
+      - name: Stress, 512 words, 2 schedulers
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && runner.os == 'Linux' }}
+        run: MANA_NURSERY_WORDS=512 MANA_SCHEDULERS=2 make test-conformance
+      - name: Stress, 512 words, 8 schedulers, with GC verification
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && runner.os == 'Linux' }}
+        run: MANA_NURSERY_WORDS=512 MANA_SCHEDULERS=8 MANA_GC_VERIFY=1 make test-conformance
+      - name: Stress, 4096 words, 2 schedulers
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && runner.os == 'Linux' }}
+        run: MANA_NURSERY_WORDS=4096 MANA_SCHEDULERS=2 make test-conformance
+      - name: Stress, 4096 words, 8 schedulers
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && runner.os == 'Linux' }}
+        run: MANA_NURSERY_WORDS=4096 MANA_SCHEDULERS=8 make test-conformance
+      - name: Check the effect analysis
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && runner.os == 'Linux' }}
+        run: MANA_CHECK_ANALYSIS=1 make test-conformance
