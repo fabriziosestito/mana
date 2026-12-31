@@ -13,5 +13,10 @@ members = [
 edition = "2021"
 license = "Apache-2.0"
 
+# The optimizer must see the runtime in the tests. An unoptimized build hid
+# undefined behavior in the root frames.
+[profile.dev]
+opt-level = 1
+
 [profile.release]
 lto = true
