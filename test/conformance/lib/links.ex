@@ -31,7 +31,7 @@ defmodule Conf.Links do
 
     # A monitor on a dead process: immediate noproc.
     dead = :erlang.spawn(fn -> :gone end)
-    wait_dead()
+    wait_dead(dead)
     ref4 = :erlang.monitor(:process, dead)
 
     receive do
@@ -132,7 +132,7 @@ defmodule Conf.Links do
       send(pid, :go)
 
       {_pid, ref} = :erlang.spawn_monitor(fn -> :ok end)
-      wait_dead()
+      wait_message()
       send(self(), :other)
       :erlang.display({opts, :down, :erlang.demonitor(ref, opts), down?(ref)})
       :erlang.display({:again, :erlang.demonitor(ref, opts)})
@@ -190,10 +190,17 @@ defmodule Conf.Links do
     end
   end
 
-  defp wait_dead do
-    receive do
-    after
-      30 -> :ok
+  defp wait_dead(pid) do
+    if :erlang.is_process_alive(pid) do
+      Process.sleep(1)
+      wait_dead(pid)
+    end
+  end
+
+  defp wait_message do
+    if :erlang.process_info(self(), :message_queue_len) == {:message_queue_len, 0} do
+      Process.sleep(1)
+      wait_message()
     end
   end
 

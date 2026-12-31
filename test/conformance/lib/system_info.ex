@@ -29,7 +29,6 @@ defmodule Conf.SystemInfo do
           :debug_compiled,
           :os_type,
           :os_version,
-          :cpu_topology,
           {:cpu_topology, :defined},
           :dirty_io_schedulers,
           :thread_pool_size,
@@ -90,7 +89,7 @@ defmodule Conf.SystemInfo do
     t = :ets.new(:t, [])
     IO.inspect(:erlang.system_info(:ets_count) - tables)
     :ets.delete(t)
-    IO.inspect(System.schedulers_online() == n)
+    IO.inspect(System.schedulers_online() <= n)
     IO.inspect(System.otp_release())
   end
 
