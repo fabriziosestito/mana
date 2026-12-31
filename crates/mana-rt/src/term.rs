@@ -39,17 +39,38 @@ pub(crate) struct Chunk {
 
 unsafe impl Send for Chunk {}
 
+/// The system gets a space of this size back at once. The allocator would keep it.
+const MAPPED_WORDS: usize = 128 * 1024;
+
 pub(crate) fn alloc_space(words: usize) -> *mut u64 {
+    if words >= MAPPED_WORDS {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), words * 8, access, flags, -1, 0) };
+        if p == libc::MAP_FAILED {
+            out_of_memory();
+        }
+        return p as *mut u64;
+    }
     let layout = std::alloc::Layout::from_size_align(words * 8, 8).expect("bad heap size");
     let p = unsafe { std::alloc::alloc(layout) } as *mut u64;
     if p.is_null() {
-        eprintln!("mana: out of memory");
-        std::process::exit(70);
+        out_of_memory();
     }
     p
 }
 
+fn out_of_memory() -> ! {
+    eprintln!("mana: out of memory");
+    std::process::exit(70);
+}
+
 pub(crate) unsafe fn free_space(p: *mut u64, words: usize) {
+    if words >= MAPPED_WORDS {
+        let status = unsafe { libc::munmap(p as *mut libc::c_void, words * 8) };
+        assert_eq!(status, 0, "munmap of a space");
+        return;
+    }
     let layout = std::alloc::Layout::from_size_align(words * 8, 8).unwrap();
     unsafe { std::alloc::dealloc(p as *mut u8, layout) };
 }
