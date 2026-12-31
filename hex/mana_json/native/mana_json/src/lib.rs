@@ -7,8 +7,7 @@
 //!   - atom :nil / :null  -> JSON null. JSON null -> :nil on decode.
 //!   - :true / :false     -> JSON booleans
 //!   - other atoms        -> their name as a JSON string
-//!   - integer / float    -> JSON number. Decode gives i64, else float.
-//!                           Encode keeps bignums exact.
+//!   - integer / float    -> JSON number. Integers of any size stay exact.
 //!   - binary             -> JSON string (UTF-8)
 //!   - proper list / nil  -> JSON array. An improper list -> {:error, ...}.
 //!   - map                -> JSON object. Keys must be atom, binary, or
@@ -20,15 +19,11 @@ use serde_json::Value;
 
 #[no_mangle]
 pub extern "C" fn mana_json_native_encode_1(ctx: *mut ProcCtx, term: u64) -> u64 {
-    // The walk writes the term straight into a byte buffer. There is no
-    // serde_json::Value tree and no second serialization pass. The walk is
-    // read-only over the process heap. No mana allocation happens until the
-    // result is built below.
-    let mut out = Vec::new();
-    if let Err(reason) = encode_term(Term(term), &mut out) {
-        return build_error(ctx, reason);
-    }
     let mut env = unsafe { Env::new(ctx) };
+    let mut out = Vec::new();
+    if let Err(reason) = encode_term(&env, Term(term), &mut out) {
+        return build_error(&mut env, reason);
+    }
     let bin = env.binary(&out);
     let ok = env.atom(b"ok");
     let t = env.tuple(&[ok, bin]);
@@ -37,36 +32,30 @@ pub extern "C" fn mana_json_native_encode_1(ctx: *mut ProcCtx, term: u64) -> u64
 
 #[no_mangle]
 pub extern "C" fn mana_json_native_decode_1(ctx: *mut ProcCtx, input: u64) -> u64 {
-    // The slice borrows the process heap. serde parses into a Value on the
-    // Rust heap with no mana allocation. The borrow stays valid until the
-    // result build starts.
-    let bytes = match Term(input).binary_bytes() {
-        Some(b) => b,
-        None => return build_error(ctx, b"badarg"),
+    let mut env = unsafe { Env::new(ctx) };
+    let Some(bytes) = Term(input).binary_bytes(&env) else {
+        return build_error(&mut env, b"badarg");
     };
     let value: Value = match serde_json::from_slice(bytes) {
         Ok(v) => v,
-        Err(_) => return build_error(ctx, b"decode_error"),
+        Err(_) => return build_error(&mut env, b"decode_error"),
     };
-    let mut env = unsafe { Env::new(ctx) };
-    let h = value_to_term(&mut env, &value);
+    let Some(h) = value_to_term(&mut env, &value) else {
+        return build_error(&mut env, b"decode_error");
+    };
     let ok = env.atom(b"ok");
     let t = env.tuple(&[ok, h]);
     env.get(t)
 }
 
-fn build_error(ctx: *mut ProcCtx, reason: &[u8]) -> u64 {
-    let mut env = unsafe { Env::new(ctx) };
+fn build_error(env: &mut Env, reason: &[u8]) -> u64 {
     let err = env.atom(b"error");
     let r = env.atom(reason);
     let t = env.tuple(&[err, r]);
     env.get(t)
 }
 
-// Term -> JSON bytes. The walk is read-only. It makes no mana allocation and
-// no Value tree.
-
-fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
+fn encode_term(env: &Env, t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     if t.is_nil() {
         out.extend_from_slice(b"[]");
         return Ok(());
@@ -96,7 +85,7 @@ fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
         }
         return Ok(());
     }
-    if let Some(bytes) = t.binary_bytes() {
+    if let Some(bytes) = t.binary_bytes(env) {
         write_json_string(bytes, out);
         return Ok(());
     }
@@ -115,7 +104,7 @@ fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
                 out.push(b',');
             }
             first = false;
-            encode_term(cur.cons_head(), out)?;
+            encode_term(env, cur.cons_head(), out)?;
             cur = cur.cons_tail();
         }
         out.push(b']');
@@ -128,9 +117,9 @@ fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
             if i > 0 {
                 out.push(b',');
             }
-            write_key(t.map_key(i), out)?;
+            write_key(env, t.map_key(i), out)?;
             out.push(b':');
-            encode_term(t.map_val(i), out)?;
+            encode_term(env, t.map_val(i), out)?;
         }
         out.push(b'}');
         return Ok(());
@@ -138,7 +127,6 @@ fn encode_term(t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     Err(b"unsupported")
 }
 
-/// Write any integer term as its decimal digits. Bignums stay exact.
 fn write_int(t: Term, out: &mut Vec<u8>) {
     let mut buf = [0u8; 64];
     let n = t.int_decimal(&mut buf).unwrap();
@@ -151,13 +139,10 @@ fn write_int(t: Term, out: &mut Vec<u8>) {
     }
 }
 
-/// Write a map key as a JSON string. A key must be an atom, a binary, or an
-/// integer. An integer key becomes its decimal digits as a string. Any other
-/// key is a bad key.
-fn write_key(k: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
+fn write_key(env: &Env, k: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     if k.is_atom() {
         write_json_string(k.atom_name(), out);
-    } else if let Some(kb) = k.binary_bytes() {
+    } else if let Some(kb) = k.binary_bytes(env) {
         write_json_string(kb, out);
     } else if k.is_small() || k.is_bignum() {
         out.push(b'"');
@@ -169,9 +154,6 @@ fn write_key(k: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8]> {
     Ok(())
 }
 
-/// Write a JSON string for arbitrary bytes. Valid UTF-8 is escaped in place.
-/// Invalid UTF-8 sequences are replaced with U+FFFD. This replacement is
-/// lossy.
 fn write_json_string(bytes: &[u8], out: &mut Vec<u8>) {
     match std::str::from_utf8(bytes) {
         Ok(s) => escape_str(s.as_bytes(), out),
@@ -182,10 +164,6 @@ fn write_json_string(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// The default string escaping of serde_json. The function escapes `"`, `\`,
-/// and the C0 control characters. It uses the short escapes \b \t \n \f \r
-/// where they exist, and \u00XX otherwise. Non-ASCII bytes and `/` pass
-/// through without an escape.
 fn escape_str(bytes: &[u8], out: &mut Vec<u8>) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'"');
@@ -217,40 +195,38 @@ fn escape_str(bytes: &[u8], out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
-fn value_to_term(env: &mut Env, v: &Value) -> H {
-    match v {
+/// `None` if a number does not fit in a finite float.
+fn value_to_term(env: &mut Env, v: &Value) -> Option<H> {
+    Some(match v {
         Value::Null => env.atom(b"nil"),
         Value::Bool(true) => env.atom(b"true"),
         Value::Bool(false) => env.atom(b"false"),
         Value::Number(n) => {
-            // With arbitrary_precision, the number literal is available as a
-            // string.
             let s = n.as_str();
-            if s.bytes().any(|c| c == b'.' || c == b'e' || c == b'E') {
-                env.float(s.parse::<f64>().unwrap_or(0.0))
-            } else if let Ok(i) = s.parse::<i64>() {
-                env.int(i)
+            if s.bytes().any(|c| matches!(c, b'.' | b'e' | b'E')) {
+                let f: f64 = s.parse().ok().filter(|f: &f64| f.is_finite())?;
+                env.float(f)
             } else {
-                // The integer is out of the i64 range. A float is the
-                // fallback. The other paths are lossy and cannot round-trip.
-                env.float(s.parse::<f64>().unwrap_or(0.0))
+                env.int_decimal(s.as_bytes())?
             }
         }
         Value::String(s) => env.binary(s.as_bytes()),
         Value::Array(items) => {
-            let hs: Vec<H> = items.iter().map(|it| value_to_term(env, it)).collect();
+            let hs = items
+                .iter()
+                .map(|it| value_to_term(env, it))
+                .collect::<Option<Vec<H>>>()?;
             env.list(&hs)
         }
         Value::Object(map) => {
-            let pairs: Vec<(H, H)> = map
+            let pairs = map
                 .iter()
                 .map(|(k, val)| {
                     let kh = env.binary(k.as_bytes());
-                    let vh = value_to_term(env, val);
-                    (kh, vh)
+                    Some((kh, value_to_term(env, val)?))
                 })
-                .collect();
+                .collect::<Option<Vec<(H, H)>>>()?;
             env.map(&pairs)
         }
-    }
+    })
 }

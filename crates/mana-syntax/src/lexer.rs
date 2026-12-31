@@ -1,10 +1,7 @@
-//! Lexer for the Core Erlang text that `erlc +to_core` prints.
-
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
-    // keywords
     Module,
     Attributes,
     Fun,
@@ -23,30 +20,26 @@ pub enum Tok {
     Catch,
     Receive,
     After,
-    // literals and names
     Int(i64),
-    /// An integer literal outside the 61-bit small range, as decimal digits.
-    /// erlc folds long string constants into single wide bitstring segments.
     BigInt(String),
     Float(f64),
     Atom(String),
     Var(String),
     Str(String),
     Char(i64),
-    // punctuation
     LParen,
     RParen,
     LBrace,
     RBrace,
     LBracket,
     RBracket,
-    BinOpen,    // #{
-    BinClose,   // }#
-    SegOpen,    // #<
-    MapOpen,    // ~{
-    MapClose,   // }~
-    Assoc,      // =>
-    ExactAssoc, // :=
+    BinOpen,
+    BinClose,
+    SegOpen,
+    MapOpen,
+    MapClose,
+    Assoc,
+    ExactAssoc,
     Lt,
     Gt,
     Comma,
@@ -54,8 +47,8 @@ pub enum Tok {
     Bar,
     Slash,
     Colon,
-    Arrow,   // ->
-    AnnoBar, // -|
+    Arrow,
+    AnnoBar,
     Eof,
 }
 
@@ -94,6 +87,22 @@ impl<'a> Lexer<'a> {
         if c.is_some() {
             self.pos += 1;
         }
+        c
+    }
+
+    /// The character that starts with the byte `first`, which `bump` returned.
+    fn rest_of_char(&mut self, first: u8) -> char {
+        if first.is_ascii() {
+            return first as char;
+        }
+        // The source is a `str`, so a non-ASCII byte starts a whole character.
+        let bytes = &self.src[self.pos - 1..];
+        let len = first.leading_ones() as usize;
+        let c = std::str::from_utf8(&bytes[..len])
+            .ok()
+            .and_then(|s| s.chars().next())
+            .expect("a str holds whole characters");
+        self.pos += len - 1;
         c
     }
 
@@ -219,22 +228,22 @@ impl<'a> Lexer<'a> {
                 self.pos -= 1;
                 Ok(Tok::Var(self.lex_name()))
             }
-            other => Err(format!(
-                "line {}: unexpected character '{}'",
-                self.line, other as char
-            )),
+            other => match self.rest_of_char(other) {
+                c if c.is_alphabetic() => Ok(Tok::Var(format!("{c}{}", self.lex_name()))),
+                c => Err(format!("line {}: unexpected character '{c}'", self.line)),
+            },
         }
     }
 
     fn lex_name(&mut self) -> String {
         let start = self.pos;
-        while let Some(c) = self.peek() {
-            // Variable names that Elixir generates contain '?' and '!'.
-            if c.is_ascii_alphanumeric() || c == b'_' || c == b'@' || c == b'?' || c == b'!' {
-                self.bump();
-            } else {
-                break;
-            }
+        // Variable names that Elixir generates contain '?', '!', and any
+        // character that an identifier can have. No other token starts with
+        // a character outside ASCII.
+        while self.peek().is_some_and(|c| {
+            !c.is_ascii() || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'@' | b'?' | b'!')
+        }) {
+            self.bump();
         }
         String::from_utf8_lossy(&self.src[start..self.pos]).into_owned()
     }
@@ -244,7 +253,6 @@ impl<'a> Lexer<'a> {
         while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
             self.bump();
         }
-        // A float is digits '.' digits, with an optional exponent.
         let is_float = self.peek() == Some(b'.')
             && matches!(self.src.get(self.pos + 1), Some(c) if c.is_ascii_digit());
         if is_float {
@@ -268,9 +276,6 @@ impl<'a> Lexer<'a> {
             return Ok(Tok::Float(if negative { -v } else { v }));
         }
         let text = String::from_utf8_lossy(&self.src[start..self.pos]);
-        // Small integers are 61-bit tagged (-2^60 ..= 2^60-1). A value outside
-        // this range is a big literal even when it fits i64. An i64 cutoff
-        // let literals in [2^60, 2^63) wrap silently at codegen.
         const SMALL_MAX: i64 = (1 << 60) - 1;
         const SMALL_MIN: i64 = -(1 << 60);
         match text.parse::<i64>() {
@@ -301,7 +306,7 @@ impl<'a> Lexer<'a> {
                 None => return Err(format!("line {}: unterminated atom", self.line)),
                 Some(b'\'') => break,
                 Some(b'\\') => s.push(self.lex_escape()?),
-                Some(c) => s.push(c as char),
+                Some(c) => s.push(self.rest_of_char(c)),
             }
         }
         Ok(Tok::Atom(s))
@@ -314,7 +319,7 @@ impl<'a> Lexer<'a> {
                 None => return Err(format!("line {}: unterminated string", self.line)),
                 Some(b'"') => break,
                 Some(b'\\') => s.push(self.lex_escape()?),
-                Some(c) => s.push(c as char),
+                Some(c) => s.push(self.rest_of_char(c)),
             }
         }
         Ok(Tok::Str(s))
@@ -324,7 +329,7 @@ impl<'a> Lexer<'a> {
         match self.bump() {
             None => Err(format!("line {}: unterminated char", self.line)),
             Some(b'\\') => Ok(Tok::Char(self.lex_escape()? as i64)),
-            Some(c) => Ok(Tok::Char(c as i64)),
+            Some(c) => Ok(Tok::Char(self.rest_of_char(c) as i64)),
         }
     }
 
@@ -342,13 +347,54 @@ impl<'a> Lexer<'a> {
             b'e' => '\u{1b}',
             b's' => ' ',
             b'd' => '\u{7f}',
-            b'0' => '\0',
-            other => other as char,
+            b'0'..=b'7' => {
+                let mut code = (c - b'0') as u32;
+                for _ in 0..2 {
+                    match self.peek() {
+                        Some(d @ b'0'..=b'7') => code = code * 8 + (d - b'0') as u32,
+                        _ => break,
+                    }
+                    self.bump();
+                }
+                self.escaped_char(code)?
+            }
+            b'x' => {
+                let mut code = 0u32;
+                if self.peek() == Some(b'{') {
+                    self.bump();
+                    loop {
+                        match self.bump() {
+                            Some(b'}') => break,
+                            Some(d) if d.is_ascii_hexdigit() => {
+                                code = code.saturating_mul(16) + (d as char).to_digit(16).unwrap()
+                            }
+                            _ => return Err(format!("line {}: bad \\x escape", self.line)),
+                        }
+                    }
+                } else {
+                    for _ in 0..2 {
+                        match self.bump().and_then(|d| (d as char).to_digit(16)) {
+                            Some(d) => code = code * 16 + d,
+                            None => return Err(format!("line {}: bad \\x escape", self.line)),
+                        }
+                    }
+                }
+                self.escaped_char(code)?
+            }
+            b'^' => match self.bump() {
+                Some(c) => (c & 0x1f) as char,
+                None => return Err(format!("line {}: unterminated escape", self.line)),
+            },
+            other => self.rest_of_char(other),
         })
+    }
+
+    fn escaped_char(&self, code: u32) -> LexResult<char> {
+        char::from_u32(code)
+            .ok_or_else(|| format!("line {}: {:#x} is not a character", self.line, code))
     }
 }
 
-/// Tokenizes the whole input before the parser starts.
 pub fn tokenize(src: &str) -> LexResult<Vec<(Tok, usize)>> {
     let mut lx = Lexer::new(src);
     let mut out = Vec::new();
@@ -360,5 +406,31 @@ pub fn tokenize(src: &str) -> LexResult<Vec<(Tok, usize)>> {
         if done {
             return Ok(out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexes_variables_outside_ascii() {
+        let toks: Vec<Tok> = tokenize("_Élan Äß_é1 Ünused _日本@1")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        let var = |v: &str| Tok::Var(v.into());
+        assert_eq!(
+            toks,
+            [
+                var("_Élan"),
+                var("Äß_é1"),
+                var("Ünused"),
+                var("_日本@1"),
+                Tok::Eof
+            ]
+        );
+        assert!(tokenize("×").is_err());
     }
 }

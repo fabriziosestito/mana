@@ -1,7 +1,5 @@
 use super::*;
 
-/// Digits of any integer term in `base`. The term can be a bignum. The base
-/// is 2..=36. Letters are uppercase, which is BEAM's format.
 pub(crate) fn int_term_digits(t: u64, base: u32) -> Option<String> {
     if t & TAG_MASK == TAG_SMALL {
         return Some(int_digits(t as i64 >> 3, base));
@@ -10,7 +8,6 @@ pub(crate) fn int_term_digits(t: u64, base: u32) -> Option<String> {
     let body = if base == 10 {
         bigint::mag_to_decimal(mag)
     } else {
-        // Repeated divrem by the base. This path is rare (Integer.to_string/2).
         let mut cur = mag.to_vec();
         let mut out = Vec::new();
         while !cur.is_empty() {
@@ -47,8 +44,6 @@ pub(crate) fn int_digits(v: i64, base: u32) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// erlang:integer_to_binary/1,2. The base is a term. The /1 form passes
-/// small 10.
 #[no_mangle]
 pub extern "C" fn mana_rt_integer_to_binary(ctx: *mut ProcCtx, t: u64, base: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -63,7 +58,6 @@ pub extern "C" fn mana_rt_integer_to_binary(ctx: *mut ProcCtx, t: u64, base: u64
     bytes_to_new_bin(ctx, s.as_bytes())
 }
 
-/// erlang:integer_to_list/1,2.
 #[no_mangle]
 pub extern "C" fn mana_rt_integer_to_list(ctx: *mut ProcCtx, t: u64, base: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -78,9 +72,6 @@ pub extern "C" fn mana_rt_integer_to_list(ctx: *mut ProcCtx, t: u64, base: u64) 
     bytes_to_charlist(ctx, s.as_bytes())
 }
 
-/// erlang:pid_to_list/1. Returns a BEAM-style "<0.ID.0>" charlist. There is
-/// no distribution, so the node creation and the serial are 0. Inspect.PID
-/// wraps this as "#PID<0.ID.0>".
 #[no_mangle]
 pub extern "C" fn mana_rt_pid_to_list(ctx: *mut ProcCtx, pid: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -92,8 +83,66 @@ pub extern "C" fn mana_rt_pid_to_list(ctx: *mut ProcCtx, pid: u64) -> u64 {
     bytes_to_charlist(ctx, s.as_bytes())
 }
 
-/// Parses digits in `base` with an optional sign. Any junk gives `None`, and
-/// the callers raise badarg.
+/// The process of the text `<0.N.0>`. No pid has another node or serial here.
+fn parse_pid(text: &[u8]) -> Option<usize> {
+    let number = |field: &[u8]| -> Option<usize> {
+        if field.is_empty() || !field.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(field).ok()?.parse().ok()
+    };
+    let text = text.strip_prefix(b"<")?.strip_suffix(b">")?;
+    let mut fields = text.split(|&b| b == b'.').map(number);
+    match (
+        fields.next()?,
+        fields.next()?,
+        fields.next()?,
+        fields.next(),
+    ) {
+        (Some(0), Some(id), Some(0), None) => Some(id).filter(|id| id >> 59 == 0),
+        _ => None,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_list_to_pid(ctx: *mut ProcCtx, list: u64) -> u64 {
+    let chars = list_items(list).unwrap_or_default();
+    let byte = |c| small_int(c).and_then(|c| u8::try_from(c).ok());
+    let text: Option<Vec<u8>> = chars.into_iter().map(byte).collect();
+    match text.as_deref().and_then(parse_pid) {
+        Some(id) => make_pid(id),
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ref_to_list(ctx: *mut ProcCtx, r: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if r & 0xF != REF_TAG4 {
+        return raise_badarg(ctx);
+    }
+    term_to_charlist(ctx, r)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_fun_to_list(ctx: *mut ProcCtx, f: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if type_rank(f) != 3 {
+        return raise_badarg(ctx);
+    }
+    term_to_charlist(ctx, f)
+}
+
+/// The runtime has no ports, so every argument is wrong.
+#[no_mangle]
+pub extern "C" fn mana_rt_port_to_list(ctx: *mut ProcCtx, _port: u64) -> u64 {
+    raise_badarg(unsafe { &mut *ctx })
+}
+
+fn term_to_charlist(ctx: &mut ProcCtx, t: u64) -> u64 {
+    utf8_to_codepoint_list(ctx, term_text(t).as_bytes())
+}
+
 pub(crate) fn parse_int_term(ctx: &mut ProcCtx, bytes: &[u8], base: u32) -> Option<u64> {
     let s = std::str::from_utf8(bytes).ok()?;
     if let Ok(v) = i64::from_str_radix(s, base) {
@@ -101,7 +150,6 @@ pub(crate) fn parse_int_term(ctx: &mut ProcCtx, bytes: &[u8], base: u32) -> Opti
             return Some(((v << 3) as u64) | TAG_SMALL);
         }
     }
-    // The value is outside i64 or outside the small range. Parse it into limbs.
     let (neg, digits) = match s.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
@@ -122,7 +170,6 @@ pub(crate) fn parse_int_term(ctx: &mut ProcCtx, bytes: &[u8], base: u32) -> Opti
     Some(make_int_mag(ctx, neg && !mag.is_empty(), &mag))
 }
 
-/// erlang:binary_to_integer/1,2.
 #[no_mangle]
 pub extern "C" fn mana_rt_binary_to_integer(ctx: *mut ProcCtx, bin: u64, base: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -133,14 +180,13 @@ pub extern "C" fn mana_rt_binary_to_integer(ctx: *mut ProcCtx, bin: u64, base: u
     if !(2..=36).contains(&b) {
         return raise_badarg(ctx);
     }
-    let bytes = bin_bytes(bin).to_vec();
+    let bytes = bin_bytes(ctx, bin).to_vec();
     match parse_int_term(ctx, &bytes, b as u32) {
         Some(t) => t,
         None => raise_badarg(ctx),
     }
 }
 
-/// erlang:list_to_integer/1,2.
 #[no_mangle]
 pub extern "C" fn mana_rt_list_to_integer(ctx: *mut ProcCtx, l: u64, base: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -171,78 +217,225 @@ pub extern "C" fn mana_rt_list_to_integer(ctx: *mut ProcCtx, l: u64, base: u64) 
     }
 }
 
-/// erlang:atom_to_list/1.
 #[no_mangle]
 pub extern "C" fn mana_rt_atom_to_list(ctx: *mut ProcCtx, t: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if t & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
-    let bytes: Vec<u8> = atom_bytes(t).to_vec();
-    bytes_to_charlist(ctx, &bytes)
+    utf8_to_codepoint_list(ctx, atom_bytes(t))
 }
 
-/// erlang:atom_to_binary/1,2. Atom names are ASCII, so utf8 and latin1 give
-/// the same bytes.
 #[no_mangle]
-pub extern "C" fn mana_rt_atom_to_binary(ctx: *mut ProcCtx, t: u64) -> u64 {
+pub extern "C" fn mana_rt_atom_to_binary(ctx: *mut ProcCtx, t: u64, encoding: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if t & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
-    let bytes: Vec<u8> = atom_bytes(t).to_vec();
-    bytes_to_new_bin(ctx, &bytes)
+    let name = atom_bytes(t);
+    match atom_encoding(encoding) {
+        Some(AtomEncoding::Utf8) => bytes_to_new_bin(ctx, name),
+        Some(AtomEncoding::Latin1) => {
+            let latin1: Option<Vec<u8>> = String::from_utf8_lossy(name)
+                .chars()
+                .map(|c| u8::try_from(c as u32).ok())
+                .collect();
+            match latin1 {
+                Some(b) => bytes_to_new_bin(ctx, &b),
+                None => raise_badarg(ctx),
+            }
+        }
+        None => raise_badarg(ctx),
+    }
 }
 
-/// erlang:list_to_atom/1 and list_to_existing_atom/1. The first interns a
-/// new atom. The second requires an existing atom.
+enum AtomEncoding {
+    Utf8,
+    Latin1,
+}
+
+fn atom_encoding(t: u64) -> Option<AtomEncoding> {
+    if t & TAG_MASK != TAG_ATOM {
+        return None;
+    }
+    match atom_bytes(t) {
+        b"utf8" | b"unicode" => Some(AtomEncoding::Utf8),
+        b"latin1" => Some(AtomEncoding::Latin1),
+        _ => None,
+    }
+}
+
+/// The atom with the given characters, where `None` is not a character. The
+/// limit applies before the characters after it are looked at.
+fn atom_from_chars(
+    ctx: &mut ProcCtx,
+    chars: impl Iterator<Item = Option<char>>,
+    existing: bool,
+) -> u64 {
+    let mut name = String::new();
+    for (i, c) in chars.enumerate() {
+        if i == ATOM_MAX_CHARS {
+            if existing {
+                return raise_badarg(ctx);
+            }
+            ctx.exc_class = atom_error();
+            ctx.exc_reason = atom_intern(b"system_limit");
+            return EXC_SENTINEL;
+        }
+        let Some(c) = c else {
+            return raise_badarg(ctx);
+        };
+        name.push(c);
+    }
+    if !existing {
+        return atom_intern(name.as_bytes());
+    }
+    match atom_lookup(name.as_bytes()) {
+        Some(a) => a,
+        None => raise_badarg(ctx),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_list_to_atom(ctx: *mut ProcCtx, l: u64, existing: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let mut bytes = Vec::new();
     let mut cur = l;
-    while cur != NIL {
+    let chars = std::iter::from_fn(|| {
+        if cur == NIL {
+            return None;
+        }
         if cur & TAG_MASK != TAG_CONS {
-            return raise_badarg(ctx);
+            return Some(None);
         }
         let p = (cur & !TAG_MASK) as *const u64;
         let h = unsafe { *p };
-        if h & TAG_MASK != TAG_SMALL {
-            return raise_badarg(ctx);
-        }
-        let cp = h as i64 >> 3;
-        let Some(c) = u32::try_from(cp).ok().and_then(char::from_u32) else {
-            return raise_badarg(ctx);
-        };
-        let mut buf = [0u8; 4];
-        bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
         cur = unsafe { *p.add(1) };
-    }
-    if existing != 0 {
-        match atom_lookup(&bytes) {
-            Some(a) => a,
-            None => raise_badarg(ctx),
-        }
-    } else {
-        atom_intern(&bytes)
-    }
+        let cp = u32::try_from(h as i64 >> 3).ok();
+        Some(
+            cp.filter(|_| h & TAG_MASK == TAG_SMALL)
+                .and_then(char::from_u32),
+        )
+    });
+    atom_from_chars(ctx, chars, existing != 0)
 }
 
-/// erlang:binary_to_atom/1,2 and binary_to_existing_atom. If `existing` is 0,
-/// the call interns a new atom. If not, the atom must exist.
 #[no_mangle]
-pub extern "C" fn mana_rt_binary_to_atom(ctx: *mut ProcCtx, bin: u64, existing: u64) -> u64 {
+pub extern "C" fn mana_rt_binary_to_atom(
+    ctx: *mut ProcCtx,
+    bin: u64,
+    encoding: u64,
+    existing: u64,
+) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let Some((p, n)) = bin_parts(bin) else {
         return raise_badarg(ctx);
     };
     let bytes = unsafe { std::slice::from_raw_parts(p, n) };
-    if existing != 0 {
-        match atom_lookup(bytes) {
-            Some(a) => a,
-            None => raise_badarg(ctx),
+    match atom_encoding(encoding) {
+        Some(AtomEncoding::Utf8) => {
+            let mut chunks = bytes.utf8_chunks();
+            let chars = chunks.by_ref().flat_map(|c| {
+                let bad = (!c.invalid().is_empty()).then_some(None);
+                c.valid().chars().map(Some).chain(bad)
+            });
+            atom_from_chars(ctx, chars, existing != 0)
         }
-    } else {
-        atom_intern(bytes)
+        Some(AtomEncoding::Latin1) => {
+            atom_from_chars(ctx, bytes.iter().map(|&b| Some(b as char)), existing != 0)
+        }
+        None => raise_badarg(ctx),
+    }
+}
+
+/// The bytes at the start of a list, up to the first element that is not one,
+/// and the lists that start at each of them and after the last.
+fn list_prefix(list: u64) -> (Vec<u8>, Vec<u64>) {
+    let mut bytes = Vec::new();
+    let mut tails = vec![list];
+    let mut cur = list;
+    while cur & TAG_MASK == TAG_CONS {
+        let p = (cur & !TAG_MASK) as *const u64;
+        let Some(b) = small_int(unsafe { *p }).and_then(|c| u8::try_from(c).ok()) else {
+            break;
+        };
+        bytes.push(b);
+        cur = unsafe { *p.add(1) };
+        tails.push(cur);
+    }
+    (bytes, tails)
+}
+
+fn digits_len(bytes: &[u8], base: u32) -> usize {
+    let is_digit = |b: &&u8| (**b as char).is_digit(base);
+    bytes.iter().take_while(is_digit).count()
+}
+
+fn sign_len(bytes: &[u8]) -> usize {
+    matches!(bytes.first(), Some(b'+' | b'-')) as usize
+}
+
+/// `erts_internal:list_to_integer/2`: `{Integer, Rest}`, or an atom.
+#[no_mangle]
+pub extern "C" fn mana_rt_scan_integer(ctx: *mut ProcCtx, list: u64, base: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(base) = small_int(base).filter(|b| (2..=36).contains(b)) else {
+        return known().badarg;
+    };
+    if list != NIL && list & TAG_MASK != TAG_CONS {
+        return atom_intern(b"not_a_list");
+    }
+    let (bytes, tails) = list_prefix(list);
+    let sign = sign_len(&bytes);
+    let digits = digits_len(&bytes[sign..], base as u32);
+    if digits == 0 {
+        return atom_intern(b"no_integer");
+    }
+    let end = sign + digits;
+    let Some(int) = parse_int_term(ctx, &bytes[..end], base as u32) else {
+        return atom_intern(b"no_integer");
+    };
+    tuple_term(ctx, &[int, tails[end]])
+}
+
+/// The length of the float at the start of `bytes`, or 0.
+fn float_len(bytes: &[u8]) -> usize {
+    let digits = |from: usize| digits_len(&bytes[from..], 10);
+    let sign = sign_len(bytes);
+    let whole = digits(sign);
+    let point = sign + whole;
+    if whole == 0 || !matches!(bytes.get(point), Some(b'.' | b',')) {
+        return 0;
+    }
+    let fraction = digits(point + 1);
+    if fraction == 0 {
+        return 0;
+    }
+    let end = point + 1 + fraction;
+    if !matches!(bytes.get(end), Some(b'e' | b'E')) {
+        return end;
+    }
+    let exponent = end + 1 + sign_len(&bytes[end + 1..]);
+    match digits(exponent) {
+        0 => end,
+        n => exponent + n,
+    }
+}
+
+/// `string:list_to_float/1`: `{Float, Rest}` or `{error, Reason}`.
+#[no_mangle]
+pub extern "C" fn mana_rt_scan_float(ctx: *mut ProcCtx, list: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if list != NIL && list & TAG_MASK != TAG_CONS {
+        return pair_term(ctx, b"error", atom_intern(b"not_a_list"));
+    }
+    let (bytes, tails) = list_prefix(list);
+    let end = float_len(&bytes);
+    let text = String::from_utf8_lossy(&bytes[..end]).replace(',', ".");
+    match text.parse::<f64>() {
+        Ok(f) if f.is_finite() => {
+            let f = box_float(ctx, f);
+            tuple_term(ctx, &[f, tails[end]])
+        }
+        _ => pair_term(ctx, b"error", atom_intern(b"no_float")),
     }
 }

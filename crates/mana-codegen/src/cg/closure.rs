@@ -1,29 +1,8 @@
-//! Closures: free variable analysis, closure objects, lambda lifting of
-//! `fun` and `letrec` bodies, and shims for top-level functions.
-//!
-//! Contract: a fun value is a boxed `[header | code | captures...]` object.
-//! Every fun body takes the closure as its last argument, after the
-//! arguments of the fun. The `apply` path checks the tag, the kind, and
-//! the arity before it makes the indirect call.
-
 use crate::*;
 
-/// Collapse a directly nested letrec chain (`letrec A in letrec B in ...`)
-/// into one group. Every member of the group sees every other member.
-///
 /// The Erlang compiler emits nested single-member letrecs for shared match
 /// continuations. It annotates them `letrec_goto`. The body of an inner
-/// label calls an outer label. After lambda lifting, the lifted inner body
-/// gets a fresh scope. That scope does not see the outer label, so the
-/// call does not resolve.
-///
-/// The merged group makes every label a sibling of every other label.
-/// This visibility is a superset of the original visibility, where outer
-/// labels are defined first. Therefore the merge is safe.
-///
-/// The loop stops when a bound name collides with a name in the group. It
-/// also stops when the body is not directly another letrec, that is, when
-/// something is bound between the letrecs.
+/// label calls an outer label.
 pub(crate) fn flatten_letrec<'a>(
     defs: &[(FunName, Fun)],
     body: &'a Expr,
@@ -120,6 +99,10 @@ pub(crate) fn free_vars(e: &Expr, bound: &mut HashSet<String>, out: &mut BTreeSe
                     .into_iter()
                     .filter(|v| bound.insert(v.clone()))
                     .collect();
+                // A segment size can name a variable of the same pattern.
+                for p in &c.patterns {
+                    p.for_each_expr(&mut |x| free_vars(x, bound, out));
+                }
                 free_vars(&c.guard, bound, out);
                 free_vars(&c.body, bound, out);
                 for v in added {
@@ -130,7 +113,10 @@ pub(crate) fn free_vars(e: &Expr, bound: &mut HashSet<String>, out: &mut BTreeSe
         Expr::Binary(segs) => {
             for s in segs {
                 free_vars(&s.value, bound, out);
-                s.spec.iter().for_each(|x| free_vars(x, bound, out));
+                s.spec
+                    .exprs()
+                    .into_iter()
+                    .for_each(|x| free_vars(x, bound, out));
             }
         }
         Expr::Map { pairs, update } => {
@@ -189,39 +175,101 @@ pub(crate) fn pattern_vars(p: &Pattern, out: &mut Vec<String>) {
     }
 }
 
+/// The functions that `e` calls and does not define.
+pub(crate) fn free_funs(e: &Expr) -> Vec<FunName> {
+    let mut edges = Vec::new();
+    collect_edges(e, &mut edges, &mut HashSet::new());
+    edges
+        .into_iter()
+        .filter_map(|e| match e {
+            Edge::Local(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
+pub(crate) fn has_captures(fun: &Fun, letrec_bound: &HashSet<FunName>) -> bool {
+    let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
+    let mut free = BTreeSet::new();
+    free_vars(&fun.body, &mut bound, &mut free);
+    !free.is_empty()
+        || (!letrec_bound.is_empty()
+            && free_funs(&fun.body)
+                .iter()
+                .any(|f| letrec_bound.contains(f)))
+}
+
+/// The variable for a closure that codegen makes, which the source does not name.
+pub(crate) fn is_closure_var(name: &str) -> bool {
+    name.starts_with("closure$")
+}
+
+/// The order of the captures on BEAM: `_1` is a number there, and numbers come
+/// first. The closures that codegen makes come last.
+fn capture_order(name: &String) -> (bool, u64, &str) {
+    match name.strip_prefix('_').map(str::parse) {
+        Some(Ok(number)) => (false, number, ""),
+        _ => (is_closure_var(name), u64::MAX, name),
+    }
+}
+
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// Compile any `apply`. If `tail` is set, this pops the frame just before
-    /// the call. Returns the call site and a flag that says if the callee can
-    /// raise. A tail call propagates the sentinel through the return value at
-    /// no cost. A non-tail caller must `check_exc`.
+    /// The variables that the functions capture, and the letrec functions of
+    /// `scope` that they call. A closure of such a function is a capture too.
+    pub(crate) fn captures<'a>(
+        &self,
+        funs: impl Iterator<Item = &'a Fun>,
+        scope: &Scope<'ctx>,
+    ) -> (Vec<String>, Vec<(FunName, LetrecFun)>) {
+        let mut vars: BTreeSet<String> = BTreeSet::new();
+        let mut called: BTreeMap<FunName, LetrecFun> = BTreeMap::new();
+        for fun in funs {
+            let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
+            free_vars(&fun.body, &mut bound, &mut vars);
+            if !scope.funs.is_empty() {
+                called.extend(
+                    free_funs(&fun.body)
+                        .into_iter()
+                        .filter_map(|f| scope.funs.get(&f).cloned().map(|lf| (f, lf))),
+                );
+            }
+        }
+        vars.extend(called.values().map(|lf| lf.closure.clone()));
+        let mut vars: Vec<String> = vars.into_iter().collect();
+        vars.sort_by(|a, b| capture_order(a).cmp(&capture_order(b)));
+        (vars, called.into_iter().collect())
+    }
+
     pub(crate) fn compile_apply(
         &self,
         f: FunctionValue<'ctx>,
-        target: &ApplyTarget,
-        args: &[Expr],
+        e: &Expr,
         scope: &mut Scope<'ctx>,
         tail: bool,
     ) -> CgResult<(CallSiteValue<'ctx>, bool)> {
+        let Expr::Apply { target, args } = e else {
+            unreachable!("the caller matches an apply");
+        };
+        let leave = |scope: &mut Scope<'ctx>| match tail {
+            true => self.pop_frame(),
+            false => self.clear_dead(e, scope),
+        };
         match target {
             ApplyTarget::LocalFun(fname) => {
-                if let Some((lf, cl_slot)) = scope.funs.get(fname).copied() {
+                if let Some(LetrecFun { index, closure }) = scope.funs.get(fname).cloned() {
+                    let lf = self.lifted.borrow()[index];
                     let mut argv = self.eval_args(f, args, scope)?;
-                    let closure = self.reload(cl_slot)?;
-                    argv.push(closure.into());
-                    if tail {
-                        self.pop_frame()?;
-                    }
+                    argv.push(self.read_var(scope, &closure)?.into());
+                    leave(scope)?;
                     let call = self.call_compiled(lf, &argv, "call", tail)?;
-                    Ok((call, true)) // letrec bodies: assume that they can raise
+                    Ok((call, true))
                 } else {
                     let callee = self.local_fn(fname)?;
                     let may_raise = self
                         .raise_set
                         .contains(&(self.module_name.clone(), fname.clone()));
                     let argv = self.eval_args(f, args, scope)?;
-                    if tail {
-                        self.pop_frame()?;
-                    }
+                    leave(scope)?;
                     let call = self.call_compiled(callee, &argv, "call", false)?;
                     Ok((call, may_raise))
                 }
@@ -229,20 +277,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ApplyTarget::Var(v) => {
                 let argv = self.eval_args(f, args, scope)?;
                 let fun_val = self.read_var(scope, v)?;
-                // A musttail releases this frame before the callee runs. Unlink
-                // the root frame first, as in the LocalFun arms above. If not,
-                // the GC of the callee walks a dead alloca.
-                if tail {
-                    self.pop_frame()?;
-                }
+                leave(scope)?;
                 let call = self.compile_apply_value(f, fun_val, &argv, args.len(), tail)?;
                 Ok((call, true))
             }
         }
     }
 
-    /// Apply a fun value. Check the tag, the kind, and the arity. Then make
-    /// an indirect call with `(ctx, args..., closure)`.
     pub(crate) fn compile_apply_value(
         &self,
         f: FunctionValue<'ctx>,
@@ -251,6 +292,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         nargs: usize,
         tail: bool,
     ) -> CgResult<CallSiteValue<'ctx>> {
+        let mut full_args = argv.to_vec();
+        full_args.push(fun_val.into());
+
         let bad = self.ctx.append_basic_block(f, "badfun");
         let check_hdr = self.ctx.append_basic_block(f, "fun.hdr");
         let good = self.ctx.append_basic_block(f, "fun.call");
@@ -285,11 +329,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
         self.builder.position_at_end(bad);
         {
-            let reason = self.eternal_pair("badfun", fun_val)?;
-            let class = self.atom_term("error")?;
-            let ctx = self.ctx_val();
-            self.mem_store(ctx, CTX_EXC_CLASS, class, MemKind::Ctx)?;
-            self.mem_store(ctx, CTX_EXC_REASON, reason, MemKind::Ctx)?;
+            let mut packed = self.pack_args(&full_args)?;
+            packed.push(self.i64t.const_int(nargs as u64, false).into());
+            self.builder
+                .build_call(
+                    self.rt_fn("mana_rt_bad_fun", || self.c_fn_type(NREG + 1)),
+                    &packed,
+                    "",
+                )
+                .map_err(be)?;
             let target = self.unwind_target(f)?;
             self.builder
                 .build_unconditional_branch(target)
@@ -302,14 +350,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .builder
             .build_int_to_ptr(code, self.ptrt, "code.ptr")
             .map_err(be)?;
-        let mut full_args = argv.to_vec();
-        full_args.push(fun_val.into());
         let packed = self.pack_args(&full_args)?;
         let call = self
             .builder
             .build_indirect_call(self.term_fn_type(nargs + 1), code_ptr, &packed, "apply")
             .map_err(be)?;
-        // Fun bodies (lifts and shims) are tailcc with the uniform prototype.
         call.set_call_convention(Self::TAILCC);
         if tail {
             self.mark_tail(call);
@@ -317,9 +362,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(call)
     }
 
-    /// Build a boxed (tag 000) closure `[header | code | captures...]`. It
-    /// allocates first, then reads the captures from their variable bindings.
-    /// This order is safe because the allocation is the only GC point.
     pub(crate) fn make_closure(
         &self,
         code: FunctionValue<'ctx>,
@@ -331,9 +373,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ((capture_names.len() as u64) << 16) | ((arity as u64) << 8) | KIND_FUN,
             false,
         );
-        // A fun without captures is a static constant per code pointer, with
-        // no allocation. This is safe: forward_major/minor pass non-heap
-        // boxed terms through.
         if capture_names.is_empty() {
             let sym = format!("mana_fun.{}", code.get_name().to_string_lossy());
             let g = match self.module.get_global(&sym) {
@@ -350,7 +389,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     g.set_initializer(&init);
                     g.set_constant(true);
                     g.set_alignment(8);
-                    g.set_linkage(Linkage::LinkOnceODR);
+                    share(g);
                     g
                 }
             };
@@ -381,6 +420,45 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(be)
     }
 
+    pub(crate) fn external_fun(
+        &self,
+        shim: FunctionValue<'ctx>,
+        module: &str,
+        fun: &FunName,
+    ) -> CgResult<IntValue<'ctx>> {
+        let sym = format!("mana_xfun.{}", mangle(module, fun));
+        let g = match self.module.get_global(&sym) {
+            Some(g) => g,
+            None => {
+                let header = FUN_EXTERNAL | (2 << 16) | ((fun.arity as u64) << 8) | KIND_FUN;
+                let atom = |name: &str| {
+                    self.atom_global(name)
+                        .as_pointer_value()
+                        .const_to_int(self.i64t)
+                        .const_add(self.i64t.const_int(TAG_ATOM, false))
+                };
+                let init = self.ctx.const_struct(
+                    &[
+                        self.i64t.const_int(header, false).into(),
+                        shim.as_global_value().as_pointer_value().into(),
+                        atom(module).into(),
+                        atom(&fun.name).into(),
+                    ],
+                    false,
+                );
+                let g = self.module.add_global(init.get_type(), None, &sym);
+                g.set_initializer(&init);
+                g.set_constant(true);
+                g.set_alignment(8);
+                share(g);
+                g
+            }
+        };
+        self.builder
+            .build_ptr_to_int(g.as_pointer_value(), self.i64t, "fun.external")
+            .map_err(be)
+    }
+
     pub(crate) fn declare_lift(&self, hint: &str, arity: usize) -> usize {
         let n = self.lift_counter.get();
         self.lift_counter.set(n + 1);
@@ -397,61 +475,57 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         lifted.len() - 1
     }
 
-    /// Lift a letrec group. The members share one capture environment and
-    /// call each other directly. Returns the scope extended with the funs of
-    /// the group.
     pub(crate) fn bind_letrec(
         &self,
         _f: FunctionValue<'ctx>,
         defs: &[(FunName, Fun)],
         scope: &Scope<'ctx>,
     ) -> CgResult<Scope<'ctx>> {
-        let mut free: BTreeSet<String> = BTreeSet::new();
-        for (_, fun) in defs {
-            let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
-            free_vars(&fun.body, &mut bound, &mut free);
-        }
-        let free: Vec<String> = free.into_iter().collect();
-
+        let mut defs = defs.to_vec();
+        thread_zip_loops(&mut defs)?;
         let indices: Vec<usize> = defs
             .iter()
             .map(|(fname, fun)| {
                 self.declare_lift(&format!("{}_{}", fname.name, fname.arity), fun.params.len())
             })
             .collect();
-        let sibs: Vec<(FunName, usize)> = defs
-            .iter()
-            .map(|(fname, _)| fname.clone())
-            .zip(indices.iter().copied())
-            .collect();
+        self.letrec_funs
+            .borrow_mut()
+            .extend(defs.iter().map(|(fname, _)| fname.clone()));
 
-        // The whole group shares one closure object for direct calls. Its
-        // code pointer (the first member) is never used through apply.
+        // The group shadows functions of the same name around it.
+        let mut outer = scope.clone();
+        for (fname, _) in &defs {
+            outer.funs.remove(fname);
+        }
+        let (captures, mut funs) = self.captures(defs.iter().map(|(_, fun)| fun), &outer);
+        let closure = format!("closure${}", indices[0]);
+        funs.extend(defs.iter().zip(&indices).map(|((fname, _), &index)| {
+            let closure = closure.clone();
+            (fname.clone(), LetrecFun { index, closure })
+        }));
+
         let first = self.lifted.borrow()[indices[0]];
-        let closure = self.make_closure(first, defs[0].1.params.len(), &free, scope)?;
-        let cl_slot = self.spill(closure)?;
+        let term = self.make_closure(first, defs[0].1.params.len(), &captures, scope)?;
+        let slot = self.spill(term)?;
 
-        for ((_, fun), idx) in defs.iter().zip(indices.iter()) {
+        for ((_, fun), &f_index) in defs.iter().zip(&indices) {
             self.pending.borrow_mut().push(Lift {
-                f_index: *idx,
+                f_index,
                 params: fun.params.clone(),
-                captures: free.clone(),
-                sibs: sibs.clone(),
+                captures: captures.clone(),
+                own_closure: Some(closure.clone()),
+                funs: funs.clone(),
                 body: fun.body.clone(),
             });
         }
 
         let mut inner = scope.clone();
-        for (fname, idx) in &sibs {
-            let lf = self.lifted.borrow()[*idx];
-            inner.funs.insert(fname.clone(), (lf, cl_slot));
-        }
+        inner.vars.insert(closure, Binding::Slot(slot));
+        inner.funs.extend(funs);
         Ok(inner)
     }
 
-    /// Build a shim that adapts a plain top-level function to the closure
-    /// calling convention. The shim is frameless: it holds no live terms
-    /// across the call.
     pub(crate) fn fun_shim(
         &self,
         module: Option<&str>,
@@ -462,32 +536,26 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if let Some(existing) = self.module.get_function(&sym) {
             return Ok(existing);
         }
-        // A fun capture of a missing module follows BEAM: build the shim as
-        // a stub that aborts if it is ever called. An Err here leaks a
-        // bodyless linkonce declaration and poisons the whole caller.
         if module.is_some()
-            && !is_bif_module(target_mod)
-            && self.missing_modules.borrow().contains(target_mod)
+            && !is_bif(target_mod, &fname.name, fname.arity)
+            && self.is_missing(target_mod, &fname.name, fname.arity)
         {
             let shim = self.declare_compiled(&sym, fname.arity + 1);
-            shim.set_linkage(Linkage::LinkOnceODR);
+            share(shim.as_global_value());
             let saved_bb = self.builder.get_insert_block();
-            let msg = format!(
-                "fun {}:{}/{}: module '{}' is not compiled",
-                target_mod, fname.name, fname.arity, target_mod
-            );
-            self.emit_unsupported_stub(shim, &msg)?;
+            let call = format!("{}:{}/{}", target_mod, fname.name, fname.arity);
+            self.emit_missing_fun(shim, &call)?;
             if let Some(bb) = saved_bb {
                 self.builder.position_at_end(bb);
             }
             return Ok(shim);
         }
         let shim = self.declare_compiled(&sym, fname.arity + 1);
-        shim.set_linkage(Linkage::LinkOnceODR);
+        share(shim.as_global_value());
 
-        // A BIF-module target has no symbol to forward to. Give the shim a
-        // real compiled body that calls the BIF.
-        if module.is_some() && is_bif_module(target_mod) {
+        if module.is_some()
+            && (is_bif(target_mod, &fname.name, fname.arity) || is_native_module(target_mod))
+        {
             let params: Vec<String> = (0..fname.arity).map(|i| format!("_bifshim{}", i)).collect();
             let body = Expr::Call {
                 module: target_mod.to_string(),
@@ -501,11 +569,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let saved_frame = self.cur_frame.get();
             let saved_slots = self.var_slots.borrow().clone();
             let saved_next = self.next_slot.get();
-            let saved_cap = self.slot_cap.get();
+            let saved_alloca = self.frame_alloca.get();
             let saved_peak = self.peak_slot.get();
+            let saved_used = self.used_slot.get();
+            let saved_filled = self.filled_slots.take();
             let saved_memset = self.frame_memset.get();
             let saved_len_store = self.frame_len_store.get();
             let saved_skip = self.frame_skip.get();
+            let saved_fun = self.cur_fun.take();
 
             let entry = self.ctx.append_basic_block(shim, "entry");
             self.builder.position_at_end(entry);
@@ -514,7 +585,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.propagate_bb.set(None);
             self.setup_frame(&body, &params, &[])?;
             let mut scope = Scope::default();
-            // The shim signature is `args + closure`, that is, arity + 1 terms.
             for (i, p) in params.iter().enumerate() {
                 let v = self.param_at(shim, i, fname.arity + 1)?;
                 self.bind_var(&mut scope, p, v)?;
@@ -528,16 +598,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.cur_frame.set(saved_frame);
             *self.var_slots.borrow_mut() = saved_slots;
             self.next_slot.set(saved_next);
-            self.slot_cap.set(saved_cap);
+            self.frame_alloca.set(saved_alloca);
             self.peak_slot.set(saved_peak);
+            self.used_slot.set(saved_used);
+            self.filled_slots.replace(saved_filled);
             self.frame_memset.set(saved_memset);
             self.frame_len_store.set(saved_len_store);
             self.frame_skip.set(saved_skip);
+            self.cur_fun.replace(saved_fun);
             if let Err(e) = r {
-                // The fun captures an unsupported BIF. The shim raises at run
-                // time if the fun is ever called.
                 let msg = format!("fun {}:{}/{}: {}", target_mod, fname.name, fname.arity, e);
-                eprintln!("manac: warning: {} stubbed", msg);
+                self.warn(format!("{} stubbed", msg));
                 self.emit_unsupported_stub(shim, &msg)?;
             }
             if let Some(bb) = saved_bb {
@@ -555,8 +626,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let saved = self.builder.get_insert_block();
         let bb = self.ctx.append_basic_block(shim, "entry");
         self.builder.position_at_end(bb);
-        // Pass ctx and the args. Drop the trailing closure param of the shim
-        // (the shim has arity+1 params).
         let mut argv: Vec<BasicMetadataValueEnum> = vec![shim.get_nth_param(0).unwrap().into()];
         for i in 0..fname.arity {
             argv.push(self.param_at(shim, i, fname.arity + 1)?.into());

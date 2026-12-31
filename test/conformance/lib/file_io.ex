@@ -68,6 +68,19 @@ defmodule Conf.File do
     # exclusive create
     IO.puts(inspect(elem(:file.open(String.to_charlist(p), [:write, :exclusive]), 0)))
 
+    # A symlink is itself for lstat, and rm_rf removes it but not its target.
+    keep = @dir <> "_keep"
+    File.rm_rf!(keep)
+    File.mkdir_p!(keep)
+    File.write!(Path.join(keep, "precious"), "x")
+    link = Path.join(@dir, "link")
+    :ok = File.ln_s(keep, link)
+    IO.inspect({File.lstat!(link).type, File.stat!(link).type})
+    IO.inspect(elem(:file.read_link_info(String.to_charlist(link)), 1) |> elem(2))
+    IO.inspect(File.rm_rf!(link))
+    IO.inspect({File.ls!(keep), File.exists?(link)})
+    File.rm_rf!(keep)
+
     # cleanup
     IO.puts(inspect(File.rm(Path.join(@dir, "a2.txt"))))
     IO.puts(inspect(File.rmdir(Path.join(@dir, "sub"))))

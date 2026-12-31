@@ -1,17 +1,31 @@
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// Lower a call to a BIF module (`erlang`, `maps`, `file`, ...).
-    ///
-    /// A call into a module other than `erlang` goes to its own lowering
-    /// method first. The `erlang` BIFs live in `bif_erlang.rs` as family
-    /// methods. A family method returns `None` when it does not know the
-    /// (name, arity) pair. No pair belongs to two families, so the chain
-    /// order does not matter. The chain evaluates the arguments once,
-    /// before the first family.
-    ///
-    /// Arithmetic can allocate bignums, but through `alloc_shared`. That is
-    /// never a GC point, so the may-gc analysis does not change.
+    /// Calls a runtime function that takes the context and terms and returns a
+    /// term or the exception sentinel.
+    pub(crate) fn call_runtime(
+        &self,
+        f: FunctionValue<'ctx>,
+        symbol: &str,
+        argv: &[IntValue<'ctx>],
+    ) -> CgResult<IntValue<'ctx>> {
+        let v = self.call_ctx(symbol, argv)?;
+        self.check_exc(f, v)
+    }
+
+    /// `call_runtime` without the check for an exception.
+    pub(crate) fn call_ctx(
+        &self,
+        symbol: &str,
+        argv: &[IntValue<'ctx>],
+    ) -> CgResult<IntValue<'ctx>> {
+        let callee = self.rt_fn(symbol, || self.c_fn_type(argv.len()));
+        let mut cargs: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+        cargs.extend(argv.iter().map(|&a| BasicMetadataValueEnum::from(a)));
+        let call = self.builder.build_call(callee, &cargs, "rt").map_err(be)?;
+        Ok(call_result(call)?.into_int_value())
+    }
+
     pub(crate) fn compile_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -20,14 +34,62 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
+        if !native_arities(module, name).contains(&args.len()) {
+            return self.compile_unsupported_bif(f, module, name, args, scope);
+        }
+        if let Some(symbol) = module_bif(module, name, args.len()) {
+            let mut argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+            // The length of the MAC, for the function without one.
+            if matches!((module, name), ("crypto", "mac" | "mac_final")) {
+                argv.push(self.i64t.const_zero());
+            }
+            return self.call_runtime(f, symbol, &argv);
+        }
         if module == "maps" {
             return self.compile_maps_bif(f, name, args, scope);
         }
         if module == "gen_tcp" || module == "inet" {
             return self.compile_tcp_bif(f, module, name, args, scope);
         }
-        if module == "crypto" {
-            return self.compile_crypto_bif(f, name, args, scope);
+        if takes_device(module, name, args.len()) && !is_standard_device(&args[0]) {
+            return self.compile_io_device_bif(f, module, name, args, scope);
+        }
+        if is_io_format(module, name, args.len()) {
+            // The device decides nothing but the target of put_chars, so it can
+            // be evaluated with the text.
+            let (device, format, fargs) = match args {
+                [format] => (None, format, Expr::Lit(Literal::Nil)),
+                [format, fargs] => (None, format, fargs.clone()),
+                [device, format, fargs] => (Some(device), format, fargs.clone()),
+                _ => unreachable!("is_io_format checks the arity"),
+            };
+            let text = Expr::Call {
+                module: "io_lib".into(),
+                name: io_lib_format().name,
+                args: vec![format.clone(), fargs],
+            };
+            let put_args: Vec<Expr> = device.cloned().into_iter().chain([text]).collect();
+            return self.compile_io_bif(f, "put_chars", &put_args, scope);
+        }
+        if module == "init" {
+            // A native binary has no emulator flags.
+            return match (name, args.len()) {
+                ("get_arguments", 0) => Ok(self.nil()),
+                ("get_plain_arguments", 0) => self.call_runtime(f, "mana_rt_plain_arguments", &[]),
+                ("stop", 0) => {
+                    let status = self.i64t.const_int(TAG_SMALL, false);
+                    self.call_runtime(f, "mana_rt_init_stop", &[status])
+                }
+                ("stop", 1) => {
+                    let argv = self.eval_siblings(f, &[&args[0]], scope)?;
+                    self.call_runtime(f, "mana_rt_init_stop", &argv)
+                }
+                ("get_argument", 1) => {
+                    let argv = self.eval_siblings(f, &[&args[0]], scope)?;
+                    self.call_runtime(f, "mana_rt_init_argument", &argv)
+                }
+                _ => self.emit_missing_call_abort(f, module, name, args.len()),
+            };
         }
         if module == "io" {
             return self.compile_io_bif(f, name, args, scope);
@@ -36,13 +98,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return self.compile_unicode_bif(f, name, args, scope);
         }
         if module == "persistent_term" {
-            return self.compile_pt_bif(f, name, args, scope);
+            return self.compile_pt_get(f, args, scope);
         }
         if module == "code" {
             return self.compile_code_bif(f, name, args, scope);
-        }
-        if module == "io_lib" {
-            return self.compile_io_lib_bif(f, name, args, scope);
         }
         if module == "math" {
             return self.compile_math_bif(f, name, args, scope);
@@ -51,75 +110,27 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return self.compile_re_bif(f, name, args, scope);
         }
         if module == "timer" {
-            return self.compile_timer_bif(f, name, args, scope);
+            // `start/0`. The program starts the server before the entry.
+            return self.atom_term("ok");
         }
         if module == "ets" {
             return self.compile_ets_bif(f, name, args, scope);
         }
-        if module == "application" {
-            return self.compile_application_bif(f, name, args, scope);
-        }
-        if module == "net_kernel" && name == "monitor_nodes" {
-            // There is one node, forever. A subscription to node events is a
-            // no-op. The init of pg calls this. The rest of net_kernel still
-            // raises.
+        if module == "net_kernel" {
             self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            return self.atom_term("ok");
+            return self.atom_term(match name {
+                "dflag_unicode_io" => "true",
+                _ => "ok",
+            });
         }
         if module == "zlib" {
             if let Some(v) = self.compile_zlib_bif(f, name, args, scope)? {
                 return Ok(v);
             }
-            // An unhandled zlib name falls through to the raise arm below.
         }
-        if matches!(
-            module,
-            "erts_internal"
-                | "elixir_erl"
-                | "erl_eval"
-                | "beam_lib"
-                | "global"
-                | "global_group"
-                | "net_kernel"
-                | "zlib"
-        ) {
-            // These modules are BEAM, compiler, or distribution internals. The
-            // call compiles to a runtime raise, so the whole caller stays
-            // compilable. Reached code often touches these modules only on
-            // branches that never run, for example the {global, Name} arm of
-            // GenServer.whereis. The args are evaluated.
-            self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            let module_atom = self.atom_term(module)?;
-            let reason = self.eternal_pair("unsupported", module_atom)?;
-            let class = self.atom_term("error")?;
-            let ctx = self.ctx_val();
-            self.mem_store(ctx, CTX_EXC_CLASS, class, MemKind::Ctx)?;
-            self.mem_store(ctx, CTX_EXC_REASON, reason, MemKind::Ctx)?;
-            let target = self.unwind_target(f)?;
-            self.builder
-                .build_unconditional_branch(target)
-                .map_err(be)?;
-            let dead = self.ctx.append_basic_block(f, "unsup.dead");
-            self.builder.position_at_end(dead);
-            return Ok(self.i64t.get_undef());
+        if module == "file" {
+            return self.compile_file_bif(f, name, args, scope);
         }
-        if module == "file" || module == "prim_file" {
-            return self.compile_file_bif(f, module, name, args, scope);
-        }
-        if module == "logger" {
-            // Logging is disabled in mana binaries. allow/2 returns false, which
-            // prunes every emit path. Every other name is an ok no-op. The args
-            // are still evaluated. TODO(logger): write a real stderr handler.
-            self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            return match name {
-                "allow" => self.atom_term("false"),
-                // Logger.metadata matches on undefined | map.
-                "get_process_metadata" => self.atom_term("undefined"),
-                _ => self.atom_term("ok"),
-            };
-        }
-        // Raising BIFs: the reason terms use the eternal allocator, so a raise
-        // path is not a GC point.
         if matches!(
             (name, args.len()),
             ("error", 1) | ("error", 2) | ("exit", 1) | ("throw", 1)
@@ -128,18 +139,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return Ok(self.i64t.get_undef());
         }
         if name == "error" && args.len() == 3 {
-            // TODO(stacktraces): error/3 drops the error_info options. They only
-            // affect stacktrace decoration.
-            self.compile_raise(f, "error", &args[..1], scope)?;
+            self.compile_raise(f, "error", args, scope)?;
             return Ok(self.i64t.get_undef());
         }
         if name == "nif_error" {
-            // A nif stub without a native override raises like error/1.
             self.compile_raise(f, "error", &args[..1], scope)?;
             return Ok(self.i64t.get_undef());
         }
 
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+        let mut argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
 
         if let Some(v) = self.bif_arith(f, name, &argv)? {
             return Ok(v);
@@ -162,6 +170,53 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if let Some(v) = self.bif_lists_tuples_maps(f, name, &argv)? {
             return Ok(v);
         }
-        Err(format!("unsupported BIF erlang:{}/{}", name, argv.len()))
+        let small = |n: u64| self.i64t.const_int((n << 3) | TAG_SMALL, false);
+        match (name, argv.len()) {
+            ("make_tuple", 2) | ("external_size", 1) => argv.push(self.nil()),
+            ("crc32", 1) => argv.insert(0, small(0)),
+            ("adler32", 1) => argv.insert(0, small(1)),
+            ("time_offset", 0) => argv.push(self.atom_term("native")?),
+            _ => {}
+        }
+        if let Some(symbol) = runtime_bif(name, argv.len()) {
+            return self.call_runtime(f, symbol, &argv);
+        }
+        Err(format!("unsupported BIF {module}:{name}/{}", args.len()))
+    }
+
+    /// Compiles a call of a function that is not in `NATIVE_FUNS`.
+    fn compile_unsupported_bif(
+        &self,
+        f: FunctionValue<'ctx>,
+        module: &str,
+        name: &str,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        let bif = format!("{module}:{name}/{}", args.len());
+        match module {
+            "init" => self.emit_missing_call_abort(f, module, name, args.len()),
+            // The caller can catch this error.
+            "elixir_erl" | "erl_eval" | "beam_lib" | "global" | "global_group" | "net_kernel"
+            | "zlib" => {
+                self.warn(format!(
+                    "{}: call of {bif} stubbed (unsupported BIF)",
+                    self.module_name
+                ));
+                self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+                let reason = self.reason_pair("unsupported", self.atom_term(&bif)?)?;
+                self.emit_raise(f, self.atom_term("error")?, reason)?;
+                Ok(self.i64t.get_undef())
+            }
+            // The rest of the function must compile.
+            _ => {
+                self.warn(format!(
+                    "{}: call of {bif} stubbed (unsupported BIF)",
+                    self.module_name
+                ));
+                self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+                self.emit_call_abort(f, &format!("unsupported BIF {bif}"))
+            }
+        }
     }
 }

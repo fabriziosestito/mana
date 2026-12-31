@@ -1,52 +1,64 @@
-//! Dynamic calls and code introspection: erlang:apply/2, erlang:apply/3,
-//! erlang:make_fun/3, module_info, and the `code` module BIFs. The world is
-//! closed. Only exported functions of compiled modules are callable. The
-//! binary is static, so "loaded" means compiled in. Every other target
-//! raises undef, like BEAM without the module loaded.
-
 use super::*;
 
-// The behaviours table holds (module_atom, behaviour_atom) raw-pointer pairs.
 extern "C" {
-    static __start_mana_behaviours: u64;
-    static __stop_mana_behaviours: u64;
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$start$__DATA$mana_attributes"
+    )]
+    static __start_mana_attributes: u64;
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$end$__DATA$mana_attributes"
+    )]
+    static __stop_mana_attributes: u64;
 }
 
-pub(crate) fn behaviours_of(m: u64) -> Vec<u64> {
-    let mut out = Vec::new();
-    unsafe {
-        let start = &raw const __start_mana_behaviours;
-        let stop = &raw const __stop_mana_behaviours;
-        let n = (stop as usize - start as usize) / 16;
-        for i in 0..n {
-            let e = start.add(2 * i);
-            // A self-referential pair is the section anchor, not data.
-            if *e | TAG_ATOM == m && *e.add(1) != *e {
-                out.push(*e.add(1) | TAG_ATOM);
-            }
-        }
-    }
-    out
+/// The attributes of a compiled module, as `module_info(attributes)` returns them.
+/// The attribute `vsn` that the compiler of Erlang adds is not among them.
+fn attributes_of(m: u64) -> u64 {
+    let start = &raw const __start_mana_attributes;
+    let stop = &raw const __stop_mana_attributes;
+    let words = (stop as usize - start as usize) / 8;
+    let entries = unsafe { std::slice::from_raw_parts(start, words) };
+    let entry = entries
+        .chunks_exact(2)
+        .find(|entry| entry[0] | TAG_ATOM == m);
+    entry.map_or(NIL, |entry| entry[1])
 }
 
-// Closed-world export table. Codegen plants one entry per exported function
-// in the `mana_exports` ELF section. Atoms are deduplicated program-wide, so
-// the lookup is by tagged-word identity.
 extern "C" {
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$start$__DATA$mana_exports"
+    )]
     static __start_mana_exports: u64;
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$end$__DATA$mana_exports"
+    )]
     static __stop_mana_exports: u64;
 }
 
-/// Export entry (codegen, `mana_exports` section, 5 words): {mod atom, fun
-/// atom, arity, c_code, fun_code}. The first two words are raw pointers to
-/// the atom structs. `c_code` is the C-ABI wrapper that the runtime calls
-/// directly (apply/3, spawn MFA). `fun_code` is the uniform `tailcc` closure
-/// shim (`args ++ [fun]`) that fun objects from make_fun/3 carry. Compiled
-/// code calls fun code with the tailcc convention. A C pointer in that slot
-/// mismatches the callee-pop and jumps into garbage.
+/// The `ccc` wrapper of an export. It takes `ctx` and then the arguments.
+#[derive(Clone, Copy)]
+pub(crate) struct CCode(usize);
+
+/// The `tailcc` body of a fun. Only `mana_call_fun` can call it.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub(crate) struct FunCode(usize);
+
+impl FunCode {
+    /// # Safety
+    /// `fun` must be a fun term.
+    pub(crate) unsafe fn of_fun(fun: u64) -> FunCode {
+        FunCode(unsafe { *(fun as *const u64).add(1) } as usize)
+    }
+}
+
 pub(crate) struct Export {
-    pub(crate) c_code: usize,
-    pub(crate) fun_code: usize,
+    c_code: CCode,
+    fun_code: FunCode,
 }
 
 pub(crate) fn exports() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), Export> {
@@ -65,8 +77,8 @@ pub(crate) fn exports() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), Expor
                     map.insert(
                         (m | TAG_ATOM, f | TAG_ATOM, a),
                         Export {
-                            c_code: c_code as usize,
-                            fun_code: fun_code as usize,
+                            c_code: CCode(c_code as usize),
+                            fun_code: FunCode(fun_code as usize),
                         },
                     );
                 }
@@ -76,17 +88,15 @@ pub(crate) fn exports() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), Expor
     })
 }
 
-/// Map from (mod, fun, arity) to the C-ABI code pointer, for the calls of
-/// the runtime itself.
-pub(crate) fn export_table() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), usize> {
-    static TABLE: std::sync::OnceLock<rustc_hash::FxHashMap<(u64, u64, u64), usize>> =
+pub(crate) fn export_table() -> &'static rustc_hash::FxHashMap<(u64, u64, u64), CCode> {
+    static TABLE: std::sync::OnceLock<rustc_hash::FxHashMap<(u64, u64, u64), CCode>> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| exports().iter().map(|(k, v)| (*k, v.c_code)).collect())
 }
 
+// Compiled code reads only the leading ProcCtx fields, never `Global`.
+#[allow(improper_ctypes)]
 extern "C" {
-    /// Codegen emits this C-ABI trampoline in the entry module. It forwards
-    /// the uniform argument words into a `tailcc` fun body.
     fn mana_call_fun(
         ctx: *mut ProcCtx,
         x0: u64,
@@ -94,25 +104,22 @@ extern "C" {
         x2: u64,
         x3: u64,
         x4: u64,
-        code: usize,
+        code: FunCode,
     ) -> u64;
 }
 
-/// Calls the code of a fun object (uniform tailcc ABI) with `argv ++ [fun]`.
 pub(crate) unsafe fn call_fun_code(
     ctx: *mut ProcCtx,
-    code: usize,
+    code: FunCode,
     argv: &[u64],
     fun_term: u64,
 ) -> u64 {
-    let n = argv.len() + 1; // The extra word is the trailing closure.
+    let n = argv.len() + 1;
     let mut x = [0u64; NREG];
     if n <= NREG {
         x[..argv.len()].copy_from_slice(argv);
         x[argv.len()] = fun_term;
     } else {
-        // Arguments 0..NREG-2 go in registers. The rest, with the
-        // closure, go to the spill area.
         x[..NREG - 1].copy_from_slice(&argv[..NREG - 1]);
         let spill = unsafe { (*ctx).argv_spill };
         let rest: Vec<u64> = argv[NREG - 1..]
@@ -131,108 +138,74 @@ pub(crate) unsafe fn call_fun_code(
     unsafe { mana_call_fun(ctx, x[0], x[1], x[2], x[3], x[4], code) }
 }
 
-/// Calls compiled code with unpacked arguments. If `fun_term != 0`, `code`
-/// is a fun body (uniform tailcc ABI, through the trampoline, fun term
-/// trailing). Otherwise `code` is the C-ABI wrapper of an export (arities
-/// 0..8).
-pub(crate) unsafe fn call_dynamic(
-    ctx: *mut ProcCtx,
-    code: usize,
-    argv: &[u64],
-    fun_term: u64,
-) -> Option<u64> {
-    if fun_term != 0 {
-        return Some(unsafe { call_fun_code(ctx, code, argv, fun_term) });
-    }
+/// `a` has at most `INLINE_ARGS` elements.
+pub(crate) unsafe fn call_export(ctx: *mut ProcCtx, code: CCode, a: &[u64]) -> u64 {
     type C = *mut ProcCtx;
-    let a = argv;
-    let r = match (a.len(), fun_term != 0) {
-        (0, false) => std::mem::transmute::<usize, extern "C" fn(C) -> u64>(code)(ctx),
-        (1, false) => std::mem::transmute::<usize, extern "C" fn(C, u64) -> u64>(code)(ctx, a[0]),
-        (2, false) => {
-            std::mem::transmute::<usize, extern "C" fn(C, u64, u64) -> u64>(code)(ctx, a[0], a[1])
-        }
-        (3, false) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64) -> u64>(code)(
+    let code = code.0;
+    match a.len() {
+        0 => std::mem::transmute::<usize, extern "C" fn(C) -> u64>(code)(ctx),
+        1 => std::mem::transmute::<usize, extern "C" fn(C, u64) -> u64>(code)(ctx, a[0]),
+        2 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64) -> u64>(code)(ctx, a[0], a[1]),
+        3 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64) -> u64>(code)(
             ctx, a[0], a[1], a[2],
         ),
-        (4, false) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64) -> u64>(
+        4 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64) -> u64>(code)(
+            ctx, a[0], a[1], a[2], a[3],
+        ),
+        5 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64) -> u64>(code)(
+            ctx, a[0], a[1], a[2], a[3], a[4],
+        ),
+        6 => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64, u64) -> u64>(
             code,
-        )(ctx, a[0], a[1], a[2], a[3]),
-        (5, false) => {
-            std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64) -> u64>(code)(
-                ctx, a[0], a[1], a[2], a[3], a[4],
-            )
+        )(ctx, a[0], a[1], a[2], a[3], a[4], a[5]),
+        7 => {
+            std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64) -> u64>(
+                code,
+            )(ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6])
         }
-        (6, false) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5]),
-        (7, false) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6]),
-        (8, false) => std::mem::transmute::<
+        8 => std::mem::transmute::<
             usize,
             extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64, u64) -> u64,
         >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]),
-        (0, true) => {
-            std::mem::transmute::<usize, extern "C" fn(C, u64) -> u64>(code)(ctx, fun_term)
-        }
-        (1, true) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64) -> u64>(code)(
-            ctx, a[0], fun_term,
-        ),
-        (2, true) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64) -> u64>(code)(
-            ctx, a[0], a[1], fun_term,
-        ),
-        (3, true) => std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64) -> u64>(
-            code,
-        )(ctx, a[0], a[1], a[2], fun_term),
-        (4, true) => {
-            std::mem::transmute::<usize, extern "C" fn(C, u64, u64, u64, u64, u64) -> u64>(code)(
-                ctx, a[0], a[1], a[2], a[3], fun_term,
-            )
-        }
-        (5, true) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], fun_term),
-        (6, true) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5], fun_term),
-        (7, true) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6], fun_term),
-        (8, true) => std::mem::transmute::<
-            usize,
-            extern "C" fn(C, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64,
-        >(code)(
-            ctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], fun_term,
-        ),
-        _ => return None,
-    };
-    Some(r)
+        n => unreachable!("call_export with {n} arguments"),
+    }
 }
 
-/// Unpacks a proper list of at most 8 elements. Err(()) means the list is
-/// improper or too long.
-pub(crate) fn unpack_args(list: u64) -> Result<([u64; 8], usize), ()> {
-    let mut v = [0u64; 8];
+/// Calls with more arguments than this go through `apply_wide`.
+const INLINE_ARGS: usize = 8;
+
+/// The first `INLINE_ARGS` elements of a proper list, and its length.
+fn unpack_args(list: u64) -> Result<([u64; INLINE_ARGS], usize), ()> {
+    let mut v = [0u64; INLINE_ARGS];
+    let n = unpack_into(list, &mut v)?;
+    Ok((v, n))
+}
+
+fn unpack_into(list: u64, out: &mut [u64]) -> Result<usize, ()> {
     let mut n = 0;
     let mut cur = list;
     while cur != NIL {
-        if cur & TAG_MASK != TAG_CONS || n == 8 {
+        if cur & TAG_MASK != TAG_CONS {
             return Err(());
         }
         let p = (cur & !TAG_MASK) as *const u64;
         unsafe {
-            v[n] = *p;
+            if let Some(slot) = out.get_mut(n) {
+                *slot = *p;
+            }
             cur = *p.add(1);
         }
         n += 1;
     }
-    Ok((v, n))
+    Ok(n)
+}
+
+/// Not inlined: a frame of `apply_wide` holds `MAX_ARITY` words.
+#[inline(never)]
+unsafe fn apply_wide(ctx: *mut ProcCtx, code: FunCode, args: u64, fun_term: u64) -> u64 {
+    let mut argv = [0u64; MAX_ARITY];
+    let n = unpack_into(args, &mut argv).expect("proper argument list");
+    unsafe { call_fun_code(ctx, code, &argv[..n], fun_term) }
 }
 
 pub(crate) fn raise_undef(ctx: &mut ProcCtx) -> u64 {
@@ -241,9 +214,6 @@ pub(crate) fn raise_undef(ctx: &mut ProcCtx) -> u64 {
     EXC_SENTINEL
 }
 
-/// erlang:apply/3, closed world. Only exported functions of compiled modules
-/// are callable. Every other target is undef, like BEAM without the module
-/// loaded. Arities above 8 are TODO(apply-arity).
 #[no_mangle]
 pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -261,99 +231,75 @@ pub extern "C" fn mana_rt_apply3(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -
         }
         return raise_badarg(ctx);
     };
-    let Some(&code) = export_table().get(&(m, f, n as u64)) else {
-        // Dynamic calls into the BIF surface. Everywhere else these calls
-        // compile statically. This is the hot set, extended on demand.
-        if atom_bytes(m) == b"erlang" {
-            match (atom_bytes(f), n) {
-                (b"error", 1) | (b"exit", 1) | (b"throw", 1) => {
-                    let class = match atom_bytes(f) {
-                        b"error" => atom_error(),
-                        b"exit" => find_atom("exit").expect("exit atom"),
-                        _ => find_atom("throw").expect("throw atom"),
-                    };
-                    ctx.exc_class = class;
-                    ctx.exc_reason = argv[0];
-                    return EXC_SENTINEL;
-                }
-                (b"apply", 3) => return mana_rt_apply3(ctx, argv[0], argv[1], argv[2]),
-                (b"apply", 2) => return mana_rt_apply_fun(ctx, argv[0], argv[1]),
-                (b"send", 2) | (b"!", 2) => {
-                    mana_rt_send(ctx, argv[0], argv[1]);
-                    return argv[1];
-                }
-                (b"self", 0) => return make_pid(ctx.current),
-                _ => {}
-            }
-        }
-        // module_info is never compiled. This answers the introspection
-        // shapes that callers use: attributes gives the behaviours, module
-        // gives the atom.
+    let Some(export) = exports().get(&(m, f, n as u64)) else {
         if atom_bytes(f) == b"module_info" && module_is_compiled(m) {
             if n == 0 {
-                return NIL;
+                return module_info_all(ctx, m);
             }
             if n == 1 {
                 return module_info_item(ctx, m, argv[0]);
             }
         }
-        if std::env::var_os("MANA_DEBUG_UNDEF").is_some() {
+        let native = is_bif_module(atom_bytes(m));
+        if native || std::env::var_os("MANA_DEBUG_UNDEF").is_some() {
             eprintln!(
-                "mana: undef {}:{}/{}",
+                "mana: undef {}:{}/{}{}",
                 String::from_utf8_lossy(atom_bytes(m)),
                 String::from_utf8_lossy(atom_bytes(f)),
-                n
+                n,
+                if native {
+                    " (the compiler does not support it, or no code names it)"
+                } else {
+                    ""
+                }
             );
         }
-        return raise_undef(ctx);
+        raise_undef(ctx);
+        note_undef(ctx, m, f, args);
+        return EXC_SENTINEL;
     };
-    unsafe { call_dynamic(ctx, code, &argv[..n], 0).unwrap_or_else(|| raise_undef(ctx)) }
+    if n > INLINE_ARGS {
+        return unsafe { apply_wide(ctx, export.fun_code, args, NIL) };
+    }
+    unsafe { call_export(ctx, export.c_code, &argv[..n]) }
 }
 
-/// Introspection items shared by the module_info fallback in apply3 and by
-/// erlang:get_module_info/2. Compiled `__info__/1` clauses call the latter.
+fn module_info_all(ctx: &mut ProcCtx, m: u64) -> u64 {
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    for name in [&b"compile"[..], b"attributes", b"exports", b"module"] {
+        let item = atom_intern(name);
+        let value = module_info_item(roots.ctx, m, item);
+        let value = roots.push(value);
+        let t = alloc_nursery(roots.ctx, 3);
+        unsafe {
+            *t = (2 << 8) | KIND_TUPLE;
+            *t.add(1) = item;
+            *t.add(2) = roots.get(value);
+        }
+        roots.truncate(value);
+        roots.prepend(list, t as u64);
+    }
+    roots.get(list)
+}
+
 pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
+    if item & TAG_MASK != TAG_ATOM {
+        return raise_badarg(ctx);
+    }
     match atom_bytes(item) {
         b"module" => m,
-        b"attributes" => {
-            // The result is one [{behaviour, [B]}] per declared behaviour.
-            let bs = behaviours_of(m);
-            let saved = ctx.roots_head;
-            let mut fr = [0u64, 2, NIL, 0];
-            fr[0] = saved;
-            ctx.roots_head = fr.as_ptr() as u64;
-            for &b in bs.iter().rev() {
-                let inner = alloc_nursery(ctx, 2);
-                unsafe {
-                    *inner = b;
-                    *inner.add(1) = NIL;
-                }
-                let t = alloc_nursery(ctx, 3);
-                unsafe {
-                    *t = (2 << 8) | KIND_TUPLE;
-                    *t.add(1) = atom_intern(b"behaviour");
-                    *t.add(2) = inner as u64 | TAG_CONS;
-                }
-                fr[3] = t as u64;
-                let cell = alloc_nursery(ctx, 2);
-                unsafe {
-                    *cell = fr[3];
-                    *cell.add(1) = fr[2];
-                }
-                fr[2] = cell as u64 | TAG_CONS;
-            }
-            ctx.roots_head = saved;
-            fr[2]
-        }
+        b"attributes" => attributes_of(m),
         b"functions" | b"exports" => {
-            // The result holds the {name, arity} pairs from the export table.
-            // The sort by name and arity makes the order deterministic. BEAM
-            // does not specify the order.
             let mut fs: Vec<(u64, u64)> = export_table()
                 .keys()
                 .filter(|(km, _, _)| *km == m)
                 .map(|(_, kf, ka)| (*kf, *ka))
                 .collect();
+            // The export table leaves them out, because this file defines them.
+            let info = atom_intern(b"module_info");
+            fs.retain(|&(f, _)| f != info);
+            fs.extend([(info, 0), (info, 1)]);
             fs.sort_by(|a, b| atom_bytes(a.0).cmp(atom_bytes(b.0)).then(a.1.cmp(&b.1)));
             let saved = ctx.roots_head;
             let mut fr = [0u64, 2, NIL, 0];
@@ -364,7 +310,7 @@ pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
                 unsafe {
                     *t = (2 << 8) | KIND_TUPLE;
                     *t.add(1) = f;
-                    *t.add(2) = ((a << 3) as u64) | TAG_SMALL;
+                    *t.add(2) = (a << 3) | TAG_SMALL;
                 }
                 fr[3] = t as u64;
                 let cell = alloc_nursery(ctx, 2);
@@ -377,13 +323,21 @@ pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
             ctx.roots_head = saved;
             fr[2]
         }
-        _ => NIL,
+        // The binary does not keep the compile options, the hash or the NIFs.
+        b"compile" | b"md5" | b"native" | b"nifs" => NIL,
+        _ => raise_badarg(ctx),
     }
 }
 
-/// erlang:get_module_info/2. Compiled `__info__/1` clauses reach this from
-/// their attributes and compile arms. The useful arms answer. The rest
-/// return [].
+#[no_mangle]
+pub extern "C" fn mana_rt_get_module_info_all(ctx: *mut ProcCtx, m: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if m & TAG_MASK != TAG_ATOM {
+        return raise_badarg(ctx);
+    }
+    module_info_all(ctx, m)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_get_module_info(ctx: *mut ProcCtx, m: u64, item: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -393,81 +347,230 @@ pub extern "C" fn mana_rt_get_module_info(ctx: *mut ProcCtx, m: u64, item: u64) 
     module_info_item(ctx, m, item)
 }
 
-/// erlang:apply/2 calls a fun value with a runtime argument list.
 #[no_mangle]
 pub extern "C" fn mana_rt_apply_fun(ctx: *mut ProcCtx, fun: u64, args: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let Ok((argv, n)) = unpack_args(args) else {
         return raise_badarg(ctx);
     };
-    if fun & TAG_MASK != TAG_BOXED || fun == 0 {
-        return raise_badarg(ctx);
+    if n > INLINE_ARGS {
+        return match fun_arity(fun) {
+            Some(arity) if arity == n => unsafe {
+                apply_wide(ctx, FunCode::of_fun(fun), args, fun)
+            },
+            Some(_) => raise_badarity(ctx, fun, args),
+            None => raise_pair(ctx, atom_intern(b"badfun"), fun),
+        };
     }
-    let header = unsafe { *(fun as *const u64) };
-    if header & 0xff != KIND_FUN || (header >> 8) & 0xff != n as u64 {
-        // A wrong kind or arity raises a bare badarg. A badarity tuple
-        // carries a stacktrace-shaped payload that the runtime does not
-        // build. TODO(stacktraces) tracks this.
-        return raise_badarg(ctx);
-    }
-    let code = unsafe { *(fun as *const u64).add(1) } as usize;
-    unsafe { call_dynamic(ctx, code, &argv[..n], fun).unwrap_or_else(|| raise_badarg(ctx)) }
+    apply_fun(ctx, fun, &argv[..n])
 }
 
-// Code introspection. The binary is static, so "loaded" means compiled in.
+/// The arity of `fun`, or `None` if it is not a fun.
+pub(crate) fn fun_arity(fun: u64) -> Option<usize> {
+    if fun & TAG_MASK != TAG_BOXED || fun == 0 {
+        return None;
+    }
+    let header = unsafe { *(fun as *const u64) };
+    (header & 0xff == KIND_FUN).then_some((header >> 8) as usize & 0xff)
+}
+
+/// The result of `is_function/2` for an arity that no compiled fun has.
+#[no_mangle]
+pub extern "C" fn mana_rt_unused_arity(ctx: *mut ProcCtx, arity: u64) -> u64 {
+    match int_mag(arity) {
+        Some((false, _)) => known().false_a,
+        _ => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+/// `erlang:raise/3`. An invalid argument is not an exception: the result is
+/// the atom badarg.
+#[no_mangle]
+pub extern "C" fn mana_rt_raise(ctx: *mut ProcCtx, class: u64, reason: u64, trace: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let valid_class =
+        class & TAG_MASK == TAG_ATOM && matches!(atom_bytes(class), b"error" | b"exit" | b"throw");
+    if !valid_class || !is_stacktrace(trace) {
+        return known().badarg;
+    }
+    ctx.exc_class = class;
+    ctx.exc_reason = reason;
+    EXC_SENTINEL
+}
+
+/// The same test as `raise_3` in the BEAM runtime. It does not look at the
+/// arity or the arguments of an entry.
+fn is_stacktrace(mut trace: u64) -> bool {
+    let is_atom = |t: u64| t & TAG_MASK == TAG_ATOM;
+    while trace & TAG_MASK == TAG_CONS {
+        let cell = (trace & !TAG_MASK) as *const u64;
+        let (entry, next) = unsafe { (*cell, *cell.add(1)) };
+        let Some(entry) = tuple_elems(entry) else {
+            return false;
+        };
+        let location = match *entry {
+            [fun, _] if fun_arity(fun).is_some() => NIL,
+            [fun, _, location] if fun_arity(fun).is_some() => location,
+            [m, f, _] if is_atom(m) && is_atom(f) => NIL,
+            [m, f, _, location] if is_atom(m) && is_atom(f) => location,
+            _ => return false,
+        };
+        if location != NIL && location & TAG_MASK != TAG_CONS {
+            return false;
+        }
+        trace = next;
+    }
+    trace == NIL
+}
+
+pub(crate) fn apply_fun(ctx: &mut ProcCtx, fun: u64, args: &[u64]) -> u64 {
+    if fun_arity(fun) != Some(args.len()) {
+        return raise_bad_fun(ctx, fun, args);
+    }
+    unsafe { call_fun_code(ctx, FunCode::of_fun(fun), args, fun) }
+}
+
+/// Raises `{badfun, Fun}` or `{badarity, {Fun, Args}}`.
+fn raise_bad_fun(ctx: &mut ProcCtx, fun: u64, args: &[u64]) -> u64 {
+    if fun_arity(fun).is_none() {
+        return raise_pair(ctx, atom_intern(b"badfun"), fun);
+    }
+    let mut roots = Roots::new(ctx);
+    let fun = roots.push(fun);
+    for &a in args {
+        roots.push(a);
+    }
+    let list = roots.push(NIL);
+    for i in (0..args.len()).rev() {
+        let cell = roots.cons(fun + 1 + i, list);
+        roots.set(list, cell);
+    }
+    let (fun, list) = (roots.get(fun), roots.get(list));
+    raise_badarity(roots.ctx, fun, list)
+}
+
+fn raise_badarity(ctx: &mut ProcCtx, fun: u64, list: u64) -> u64 {
+    let mut roots = Roots::new(ctx);
+    let [fun, list] = [fun, list].map(|t| roots.push(t));
+    let p = alloc_nursery(roots.ctx, 6);
+    unsafe {
+        *p = (2 << 8) | KIND_TUPLE;
+        *p.add(1) = atom_intern(b"badarity");
+        *p.add(2) = p.add(3) as u64;
+        *p.add(3) = (2 << 8) | KIND_TUPLE;
+        *p.add(4) = roots.get(fun);
+        *p.add(5) = roots.get(list);
+    }
+    roots.ctx.exc_class = atom_error();
+    roots.ctx.exc_reason = p as u64;
+    EXC_SENTINEL
+}
+
+/// Raises the error of a call that found no code for `nargs` arguments. The
+/// arguments and the fun arrive as for the call itself.
+#[no_mangle]
+pub extern "C" fn mana_rt_bad_fun(
+    ctx: *mut ProcCtx,
+    x0: u64,
+    x1: u64,
+    x2: u64,
+    x3: u64,
+    x4: u64,
+    nargs: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let regs: [u64; NREG] = [x0, x1, x2, x3, x4];
+    let n = nargs as usize + 1;
+    let mut argv = if n <= NREG {
+        regs[..n].to_vec()
+    } else {
+        let spilled = unsafe { std::slice::from_raw_parts(ctx.argv_spill, n - (NREG - 1)) };
+        [&regs[..NREG - 1], spilled].concat()
+    };
+    let fun = argv.pop().unwrap();
+    raise_bad_fun(ctx, fun, &argv)
+}
+
+/// The length of a proper list of at most `max` elements.
+pub(crate) fn proper_list_len(list: u64, max: usize) -> Option<usize> {
+    let mut n = 0;
+    let mut cur = list;
+    while cur & TAG_MASK == TAG_CONS && n < max {
+        cur = unsafe { *((cur & !TAG_MASK) as *const u64).add(1) };
+        n += 1;
+    }
+    (cur == NIL).then_some(n)
+}
+
+/// Leaves the elements of `list` and then `fun` where a tail call of a fun with
+/// these arguments finds them. Returns the number of elements, or `None` if the
+/// list is improper or too long. Nothing collects before the call, so the
+/// terms need no roots.
+fn stage_args(ctx: &ProcCtx, list: u64, fun: u64) -> Option<usize> {
+    let n = proper_list_len(list, ARGV_SPILL_WORDS)?;
+    let regs = if n < NREG { n + 1 } else { NREG - 1 };
+    let mut cur = list;
+    for i in 0..=n {
+        let mut v = fun;
+        if i < n {
+            let p = (cur & !TAG_MASK) as *const u64;
+            unsafe {
+                v = *p;
+                cur = *p.add(1);
+            }
+        }
+        let word = if i < regs {
+            ARGV_REGS as usize + i
+        } else {
+            i - regs
+        };
+        unsafe { *ctx.argv_spill.add(word) = v };
+    }
+    Some(n)
+}
+
+/// The code for a tail call of `m:f`, or 0. It takes the arguments and an
+/// unused closure.
+#[no_mangle]
+pub extern "C" fn mana_rt_export_code(m: u64, f: u64, nargs: u64) -> u64 {
+    exports()
+        .get(&(m, f, nargs))
+        .map_or(0, |e| e.fun_code.0 as u64)
+}
+
+/// Stages the arguments for a tail call of `m:f` and returns its code. After a
+/// 0, `mana_rt_apply3` makes the call or raises.
+#[no_mangle]
+pub extern "C" fn mana_rt_apply3_code(ctx: *mut ProcCtx, m: u64, f: u64, args: u64) -> u64 {
+    match stage_args(unsafe { &*ctx }, args, NIL) {
+        Some(n) => mana_rt_export_code(m, f, n as u64),
+        None => 0,
+    }
+}
+
+/// As `mana_rt_apply3_code`, for a fun and `mana_rt_apply_fun`.
+#[no_mangle]
+pub extern "C" fn mana_rt_apply_fun_code(ctx: *mut ProcCtx, fun: u64, args: u64) -> u64 {
+    match stage_args(unsafe { &*ctx }, args, fun) {
+        Some(n) if fun_arity(fun) == Some(n) => unsafe { FunCode::of_fun(fun) }.0 as u64,
+        _ => 0,
+    }
+}
 
 pub(crate) fn module_is_compiled(m: u64) -> bool {
-    if m & TAG_MASK == TAG_ATOM && is_cut_module(atom_bytes(m)) {
+    if m & TAG_MASK == TAG_ATOM && is_bif_module(atom_bytes(m)) {
         return true;
     }
-    // The set of module atoms with at least one export, built once. This
-    // path serves code:ensure_loaded and function_exported?, which Plug and
-    // Phoenix call per request. A scan of the whole export table on each
-    // call cost ~4% of a request.
     static MODULES: std::sync::OnceLock<rustc_hash::FxHashSet<u64>> = std::sync::OnceLock::new();
     MODULES
         .get_or_init(|| export_table().keys().map(|&(em, _, _)| em).collect())
         .contains(&m)
 }
 
-/// Modules that the compiler implements natively (BIF cuts) or compiles as
-/// runtime raises. They have no export-table entries, but they "exist" for
-/// code:ensure_loaded and is_loaded. Phoenix.PubSub probes :persistent_term
-/// this way. This list MUST stay in sync with is_bif_module in codegen and
-/// with the unimplemented-raise list.
-pub(crate) fn is_cut_module(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"erlang"
-            | b"maps"
-            | b"io"
-            | b"unicode"
-            | b"persistent_term"
-            | b"code"
-            | b"io_lib"
-            | b"logger"
-            | b"ets"
-            | b"application"
-            | b"prim_file"
-            | b"file"
-            | b"math"
-            | b"re"
-            | b"timer"
-            | b"gen_tcp"
-            | b"inet"
-            | b"crypto"
-            | b"erts_internal"
-            | b"elixir_erl"
-            | b"erl_eval"
-            | b"beam_lib"
-            | b"global"
-            | b"global_group"
-            | b"net_kernel"
-            | b"zlib"
-    )
+pub(crate) fn is_bif_module(name: &[u8]) -> bool {
+    BIF_MODULES.iter().any(|m| m.as_bytes() == name)
 }
 
-/// erlang:module_loaded/1, closed world. A compiled or cut module is loaded.
 #[no_mangle]
 pub extern "C" fn mana_rt_module_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -481,8 +584,6 @@ pub extern "C" fn mana_rt_module_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     }
 }
 
-/// code:is_loaded/1 returns {file, "native"} or false. Ecto.Queryable.Atom
-/// probes schema modules through this.
 #[no_mangle]
 pub extern "C" fn mana_rt_code_is_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -492,8 +593,6 @@ pub extern "C" fn mana_rt_code_is_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     if !module_is_compiled(m) {
         return known().false_a;
     }
-    // {file, "native"} with a charlist. This is the shape that
-    // code:is_loaded returns for preloaded or static code.
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, NIL];
     fr[0] = saved;
@@ -516,39 +615,102 @@ pub extern "C" fn mana_rt_code_is_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     t as u64
 }
 
-/// code:lib_dir/1 and code:priv_dir/1. The --app boot generator stores the
-/// build-time directory of each application under env {:mana_app_dirs, App}
-/// as a binary. An unknown app gets {error, bad_name}, like BEAM.
+/// The modules that the emulator of BEAM holds. They have no beam file.
+const PRELOADED: &[&[u8]] = &[
+    b"atomics",
+    b"counters",
+    b"erl_init",
+    b"erl_prim_loader",
+    b"erl_tracer",
+    b"erlang",
+    b"erts_code_purger",
+    b"erts_dirty_process_signal_handler",
+    b"erts_internal",
+    b"erts_literal_area_collector",
+    b"erts_trace_cleaner",
+    b"init",
+    b"persistent_term",
+    b"prim_buffer",
+    b"prim_eval",
+    b"prim_file",
+    b"prim_inet",
+    b"prim_net",
+    b"prim_socket",
+    b"prim_zip",
+    b"socket_registry",
+    b"zlib",
+];
+
+/// The other modules have the file of `code:is_loaded/1`.
+#[no_mangle]
+pub extern "C" fn mana_rt_code_which(ctx: *mut ProcCtx, m: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    if m & TAG_MASK != TAG_ATOM {
+        return raise_atom(ctx, b"function_clause");
+    }
+    if !module_is_compiled(m) {
+        atom_intern(b"non_existing")
+    } else if PRELOADED.contains(&atom_bytes(m)) {
+        atom_intern(b"preloaded")
+    } else {
+        bytes_to_charlist(ctx, b"native")
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_code_app_dir(ctx: *mut ProcCtx, app: u64, is_priv: u64) -> u64 {
     let ctxr = unsafe { &mut *ctx };
     if app & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctxr);
     }
-    let tab = atom_intern(b"mana_app_dirs");
-    let miss = known().undefined;
-    let hit = mana_rt_app_get_env(ctx, tab, app, miss, 1);
-    let ctxr = unsafe { &mut *ctx };
-    if hit == known().undefined {
-        let t = alloc_nursery(ctxr, 3);
-        unsafe {
-            *t = (2 << 8) | KIND_TUPLE;
-            *t.add(1) = atom_error();
-            *t.add(2) = atom_intern(b"bad_name");
-        }
-        return t as u64;
-    }
-    // {ok, DirBin} becomes a charlist. priv_dir appends "/priv".
-    let dir = unsafe { *((hit & !TAG_MASK) as *const u64).add(2) };
-    let mut bytes = bin_bytes(dir).to_vec();
+    let Some(dir) = app_dir(ctxr, app) else {
+        let reason = [atom_error(), atom_intern(b"bad_name")].map(Promoted::immediate);
+        return shared_tuple(ctxr, &reason).term();
+    };
+    let mut bytes = bin_bytes(ctxr, dir).to_vec();
     if is_priv != 0 {
         bytes.extend_from_slice(b"/priv");
     }
     bytes_to_charlist(ctxr, &bytes)
 }
 
-/// code:ensure_loaded/1 returns {module, M} or {error, nofile}. The tuples
-/// are eternal. They are tiny, and the call sites bound their number.
+#[no_mangle]
+pub extern "C" fn mana_rt_code_ensure_modules_loaded(ctx: *mut ProcCtx, mods: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut missing = Vec::new();
+    let mut cur = mods;
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return raise_badarg(ctx);
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        let m = unsafe { *p };
+        cur = unsafe { *p.add(1) };
+        if m & TAG_MASK != TAG_ATOM {
+            return raise_badarg(ctx);
+        }
+        if !module_is_compiled(m) {
+            missing.push(m);
+        }
+    }
+    if missing.is_empty() {
+        return known().ok;
+    }
+    let mut roots = Roots::new(ctx);
+    let list = roots.push(NIL);
+    for &m in missing.iter().rev() {
+        let pair = shared_tuple(roots.ctx, &[m, known().nofile].map(Promoted::immediate));
+        roots.prepend(list, pair.term());
+    }
+    let t = alloc_nursery(roots.ctx, 3);
+    unsafe {
+        *t = (2 << 8) | KIND_TUPLE;
+        *t.add(1) = atom_error();
+        *t.add(2) = roots.get(list);
+    }
+    t as u64
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_code_ensure_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -560,24 +722,19 @@ pub extern "C" fn mana_rt_code_ensure_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     } else {
         (atom_error(), known().nofile)
     };
-    let p = alloc_space(3);
-    ctx.global.eternal.lock().push((p as usize, false));
-    unsafe {
-        *p = (2 << 8) | KIND_TUPLE;
-        *p.add(1) = tag;
-        *p.add(2) = val;
-    }
-    p as u64
+    shared_tuple(ctx, &[tag, val].map(Promoted::immediate)).term()
 }
 
-/// erlang:function_exported/3. module_loaded/1 shares the table.
 #[no_mangle]
-pub extern "C" fn mana_rt_function_exported(_ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
-    if a & TAG_MASK != TAG_SMALL {
-        return known().false_a;
+pub extern "C" fn mana_rt_function_exported(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
+    if m & TAG_MASK != TAG_ATOM || f & TAG_MASK != TAG_ATOM || a & TAG_MASK != TAG_SMALL {
+        return raise_badarg(unsafe { &mut *ctx });
     }
     let arity = (a as i64 >> 3) as u64;
-    if export_table().contains_key(&(m, f, arity)) {
+    let module_info = arity <= 1
+        && atom_bytes(f) == b"module_info"
+        && (module_is_compiled(m) || is_bif_module(atom_bytes(m)));
+    if module_info || export_table().contains_key(&(m, f, arity)) {
         known().true_a
     } else {
         known().false_a
@@ -585,19 +742,13 @@ pub extern "C" fn mana_rt_function_exported(_ctx: *mut ProcCtx, m: u64, f: u64, 
 }
 
 extern "C" {
-    /// Codegen emits this uniform `tailcc` fun body. It raises undef. It is
-    /// the code pointer for make_fun/3 of a function that is not compiled.
     static mana_fun_undef: u8;
 }
 
-pub(crate) fn make_fun_undef_code() -> usize {
-    unsafe { &raw const mana_fun_undef as usize }
+pub(crate) fn make_fun_undef_code() -> FunCode {
+    FunCode(&raw const mana_fun_undef as usize)
 }
 
-/// erlang:make_fun/3 builds a fun value for an exported function. The
-/// closure convention appends the fun term as a trailing argument. The code
-/// pointer is the `fun_code` shim of the export (see `Export`). A function
-/// that is not compiled gets the undef body.
 #[no_mangle]
 pub extern "C" fn mana_rt_make_fun(ctx: *mut ProcCtx, m: u64, f: u64, arity: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -605,6 +756,9 @@ pub extern "C" fn mana_rt_make_fun(ctx: *mut ProcCtx, m: u64, f: u64, arity: u64
         return raise_badarg(ctx);
     }
     let a = (arity as i64 >> 3) as u64;
+    if a > MAX_ARITY as u64 {
+        return raise_badarg(ctx);
+    }
     let code = exports()
         .get(&(m, f, a))
         .map(|e| e.fun_code)
@@ -619,10 +773,18 @@ pub extern "C" fn mana_rt_make_fun(ctx: *mut ProcCtx, m: u64, f: u64, arity: u64
             }
             make_fun_undef_code()
         });
-    let p = alloc_nursery(ctx, 2);
+    let p = alloc_nursery(ctx, 4);
     unsafe {
-        *p = (a << 8) | KIND_FUN; // The fun has zero captures.
-        *p.add(1) = code as u64;
+        *p = FUN_EXTERNAL | (2 << 16) | (a << 8) | KIND_FUN;
+        *p.add(1) = code.0 as u64;
+        *p.add(2) = m;
+        *p.add(3) = f;
     }
     p as u64
+}
+
+/// The module and the name of a `fun M:F/A`.
+pub(crate) fn external_fun(fun: u64) -> Option<(u64, u64)> {
+    let p = fun as *const u64;
+    unsafe { (*p & FUN_EXTERNAL != 0).then(|| (*p.add(2), *p.add(3))) }
 }

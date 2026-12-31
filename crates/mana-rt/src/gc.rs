@@ -1,23 +1,7 @@
-//! Garbage collection: promotion at send time, scheduler-local minor
-//! collection, and stop-the-world major collection.
-//!
-//! The contract: no scheduler holds a reference into the nursery of another
-//! scheduler. Send-time promotion keeps this true. As a result, a minor
-//! collection needs only the old-space lock. A major collection parks every
-//! other scheduler at a safepoint, evacuates all nurseries, and compacts the
-//! old space into one fresh chunk.
-
 use super::*;
 
-// Promotion
-
-/// The poison word for evacuated memory. Its tag is `0b101` (the exception
-/// sentinel) and its low byte `0xe5` is not a valid kind, so a stale read of
-/// it aborts through the collector checks.
 pub(crate) const POISON: u64 = 0xdead_beef_dead_bee5;
 
-/// Every valid heap header kind. Kind 7 is `TAG_FORWARD` and must never
-/// appear as a kind.
 #[inline]
 pub(crate) fn valid_kind(header: u64) -> bool {
     matches!(
@@ -26,11 +10,6 @@ pub(crate) fn valid_kind(header: u64) -> bool {
     )
 }
 
-/// The always-on check of a boxed object that the collector is about to copy.
-/// Returns the object size in words. Aborts if the header kind is invalid or
-/// if the object runs past `limit`, the end of the live part of its space.
-/// The check reads the header word that the copy needs anyway. A garbage
-/// header with a large size would otherwise copy memory past the chunk.
 #[inline]
 pub(crate) unsafe fn checked_words(phase: &str, p: *const u64, limit: *const u64) -> usize {
     let header = unsafe { *p };
@@ -49,8 +28,6 @@ pub(crate) unsafe fn checked_words(phase: &str, p: *const u64, limit: *const u64
     words
 }
 
-/// Abort with the bad word. Exit code 70 is the same one that the other
-/// runtime aborts use.
 pub(crate) fn gc_abort(phase: &str, addr: u64, word: u64, why: &str) -> ! {
     eprintln!(
         "mana: heap corruption during {}: {} (address {:#x}, word {:#x}). \
@@ -61,8 +38,6 @@ pub(crate) fn gc_abort(phase: &str, addr: u64, word: u64, why: &str) -> ! {
     std::process::exit(70)
 }
 
-/// Fill a range with `POISON`. Used by the stress knob `MANA_GC_POISON=1`
-/// and by debug builds after every evacuation.
 pub(crate) unsafe fn poison(start: *mut u64, end: *mut u64) {
     let mut p = start;
     while p < end {
@@ -81,97 +56,23 @@ pub(crate) fn term_in_nursery(ctx: &ProcCtx, t: u64) -> bool {
     }
 }
 
-/// Deep-copy every part of `t` that lives in the nursery of this scheduler
-/// into the shared old space. Old, eternal, and immediate parts pass with no
-/// copy. The function does not write to the source (no forwarding). As a
-/// result, the copy duplicates a part that is shared inside one message.
-/// The copying send of BEAM makes the same trade. The loop is iterative
-/// because a payload can be very deep and this code runs on a small
-/// coroutine stack.
-pub(crate) fn promote_term(ctx: &mut ProcCtx, t: u64) -> u64 {
-    if !term_in_nursery(ctx, t) {
-        return t;
-    }
-    let global = ctx.global;
-    let mut old = global.old.lock();
-    let root = promote_copy(ctx, &mut old, t);
-    let mut scan: Vec<u64> = vec![root];
-    while let Some(nt) = scan.pop() {
-        unsafe {
-            let (p, base, n) = match nt & TAG_MASK {
-                TAG_CONS => ((nt & !TAG_MASK) as *mut u64, 0usize, 2usize),
-                TAG_BOXED => {
-                    let p = nt as *mut u64;
-                    let header = *p;
-                    match header & 0xff {
-                        KIND_TUPLE => (p, 1, (header >> 8) as usize),
-                        KIND_FUN => (p, 2, (header >> 16) as usize),
-                        KIND_MAP => (p, 1, 2 * (header >> 8) as usize),
-                        KIND_SUBBIN => (p, 1, 1),
-                        _ => (p, 0, 0),
-                    }
-                }
-                _ => continue,
-            };
-            for i in 0..n {
-                let f = p.add(base + i);
-                if term_in_nursery(ctx, *f) {
-                    *f = promote_copy(ctx, &mut old, *f);
-                    scan.push(*f);
-                }
-            }
-        }
-    }
-    root
-}
-
-/// Shallow-copy one object into the old space. The result keeps the tag of `t`.
-pub(crate) fn promote_copy(ctx: &ProcCtx, old: &mut OldSpace, t: u64) -> u64 {
-    let g = ctx.global;
-    unsafe {
-        match t & TAG_MASK {
-            TAG_CONS => {
-                let p = (t & !TAG_MASK) as *const u64;
-                let new = old.alloc(2, &g.old_used);
-                *new = *p;
-                *new.add(1) = *p.add(1);
-                new as u64 | TAG_CONS
-            }
-            TAG_BOXED => {
-                let p = t as *const u64;
-                let words = 1 + payload_words(*p);
-                let new = old.alloc(words, &g.old_used);
-                std::ptr::copy_nonoverlapping(p, new, words);
-                new as u64
-            }
-            _ => t,
-        }
-    }
-}
-
-// Allocation and GC
-
-/// The allocation slow path. Compiled code bumps the nursery inline.
 #[no_mangle]
 pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 {
     let ctx = unsafe { &mut *ctx };
     let words = words as usize;
+    if let Some(p) = alloc_watched(ctx, words) {
+        return p;
+    }
     park_if_stw(ctx);
     let promoted = minor_collect(ctx);
-    let g = ctx.global;
-    if g.old_used.load(Ordering::Relaxed) > g.old_limit.load(Ordering::Relaxed) {
-        stw_major(ctx);
-    }
-    // Adaptive nursery: grow it until minor collections rarely promote.
+    major_collect_if_full(ctx);
     let grow_to = if words > ctx.nursery_words {
         usize::max(ctx.nursery_words * 2, words * 2)
-    } else if promoted > ctx.nursery_words / 16 {
+    } else if promoted > ctx.nursery_words / 16 && ctx.nursery_words < MAX_NURSERY_WORDS {
         ctx.nursery_words * 2
     } else {
         0
     };
-    // The stress pin (MANA_NURSERY_WORDS) stops adaptive growth. A request
-    // that cannot fit the pinned nursery must still grow it.
     let must_grow = words * 2 > ctx.nursery_words;
     if grow_to > 0 && (nursery_words_override().is_none() || must_grow) {
         unsafe { free_space(ctx.nursery_start, ctx.nursery_words) };
@@ -180,6 +81,9 @@ pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 
         ctx.nursery_words = grow_to;
         ctx.heap_top = nursery;
         ctx.heap_end = unsafe { nursery.add(grow_to) };
+        if !ctx.watched_from.is_null() {
+            watch_heap(ctx);
+        }
     }
     unsafe {
         let p = ctx.heap_top;
@@ -188,147 +92,133 @@ pub extern "C" fn mana_rt_alloc_slow(ctx: *mut ProcCtx, words: u64) -> *mut u64 
     }
 }
 
-/// Eternal objects are write-once. Their fields can reference the current
-/// nursery of the ALLOCATING scheduler only until the next minor collection
-/// of that scheduler forwards them. After that, they point to old or static
-/// terms forever. A minor collection therefore scans only the fresh eternals
-/// (this list). A major collection (old-space compaction) walks the
-/// permanent registry. A scan of the whole registry per minor collection
-/// made keepalive GC quadratic, because eternals accrue per request.
-pub(crate) static FRESH_ETERNALS: std::sync::Mutex<Vec<(usize, bool, usize)>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// Allocation for the raise path. The object never moves. Collections scan
-/// its fields.
+/// Allocates a part of the reason of an exception. A raise is not a point where a
+/// collection can run, so the part is in the old space. Its fields can be young,
+/// and the next minor collection reads them through `fresh_reasons`.
 #[no_mangle]
-pub extern "C" fn mana_rt_alloc_eternal(ctx: *mut ProcCtx, words: u64, is_cons: u64) -> *mut u64 {
-    let ctx = unsafe { &*ctx };
-    let p = alloc_space(words as usize);
-    ctx.global.eternal.lock().push((p as usize, is_cons != 0));
-    FRESH_ETERNALS
-        .lock()
-        .unwrap()
-        .push((p as usize, is_cons != 0, ctx.sched_id));
+pub extern "C" fn mana_rt_alloc_reason(ctx: *mut ProcCtx, words: u64, is_cons: u64) -> *mut u64 {
+    let ctx = unsafe { &mut *ctx };
+    let p = alloc_shared(ctx, words as usize);
+    ctx.fresh_reasons.push((p as usize, is_cons != 0));
     p
 }
 
-/// Apply `f` to each saved GC root slot of one process.
-pub(crate) unsafe fn walk_proc_roots(p: &mut Process, mut f: impl FnMut(*mut u64)) {
+/// Which root frames a walk visits.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Frames {
+    All,
+    /// Those that can hold a term of the nursery. The walk marks them, so only a
+    /// minor collection may ask for them.
+    Fresh,
+}
+
+/// In the length of a root frame: a minor collection has visited it. A function
+/// writes the length when it links its frame, which removes the mark.
+const FRAME_VISITED: u64 = 1 << 63;
+
+/// Visits the slots of the root frames from `head` on.
+///
+/// Only the newest frame changes, because the function of an older one waits for
+/// a call. So if a frame has the mark, the ones behind it have not changed since
+/// that collection, which left no term of the nursery in them. Without this, deep
+/// recursion that allocates would take quadratic time.
+pub(crate) unsafe fn walk_frames(head: u64, frames: Frames, mut f: impl FnMut(*mut u64)) {
+    let mut frame = head as *mut u64;
     unsafe {
-        let mut frame = p.saved_roots as *mut u64;
         while !frame.is_null() {
-            let len = *frame.add(1) as usize;
-            for i in 0..len {
+            let len = *frame.add(1);
+            for i in 0..(len & !FRAME_VISITED) as usize {
                 f(frame.add(2 + i));
+            }
+            if frames == Frames::Fresh {
+                if len & FRAME_VISITED != 0 {
+                    return;
+                }
+                *frame.add(1) = len | FRAME_VISITED;
             }
             frame = *frame as *mut u64;
         }
+    }
+}
+
+pub(crate) unsafe fn walk_proc_roots(p: &mut Process, frames: Frames, mut f: impl FnMut(*mut u64)) {
+    unsafe {
+        walk_frames(p.saved_roots, frames, &mut f);
         f(&mut p.saved_exc_class as *mut u64);
         f(&mut p.saved_exc_reason as *mut u64);
-        f(&mut p.pending_closure as *mut u64);
+        if let Some(closure) = &mut p.pending_closure {
+            f(closure.gc_slot());
+        }
     }
     walk_proc_shared_roots(p, f);
 }
 
-/// Apply `f` to the live shared state of one process: the pdict and a
-/// pending exit reason. This state stays valid while the process is swapped
-/// in. Unlike the saved_* fields, a collection must forward it for RUNNING
-/// processes too. A major collection frees every old chunk, and pd_put
-/// promotes into the old space.
 pub(crate) fn walk_proc_shared_roots(p: &mut Process, mut f: impl FnMut(*mut u64)) {
     {
         let mut pd = p.pdict.lock();
-        for (k, v) in pd.iter_mut() {
-            f(k as *mut u64);
-            f(v as *mut u64);
+        for slot in pd.gc_slots() {
+            f(slot as *mut u64);
         }
     }
+    if let Some(Some(info)) = &mut *p.queue_reply.lock() {
+        f(info.messages.gc_slot());
+    }
     let mut ls = p.lstate.lock();
-    if ls.pending_kill != 0 {
-        f(&mut ls.pending_kill as *mut u64);
+    if let Some(reason) = &mut ls.pending_kill {
+        f(reason.gc_slot());
     }
 }
 
-/// Scheduler-local minor collection: copy the live nursery objects into the
-/// shared old space. Nothing outside this scheduler references its nursery
-/// (send-time promotion). As a result, the only synchronization is the
-/// old-space lock, held for the whole collection.
 pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
+    ctx.error_site = None;
+    let watched = unwatch_heap(ctx);
     let g = ctx.global;
     let used_before = g.old_used.load(Ordering::Relaxed);
+    let allocated = (ctx.heap_top as usize - ctx.nursery_start as usize) / 8;
     let mut worklist: Vec<u64> = Vec::new();
     let mut old = g.old.lock();
 
     unsafe {
-        // The live root chain of the current process is in ctx.
-        let mut frame = ctx.roots_head as *mut u64;
-        while !frame.is_null() {
-            let len = *frame.add(1) as usize;
-            for i in 0..len {
-                let s = frame.add(2 + i);
-                *s = forward_minor(ctx, &mut old, *s, &mut worklist);
-            }
-            frame = *frame as *mut u64;
-        }
+        walk_frames(ctx.roots_head, Frames::Fresh, |s| {
+            *s = forward_minor(ctx, &mut old, *s, &mut worklist);
+        });
         ctx.exc_class = forward_minor(ctx, &mut old, ctx.exc_class, &mut worklist);
         ctx.exc_reason = forward_minor(ctx, &mut old, ctx.exc_reason, &mut worklist);
 
-        // Suspended processes pinned to this scheduler. For messages, drain
-        // ingress into private first, then scan private. A message that
-        // arrives from another scheduler during the scan is old (send
-        // promotes). It is safe to leave that message in ingress without a
-        // scan.
         {
+            let mut homed = std::mem::take(&mut ctx.homed);
+            while let Some(id) = g.scheds[ctx.sched_id].newborn.pop() {
+                homed.push(id);
+            }
             let tab = g.procs.read();
-            for (id, slot) in tab.iter().enumerate() {
-                let Some(cell) = slot else { continue };
+            homed.retain(|&id| tab[id].is_some());
+            for &id in &homed {
+                let Some(cell) = tab[id] else { continue };
                 let p = proc_mut(cell);
-                if p.home != ctx.sched_id {
-                    continue;
-                }
                 if id != ctx.current {
-                    // A clean parked process cannot reference this nursery.
-                    // The minor collection that cleared the flag forwarded
-                    // its roots. A new reference (the process runs, or it
-                    // receives a message) sets the flag again. This keeps a
-                    // minor collection O(active processes), not O(all
-                    // processes).
                     if !p.dirty.swap(false, Ordering::AcqRel) {
                         continue;
                     }
-                    walk_proc_roots(p, |s| {
+                    walk_proc_roots(p, Frames::Fresh, |s| {
                         *s = forward_minor(ctx, &mut old, *s, &mut worklist);
                     });
                 } else {
-                    // pd_put promotes, so this walk is normally a
-                    // pass-through. It keeps the pdict correct if a nursery
-                    // term ever lands there.
                     walk_proc_shared_roots(p, |s| {
                         *s = forward_minor(ctx, &mut old, *s, &mut worklist);
                     });
                 }
                 drain_ingress(p);
-                for m in p.private.iter_mut() {
+                for m in p.mailbox.gc_slots() {
                     *m = forward_minor(ctx, &mut old, *m, &mut worklist);
                 }
             }
+            drop(tab);
+            ctx.homed = homed;
         }
 
-        // Eternal objects (exception reasons) can reference this nursery, but
-        // only the ones allocated on THIS scheduler since its last minor
-        // collection. Eternals are write-once: after one forwarding pass,
-        // their fields are old or static forever. Only a major collection
-        // walks the full registry.
-        {
-            let mut fresh = FRESH_ETERNALS.lock().unwrap();
-            fresh.retain(|&(pa, is_cons, sid)| {
-                if sid != ctx.sched_id {
-                    return true;
-                }
-                scan_fields(pa as *mut u64, is_cons, &mut |s| {
-                    *s = forward_minor(ctx, &mut old, *s, &mut worklist);
-                });
-                false
+        for (pa, is_cons) in std::mem::take(&mut ctx.fresh_reasons) {
+            scan_fields(pa as *mut u64, is_cons, &mut |s| {
+                *s = forward_minor(ctx, &mut old, *s, &mut worklist);
             });
         }
 
@@ -343,15 +233,22 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
     drop(old);
 
     if g.gc_poison {
-        // Stale pointers into the evacuated nursery now read POISON and
-        // abort at the next collection instead of reading a plausible copy.
         unsafe { poison(ctx.nursery_start, ctx.heap_top) };
     }
     ctx.heap_top = ctx.nursery_start;
+    if watched {
+        watch_heap(ctx);
+    }
     if g.gc_verify {
         verify_after_minor(ctx);
     }
     let promoted = g.old_used.load(Ordering::Relaxed) - used_before;
+    let counters = &g.scheds[ctx.sched_id].counters;
+    let reclaimed = allocated.saturating_sub(promoted) as u64;
+    counters.collections.fetch_add(1, Ordering::Relaxed);
+    counters
+        .words_reclaimed
+        .fetch_add(reclaimed, Ordering::Relaxed);
     if g.gc_log {
         eprintln!(
             "mana: minor gc (sched {}), promoted {} words (nursery {}, old {} words)",
@@ -364,9 +261,6 @@ pub(crate) fn minor_collect(ctx: &mut ProcCtx) -> usize {
     promoted
 }
 
-/// Apply `f` to each term-field slot of the object at `p`. A cons cell has
-/// no header, so pass `is_cons` for it. A boxed object describes itself in
-/// its header.
 pub(crate) unsafe fn scan_fields(p: *mut u64, is_cons: bool, f: &mut impl FnMut(*mut u64)) {
     unsafe {
         if is_cons {
@@ -382,7 +276,7 @@ pub(crate) unsafe fn scan_fields(p: *mut u64, is_cons: bool, f: &mut impl FnMut(
                 }
             }
             KIND_FUN => {
-                for i in 0..(header >> 16) as usize {
+                for i in 0..fun_captures(header) {
                     f(p.add(2 + i));
                 }
             }
@@ -391,7 +285,6 @@ pub(crate) unsafe fn scan_fields(p: *mut u64, is_cons: bool, f: &mut impl FnMut(
                     f(p.add(1 + i));
                 }
             }
-            // Sub-binary view: the parent binary is a term field.
             KIND_SUBBIN => f(p.add(1)),
             _ => {}
         }
@@ -455,9 +348,6 @@ pub(crate) unsafe fn forward_minor(
     }
 }
 
-// Stop-the-world major collection
-
-/// Park at a safepoint while another scheduler runs a major collection.
 pub(crate) fn park_if_stw(ctx: &mut ProcCtx) {
     let g = ctx.global;
     if !g.stw_flag.load(Ordering::Acquire) {
@@ -475,18 +365,41 @@ pub(crate) fn park_if_stw(ctx: &mut ProcCtx) {
     }
 }
 
-/// Request a stop-the-world major collection. The collection runs after
-/// every other scheduler parked at a safepoint.
-pub(crate) fn stw_major(ctx: &mut ProcCtx) {
+/// Only a major collection frees the old space and the retired blocks.
+fn is_full(g: &Global) -> bool {
+    g.old_used.load(Ordering::Relaxed) + retired_words() > g.old_limit.load(Ordering::Relaxed)
+}
+
+pub(crate) fn major_collect_if_full(ctx: &mut ProcCtx) {
+    if is_full(ctx.global) {
+        stw_major(ctx);
+    }
+}
+
+/// Makes the process yield soon if a collection is due. A loop that replaces
+/// the rows of a table does not allocate from the nursery, so without this call
+/// it collects only at the end of its time slice.
+pub(crate) fn yield_if_full(ctx: &mut ProcCtx) {
+    if is_full(ctx.global) {
+        ctx.reductions = ctx.reductions.min(0);
+    }
+}
+
+fn stw_major(ctx: &mut ProcCtx) {
     let g = ctx.global;
     {
         let mut stw = g.stw.lock();
         if stw.collecting {
             drop(stw);
-            park_if_stw(ctx); // Another scheduler collects. Park with it.
+            park_if_stw(ctx);
             return;
         }
         stw.collecting = true;
+    }
+    // The other schedulers still run while this one sorts the blocks.
+    let mut suspects = Suspects::take();
+    {
+        let mut stw = g.stw.lock();
         g.stw_flag.store(true, Ordering::Release);
         for id in 0..g.n_scheds {
             if id != ctx.sched_id {
@@ -498,22 +411,22 @@ pub(crate) fn stw_major(ctx: &mut ProcCtx) {
         }
     }
 
-    major_collect_stw(ctx);
+    major_collect_stw(ctx, &mut suspects);
+    let garbage = suspects.split();
 
     let mut stw = g.stw.lock();
     stw.collecting = false;
     g.stw_flag.store(false, Ordering::Release);
     stw.gen += 1;
     g.stw_cv.notify_all();
+    drop(stw);
+    garbage.free(g.gc_poison);
 }
 
-/// All other schedulers are parked. Evacuate every nursery, then compact
-/// the old space into one fresh chunk.
-pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
+fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
     let g = ctx.global;
     let used_before = g.old_used.load(Ordering::Relaxed);
 
-    // 1. Evacuate the nursery of every scheduler. Their ctxs are quiescent.
     for id in 0..g.n_scheds {
         let octx = g.scheds[id].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
         if octx.is_null() {
@@ -522,15 +435,12 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
         minor_collect(unsafe { &mut *octx });
     }
 
-    // 2. Full copy of the old space, on one thread.
     let mut old = g.old.lock();
     let live_bound = g.old_used.load(Ordering::Relaxed);
     let to_words = usize::max(live_bound, OLD_CHUNK_WORDS);
     let to_space = alloc_space(to_words);
     let mut top = to_space;
     let mut worklist: Vec<u64> = Vec::new();
-    // From-space extents. Only terms inside these move. Everything else
-    // (eternals, compiler statics) passes through untouched.
     let from: Vec<(usize, usize)> = old
         .chunks
         .iter()
@@ -538,9 +448,6 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
         .collect();
     let from = &from[..];
 
-    // Pids that are swapped into a scheduler now. Their LIVE state is in the
-    // ctx (walked below). Their saved_* fields are stale from the last yield
-    // and must not be scanned.
     let mut running: Vec<usize> = Vec::new();
 
     unsafe {
@@ -553,17 +460,13 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
             if octx.current != usize::MAX {
                 running.push(octx.current);
             }
-            let mut frame = octx.roots_head as *mut u64;
-            while !frame.is_null() {
-                let len = *frame.add(1) as usize;
-                for i in 0..len {
-                    let s = frame.add(2 + i);
-                    *s = forward_major(*s, from, &mut top, &mut worklist);
-                }
-                frame = *frame as *mut u64;
-            }
-            octx.exc_class = forward_major(octx.exc_class, from, &mut top, &mut worklist);
-            octx.exc_reason = forward_major(octx.exc_reason, from, &mut top, &mut worklist);
+            walk_frames(octx.roots_head, Frames::All, |s| {
+                *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
+            });
+            octx.exc_class = forward_major(octx.exc_class, from, &mut top, &mut worklist, suspects);
+            octx.error_site = None;
+            octx.exc_reason =
+                forward_major(octx.exc_reason, from, &mut top, &mut worklist, suspects);
         }
         {
             let tab = g.procs.read();
@@ -571,36 +474,25 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
                 let Some(cell) = slot else { continue };
                 let p = proc_mut(cell);
                 if !running.contains(&id) {
-                    walk_proc_roots(p, |s| {
-                        *s = forward_major(*s, from, &mut top, &mut worklist);
+                    walk_proc_roots(p, Frames::All, |s| {
+                        *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
                     });
                 } else {
-                    // Running process: the saved_* fields are stale, but the
-                    // pdict and pending_kill are live and hold old-space
-                    // terms. The from-space is about to be freed.
                     walk_proc_shared_roots(p, |s| {
-                        *s = forward_major(*s, from, &mut top, &mut worklist);
+                        *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
                     });
                 }
-                drain_ingress(p); // Everyone is parked: no concurrent pushes.
-                for m in p.private.iter_mut() {
-                    *m = forward_major(*m, from, &mut top, &mut worklist);
+                drain_ingress(p);
+                for m in p.mailbox.gc_slots() {
+                    *m = forward_major(*m, from, &mut top, &mut worklist, suspects);
                 }
-            }
-        }
-        {
-            let eternal = g.eternal.lock();
-            for (pa, is_cons) in eternal.iter() {
-                scan_fields(*pa as *mut u64, *is_cons, &mut |s| {
-                    *s = forward_major(*s, from, &mut top, &mut worklist);
-                });
             }
         }
         while let Some(t) = worklist.pop() {
             let is_cons = t & TAG_MASK == TAG_CONS;
             let p = (t & !TAG_MASK) as *mut u64;
             scan_fields(p, is_cons, &mut |s| {
-                *s = forward_major(*s, from, &mut top, &mut worklist);
+                *s = forward_major(*s, from, &mut top, &mut worklist, suspects);
             });
         }
         for chunk in old.chunks.iter() {
@@ -611,6 +503,8 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
         }
     }
 
+    suspects.mark_pinned(g);
+
     let live = (top as usize - to_space as usize) / 8;
     old.chunks = vec![Chunk {
         start: to_space,
@@ -619,37 +513,34 @@ pub(crate) fn major_collect_stw(ctx: &mut ProcCtx) {
         words: to_words,
     }];
     g.old_used.store(live, Ordering::Relaxed);
-    g.old_limit
-        .store(usize::max(4 * live, OLD_LIMIT_INIT), Ordering::Relaxed);
+    g.old_limit.store(
+        usize::max(4 * (live + suspects.words_in_use), OLD_LIMIT_INIT),
+        Ordering::Relaxed,
+    );
     if g.gc_verify {
-        verify_after_major(g, &old);
+        verify_after_major(g, &old, suspects);
     }
     if g.gc_log {
         eprintln!(
-            "mana: major gc, {} -> {} live words (limit {})",
+            "mana: major gc, {} -> {} live words, {} retired words in use (limit {})",
             used_before,
             live,
+            suspects.words_in_use,
             g.old_limit.load(Ordering::Relaxed)
         );
     }
 }
 
-/// Boxed and cons terms outside the from-space chunks are eternal mallocs
-/// and compiler statics (binaries, funs). They never move, and this function
-/// never writes a forwarding header into them. A write to `.rodata` faults,
-/// and the eternal registry scan must keep seeing real headers. The eternal
-/// registry walk updates their fields instead.
 pub(crate) unsafe fn forward_major(
     t: u64,
     from: &[(usize, usize)],
     top: &mut *mut u64,
     worklist: &mut Vec<u64>,
+    suspects: &mut Suspects,
 ) -> u64 {
     if t == 0 {
         return 0;
     }
-    // The end of the from-space chunk that holds `p`, or None when `p` is
-    // outside every from-space chunk.
     let from_end = |p: u64| {
         let a = p as usize;
         from.iter()
@@ -662,6 +553,7 @@ pub(crate) unsafe fn forward_major(
         TAG_CONS => unsafe {
             let p = (t & !TAG_MASK) as *mut u64;
             let Some(end) = from_end(p as u64) else {
+                suspects.mark(p as u64);
                 return t;
             };
             if p.add(2) > end as *mut u64 {
@@ -687,6 +579,7 @@ pub(crate) unsafe fn forward_major(
         TAG_BOXED => unsafe {
             let p = t as *mut u64;
             let Some(end) = from_end(p as u64) else {
+                suspects.mark(p as u64);
                 return t;
             };
             if *p & TAG_MASK == TAG_FORWARD {

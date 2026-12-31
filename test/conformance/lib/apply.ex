@@ -38,6 +38,33 @@ defmodule Conf.Apply do
 
     # dispatch in a loop under allocation pressure
     :erlang.display(churn(300, 0))
+
+    wide(m)
+  end
+
+  # Every arity that BEAM allows.
+  defp wide(m) do
+    :erlang.display(m.nine(1, 2, 3, 4, 5, 6, 7, 8, 9))
+    :erlang.display(:erlang.apply(m, :nine, Enum.to_list(1..9)))
+    nine = :erlang.make_fun(m, :nine, 9)
+    :erlang.display(nine.(1, 2, 3, 4, 5, 6, 7, 8, 9))
+    :erlang.display(:erlang.apply(nine, Enum.to_list(1..9)))
+
+    z = pick(:fun)
+    f = fn a, b, c, d, e, f, g, h, i, j -> {z, a, b, c, d, e, f, g, h, i, j} end
+    :erlang.display(f.(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))
+    :erlang.display(:erlang.apply(f, Enum.map(1..10, &{&1, z})))
+
+    :erlang.display(:erlang.apply(m, :widest, Enum.to_list(1..255)))
+    :erlang.display(:erlang.apply(&Conf.ApplyHelper.widest/255, Enum.to_list(1..255)))
+    :erlang.display(catcher(fn -> :erlang.apply(m, :widest, Enum.to_list(1..254)) end))
+
+    me = self()
+    spawn(m, :tell, [me | Enum.to_list(1..9)])
+
+    receive do
+      sum -> :erlang.display(sum)
+    end
   end
 
   defp pick(:helper), do: Conf.ApplyHelper
@@ -69,4 +96,11 @@ defmodule Conf.ApplyHelper do
   def succ(x), do: x + 1
   def pair(a, b), do: {a, b}
   def zero, do: :zero_result
+  def nine(a, b, c, d, e, f, g, h, i), do: {a, b, c, d, e, f, g, h, i}
+
+  def tell(pid, a, b, c, d, e, f, g, h, i),
+    do: send(pid, a + b + c + d + e + f + g + h + i)
+
+  args = Macro.generate_arguments(255, __MODULE__)
+  def widest(unquote_splicing(args)), do: {unquote(List.last(args)), unquote(args)}
 end

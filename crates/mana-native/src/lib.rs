@@ -28,8 +28,6 @@ pub struct ProcCtx {
     _private: [u64; 0],
 }
 
-// The term tags, kinds, and the exception sentinel come from the shared
-// `mana-abi` crate, the same source that the compiler and the runtime use.
 pub use mana_abi::*;
 
 extern "C" {
@@ -37,6 +35,7 @@ extern "C" {
     fn mana_rt_native_make_binary(ctx: *mut ProcCtx, ptr: *const u8, len: usize) -> u64;
     fn mana_rt_native_make_int(ctx: *mut ProcCtx, v: i64) -> u64;
     fn mana_rt_native_make_uint(ctx: *mut ProcCtx, v: u64) -> u64;
+    fn mana_rt_native_make_int_decimal(ctx: *mut ProcCtx, ptr: *const u8, len: usize) -> u64;
     fn mana_rt_native_make_float(ctx: *mut ProcCtx, v: f64) -> u64;
     fn mana_rt_native_make_atom(ptr: *const u8, len: usize) -> u64;
     fn mana_rt_native_raise_badarg(ctx: *mut ProcCtx) -> u64;
@@ -47,13 +46,13 @@ extern "C" {
 
 /// Raise `badarg`. Return the result of this call to unwind out of the
 /// native fn.
+///
+/// # Safety
+/// `ctx` is the pointer that the native fn got from its caller.
 #[inline]
-pub fn raise_badarg(ctx: *mut ProcCtx) -> u64 {
+pub unsafe fn raise_badarg(ctx: *mut ProcCtx) -> u64 {
     unsafe { mana_rt_native_raise_badarg(ctx) }
 }
-
-// Inspection. These reads never allocate. They are safe on an unrooted
-// argument as long as no allocation happens between the reads.
 
 /// A borrowed view of a term for inspection. It is `Copy` and holds only
 /// the word.
@@ -129,10 +128,10 @@ impl Term {
 
     /// The bytes of a binary or sub-binary. The runtime recomputes the data
     /// pointer of a view after GC. Returns `None` if the term is not a
-    /// binary. The slice borrows the process heap. Copy the bytes out before
-    /// any allocation.
+    /// binary. The slice borrows the [`Env`], because an allocation through it
+    /// can move the bytes.
     #[inline]
-    pub fn binary_bytes(self) -> Option<&'static [u8]> {
+    pub fn binary_bytes(self, _env: &Env) -> Option<&[u8]> {
         let mut ptr: *const u8 = std::ptr::null();
         let mut len: usize = 0;
         if unsafe { mana_rt_native_bin_parts(self.0, &mut ptr, &mut len) } == 1 {
@@ -155,8 +154,6 @@ impl Term {
             Some(n)
         }
     }
-
-    // Containers. These are raw reads with no allocation.
 
     /// The tuple arity. Precondition: `is_tuple()`.
     #[inline]
@@ -198,8 +195,6 @@ impl Term {
     }
 }
 
-// Construction with rooting. This is the analog of ErlNifEnv.
-
 /// A handle to a term that is rooted in an [`Env`]. The handle stays valid
 /// until the `Env` is dropped. The `Env` tracks its value across GC moves.
 #[derive(Clone, Copy)]
@@ -211,7 +206,6 @@ pub struct H(usize);
 /// restores the previous root head.
 pub struct Env {
     ctx: *mut ProcCtx,
-    // Layout: [prev_root_head, slot_count, slot0, slot1, ...]
     roots: Vec<u64>,
 }
 
@@ -220,7 +214,7 @@ impl Env {
     /// `ctx` must be the live process context that the runtime passed to the
     /// native fn.
     pub unsafe fn new(ctx: *mut ProcCtx) -> Env {
-        let prev = *(ctx as *const u64).add(2); // roots_head is word 2.
+        let prev = *(ctx as *const u64).add(CTX_ROOTS as usize);
         let mut e = Env {
             ctx,
             roots: vec![prev, 0],
@@ -234,14 +228,14 @@ impl Env {
         let n = (self.roots.len() - 2) as u64;
         self.roots[1] = n;
         unsafe {
-            *(self.ctx as *mut u64).add(2) = self.roots.as_ptr() as u64;
+            *(self.ctx as *mut u64).add(CTX_ROOTS as usize) = self.roots.as_ptr() as u64;
         }
     }
 
     #[inline]
     fn track(&mut self, t: u64) -> H {
         self.roots.push(t);
-        self.install(); // The Vec can reallocate. Point the runtime at the new buffer.
+        self.install();
         H(self.roots.len() - 1)
     }
 
@@ -252,7 +246,6 @@ impl Env {
         self.roots[h.0]
     }
 
-    /// A tracked handle for `nil` (the immediate empty list).
     pub fn nil(&mut self) -> H {
         self.track(NIL)
     }
@@ -263,6 +256,12 @@ impl Env {
     pub fn uint(&mut self, v: u64) -> H {
         let t = unsafe { mana_rt_native_make_uint(self.ctx, v) };
         self.track(t)
+    }
+    /// An integer of any size from its decimal digits, or `None` if `digits`
+    /// is not an integer.
+    pub fn int_decimal(&mut self, digits: &[u8]) -> Option<H> {
+        let t = unsafe { mana_rt_native_make_int_decimal(self.ctx, digits.as_ptr(), digits.len()) };
+        (t != 0).then(|| self.track(t))
     }
     pub fn float(&mut self, v: f64) -> H {
         let t = unsafe { mana_rt_native_make_float(self.ctx, v) };
@@ -277,11 +276,8 @@ impl Env {
         self.track(t)
     }
 
-    /// Prepend `head` to `tail`.
     pub fn cons(&mut self, head: H, tail: H) -> H {
         let p = unsafe { mana_rt_native_alloc(self.ctx, 2) };
-        // Read the children AFTER the alloc. The GC can move them. Their
-        // root slots were updated in place.
         let (h, tl) = (self.get(head), self.get(tail));
         unsafe {
             *p = h;
@@ -290,7 +286,6 @@ impl Env {
         self.track(p as u64 | TAG_CONS)
     }
 
-    /// A proper list of the given elements.
     pub fn list(&mut self, elems: &[H]) -> H {
         let mut acc = self.nil();
         for &e in elems.iter().rev() {
@@ -299,17 +294,16 @@ impl Env {
         acc
     }
 
-    /// A tuple of the given elements.
     pub fn tuple(&mut self, elems: &[H]) -> H {
         let n = elems.len();
         let p = unsafe { mana_rt_native_alloc(self.ctx, 1 + n as u64) };
         unsafe {
             *p = ((n as u64) << 8) | KIND_TUPLE;
             for (i, &e) in elems.iter().enumerate() {
-                *p.add(1 + i) = self.get(e); // A fresh read. No alloc happens between.
+                *p.add(1 + i) = self.get(e);
             }
         }
-        self.track(p as u64) // TAG_BOXED == 0
+        self.track(p as u64)
     }
 
     /// A map from key/value handle pairs. The runtime sorts the keys and
@@ -326,7 +320,7 @@ impl Env {
 impl Drop for Env {
     fn drop(&mut self) {
         unsafe {
-            *(self.ctx as *mut u64).add(2) = self.roots[0];
+            *(self.ctx as *mut u64).add(CTX_ROOTS as usize) = self.roots[0];
         }
     }
 }

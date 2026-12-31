@@ -1,18 +1,5 @@
 use crate::*;
 
-/// The content-addressed object cache (content-hash build-cache model). The
-/// key of an entry is the "action": every input that feeds the object of a
-/// module. The inputs are:
-/// - the compiler binary itself
-/// - the target and the codegen config
-/// - the core text of the module
-/// - its include set
-/// - the effect verdicts of its remote callees
-/// - the missing modules that it references
-/// - whether it emits main
-///
-/// If a new input influences codegen, you MUST add it to the key. A key
-/// that omits a codegen input is the canonical cache-poisoning bug.
 pub struct ObjCache {
     pub root: PathBuf,
     /// The blake3 hash of the current compiler binary (dev-branch tool identity).
@@ -29,30 +16,41 @@ impl ObjCache {
             .join(format!("{}.o", hex))
     }
 
-    /// Cache lookup. It refreshes the mtime of the entry at most once per
-    /// hour. The age-based trim keeps the entries with a recent mtime.
     pub(crate) fn get(&self, key: &blake3::Hash) -> Option<PathBuf> {
         let p = self.path_for(key);
         let meta = std::fs::metadata(&p).ok()?;
-        if let Ok(age) = meta.modified().and_then(|m| {
-            m.elapsed()
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-        }) {
+        if let Ok(age) = meta
+            .modified()
+            .and_then(|m| m.elapsed().map_err(std::io::Error::other))
+        {
             if age.as_secs() > 3600 {
                 let _ = filetime_touch(&p);
+                let _ = filetime_touch(&p.with_extension("warn"));
             }
         }
         Some(p)
     }
 
-    /// Idempotent publish: write to a temp file, then an atomic rename.
-    /// Concurrent manac processes can duplicate work, but they cannot corrupt
-    /// an entry. File locking is unreliable on network filesystems. This
-    /// scheme needs no locks.
-    pub(crate) fn put(&self, key: &blake3::Hash, obj: &Path) -> CgResult<PathBuf> {
+    pub(crate) fn warnings(&self, key: &blake3::Hash) -> Vec<String> {
+        std::fs::read_to_string(self.path_for(key).with_extension("warn"))
+            .map(|text| text.lines().map(str::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// The warnings of the compile are stored too, so that a hit repeats them.
+    pub(crate) fn put(
+        &self,
+        key: &blake3::Hash,
+        obj: &Path,
+        warnings: &[String],
+    ) -> CgResult<PathBuf> {
         let dst = self.path_for(key);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent).map_err(|e| format!("cache dir: {}", e))?;
+        }
+        if !warnings.is_empty() {
+            std::fs::write(dst.with_extension("warn"), warnings.join("\n"))
+                .map_err(|e| format!("cache write: {}", e))?;
         }
         let tmp = dst.with_extension(format!("o.tmp-{}", std::process::id()));
         std::fs::copy(obj, &tmp).map_err(|e| format!("cache write: {}", e))?;
@@ -65,10 +63,10 @@ impl ObjCache {
     pub fn trim(&self) {
         let stamp = self.root.join("obj").join("trim.stamp");
         if let Ok(meta) = std::fs::metadata(&stamp) {
-            if let Ok(age) = meta.modified().and_then(|m| {
-                m.elapsed()
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
-            }) {
+            if let Ok(age) = meta
+                .modified()
+                .and_then(|m| m.elapsed().map_err(std::io::Error::other))
+            {
                 if age.as_secs() < 24 * 3600 {
                     return;
                 }
@@ -97,7 +95,6 @@ impl ObjCache {
 }
 
 pub(crate) fn filetime_touch(p: &Path) -> std::io::Result<()> {
-    // Portable mtime refresh. A set_len to the current size updates the mtime.
     let f = std::fs::OpenOptions::new().append(true).open(p)?;
     let len = f.metadata()?.len();
     f.set_len(len)
@@ -121,6 +118,20 @@ pub struct CompileStats {
 /// lands in the object of the entry module. `poisoned` maps the names of
 /// unparseable modules to their errors. These errors surface if reachability
 /// needs them.
+///
+/// Modules that the program names but `units` does not hold go to stderr, or
+/// to the file `missing_report`, one tab-separated line per module:
+/// `called MODULE CALLER` for a direct call, `dynamic MODULE` for a module
+/// that only an atom names. An atom names a module if it is the name of an
+/// Elixir module or one of `project_modules`. The report also has a line
+/// `atom NAME` for every other atom in the code of `project_modules`, and a
+/// line `call FUNCTION ARITY` for every call that names its function and not
+/// its module, so that the reader can look for a module of OTP that such a call
+/// can reach.
+///
+/// The program contains the logger of OTP and Elixir if `logger` is true or if
+/// reachable code of `project_modules` names it. Otherwise the calls of OTP do
+/// nothing.
 pub fn compile_program(
     units: &[ModuleUnit],
     entry_mod: &str,
@@ -130,6 +141,9 @@ pub fn compile_program(
     poisoned: &HashMap<String, String>,
     cache: Option<&ObjCache>,
     seed_exports: &[String],
+    project_modules: &[String],
+    missing_report: Option<&Path>,
+    logger: bool,
 ) -> CgResult<(Vec<PathBuf>, CompileStats)> {
     if entry.arity != 0 {
         return Err(format!(
@@ -149,8 +163,21 @@ pub fn compile_program(
         }
     }
     let t = std::time::Instant::now();
-    let (reachable, missing_mods) =
-        reachable_funs(units, entry_mod, entry, poisoned, seed_exports)?;
+    let Reach {
+        funs: reachable,
+        missing: missing_mods,
+        dyn_natives,
+        servers,
+    } = reachable_funs(
+        units,
+        entry_mod,
+        entry,
+        poisoned,
+        seed_exports,
+        project_modules,
+        missing_report,
+        logger,
+    )?;
     let reach_s = t.elapsed().as_secs_f64();
     if std::env::var_os("MANA_DEBUG_REACH").is_some() {
         let mut v: Vec<String> = reachable
@@ -161,6 +188,9 @@ pub fn compile_program(
         for l in &v {
             eprintln!("manac: reach {}", l);
         }
+        for (m, f) in &dyn_natives {
+            eprintln!("manac: reach native {}:{}/{}", m, f.name, f.arity);
+        }
     }
     let t = std::time::Instant::now();
     let gc_set = compute_may_gc(units, &reachable);
@@ -168,8 +198,6 @@ pub fn compile_program(
     let t = std::time::Instant::now();
     let raise_set = compute_may_raise(units, &reachable);
     let raise_s = t.elapsed().as_secs_f64();
-    // This builds the per-module include sets once. reachable has tens of
-    // thousands of entries. A filter scan per module is quadratic.
     let mut includes: HashMap<&str, HashSet<FunName>> = HashMap::new();
     for (module, f) in &reachable {
         includes
@@ -180,9 +208,6 @@ pub fn compile_program(
 
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("creating {}: {}", out_dir.display(), e))?;
-    // One LLVM Context per module, so the modules compile in parallel. Target
-    // init is not thread-safe. It runs once, before the pool starts. The
-    // workers get deep stacks because the AST walkers recurse per list element.
     Target::initialize_native(&InitializationConfig::default())
         .map_err(|e| format!("target init: {}", e))?;
     use rayon::prelude::*;
@@ -212,6 +237,8 @@ pub fn compile_program(
                             &u.source_hash,
                             include,
                             entry_here,
+                            &dyn_natives,
+                            &servers,
                             &gc_set,
                             &raise_set,
                             &missing_mods,
@@ -224,13 +251,11 @@ pub fn compile_program(
                     if let (Some(c), Some(key)) = (cache, key.as_ref()) {
                         if let Some(cached) = c.get(key) {
                             hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            print_warnings(&c.warnings(key));
                             return Ok(Some(cached));
                         }
                     }
                     let tc = std::time::Instant::now();
-                    // Object-cache miss. Only a miss needs the AST. If this run did not
-                    // parse the module, the code reads the file again, checks its hash,
-                    // and parses it here.
                     let reparsed: Module;
                     let m: &Module = match &u.ast {
                         Some(m) => m,
@@ -250,9 +275,20 @@ pub fn compile_program(
                     };
                     let context = Context::create();
                     let cg = Cg::new(&context, &m.name, &gc_set, &raise_set);
-                    *cg.missing_modules.borrow_mut() = missing_mods.clone();
+                    *cg.missing.borrow_mut() = missing_mods.clone();
                     cg.is_entry_module.set(entry_here.is_some());
+                    *cg.servers.borrow_mut() = servers.clone();
                     cg.compile(m, include, entry_here)?;
+                    if entry_here.is_some() {
+                        cg.export_natives(&dyn_natives)?;
+                    }
+                    let warnings: Vec<String> = cg
+                        .warnings
+                        .take()
+                        .iter()
+                        .map(|w| w.replace('\n', " "))
+                        .collect();
+                    print_warnings(&warnings);
                     if dump_ir {
                         eprintln!("{}", cg.module.print_to_string().to_string());
                     }
@@ -270,7 +306,7 @@ pub fn compile_program(
                         eprintln!("manac: cache miss: {}", m.name);
                     }
                     if let (Some(c), Some(key)) = (cache, key.as_ref()) {
-                        return Ok(Some(c.put(key, &obj)?));
+                        return Ok(Some(c.put(key, &obj, &warnings)?));
                     }
                     Ok(Some(obj))
                 })
@@ -301,15 +337,20 @@ pub fn compile_program(
     ))
 }
 
-/// The action key for the object of one module: a blake3 hash over every
-/// input that can influence the emitted code. The encoding is deterministic.
-/// The function sorts all sets before it hashes them.
+fn print_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("manac: warning: {}", w);
+    }
+}
+
 pub(crate) fn action_key(
     cache: &ObjCache,
     m: &ModuleSummary,
     source_hash: &[u8; 32],
     include: &HashSet<FunName>,
     entry_here: Option<&FunName>,
+    dyn_natives: &BTreeSet<(String, FunName)>,
+    servers: &[&Server],
     gc_set: &GcSet,
     raise_set: &GcSet,
     missing: &HashSet<String>,
@@ -318,14 +359,10 @@ pub(crate) fn action_key(
         .ok()
         .filter(|d| d == &m.name);
     let mut h = blake3::Hasher::new();
-    h.update(b"mana-action-v2\0");
+    h.update(b"mana-action-v3\0");
     h.update(&cache.tool_hash);
-    // Target and codegen config. They are constants today. They are in the
-    // key for the day they change.
     h.update(TargetMachine::get_default_triple().as_str().to_bytes());
     h.update(b"O2/PIC\0");
-    // Given tool_hash, the AST is a pure function of the source text, because
-    // the parser lives in the manac binary. So the source hash keys the AST.
     h.update(source_hash);
     h.update(b"\0include\0");
     let mut inc: Vec<String> = include
@@ -342,30 +379,62 @@ pub(crate) fn action_key(
             h.update(b"entry\0");
             h.update(e.name.as_bytes());
             h.update(b"\0");
+            for s in servers {
+                h.update(s.name.as_bytes());
+                h.update(b"\0");
+            }
         }
         None => {
             h.update(b"noentry\0");
         }
     }
-    // Cross-unit deps: the (module, fun, arity, gc, raise) verdict of every
-    // remote callee, plus the referenced modules that are missing. Callers of
-    // a missing module compile as stubs.
     let mut dep_lines: Vec<String> = Vec::new();
+    let dep_line = |e: &Edge| -> Option<String> {
+        let (tm, tf) = match e {
+            Edge::Remote(tm, tf) if !is_bif(tm, &tf.name, tf.arity) => (tm, tf),
+            Edge::Compiled(tm, tf) => (tm, tf),
+            _ => return None,
+        };
+        let key = (tm.clone(), tf.clone());
+        let gc = gc_set.contains(&key);
+        let rs = raise_set.contains(&key);
+        Some(format!(
+            "{}:{}/{} {} {}",
+            tm, tf.name, tf.arity, gc as u8, rs as u8
+        ))
+    };
+    if entry_here.is_some() {
+        h.update(b"natives\0");
+        for (tm, tf) in dyn_natives {
+            let native = native_fn(tm, &tf.name, tf.arity);
+            h.update(format!("{}:{}/{} {:?}\0", tm, tf.name, tf.arity, native).as_bytes());
+            dep_lines.extend(native_edges(tm, tf).iter().filter_map(&dep_line));
+        }
+    }
     for fname in include {
         if let Some(fun) = m.funs.iter().find(|f| &f.name == fname) {
+            // A tail loop through another module makes this function collect.
+            if gc_set.contains(&(m.name.clone(), fname.clone())) {
+                dep_lines.push(format!("self {}/{} gc", fname.name, fname.arity));
+            }
+            // A stub in a function that cannot raise ends the program.
+            if raise_set.contains(&(m.name.clone(), fname.clone())) {
+                dep_lines.push(format!("self {}/{} raise", fname.name, fname.arity));
+            }
             for e in &fun.edges {
                 if let Edge::Remote(tm, tf) = e {
-                    if is_bif_module(tm) || is_native_module(tm) {
+                    if is_native_module(tm) {
+                        dep_lines.push(format!(
+                            "native {}:{}/{} {:?}",
+                            tm,
+                            tf.name,
+                            tf.arity,
+                            native_fn(tm, &tf.name, tf.arity)
+                        ));
                         continue;
                     }
-                    let key = (tm.clone(), tf.clone());
-                    let gc = gc_set.contains(&key);
-                    let rs = raise_set.contains(&key);
-                    dep_lines.push(format!(
-                        "{}:{}/{} {} {}",
-                        tm, tf.name, tf.arity, gc as u8, rs as u8
-                    ));
                 }
+                dep_lines.extend(dep_line(e));
             }
         }
     }
@@ -378,7 +447,14 @@ pub(crate) fn action_key(
     }
     let mut missing_hit: Vec<&String> = missing
         .iter()
-        .filter(|mm| dep_lines.iter().any(|d| d.starts_with(&format!("{}:", mm))))
+        .filter(|mm| {
+            // A module, or `Module:Function/Arity`.
+            let used = |d: &String| {
+                d.strip_prefix(mm.as_str())
+                    .is_some_and(|rest| rest.starts_with([':', ' ']))
+            };
+            dep_lines.iter().any(used)
+        })
         .collect();
     missing_hit.sort();
     h.update(b"missing\0");

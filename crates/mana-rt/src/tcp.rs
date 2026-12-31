@@ -1,15 +1,6 @@
-//! gen_tcp and inet for the native runtime. OTP's inet stack is never
-//! compiled.
-//!
-//! All syscalls are NONBLOCKING and run on the scheduler thread. On
-//! WouldBlock the operation arms a waiter slot, registers the socket with
-//! the reactor, and parks the process (Waiting). The reactor wakes it
-//! through IO_WAKES. `reactor.rs` documents the lost-wakeup protocol. Every
-//! term argument is converted to a native value BEFORE any park. The Rust
-//! locals of a suspended coroutine are not GC roots, so a term pointer must
-//! never live across a suspend.
-
 use super::*;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 
 pub(crate) fn sock_handle(ctx: &mut ProcCtx, idx: usize) -> u64 {
     let p = alloc_nursery(ctx, 3);
@@ -42,124 +33,227 @@ pub(crate) fn sock_resolve(t: u64) -> Option<usize> {
     }
 }
 
-/// Options that both connect and listen accept.
-#[derive(Clone, Copy)]
-pub(crate) struct TcpOpts {
-    pub(crate) binary: bool,
-    pub(crate) active: ActiveMode,
+enum Host {
+    Address(IpAddr),
+    Name(String),
 }
 
-pub(crate) fn parse_tcp_opts(mut cur: u64) -> Result<TcpOpts, ()> {
-    let mut o = TcpOpts {
-        binary: false,
-        active: ActiveMode::Always,
-    };
-    while cur & TAG_MASK == TAG_CONS {
-        let p = (cur & !TAG_MASK) as *const u64;
-        let h = unsafe { *p };
-        if h & TAG_MASK == TAG_ATOM {
-            match atom_bytes(h) {
-                b"binary" => o.binary = true,
-                b"list" => o.binary = false,
-                _ => {} // Other bare atoms, for example reuseaddr, are accepted.
-            }
-        } else if h & TAG_MASK == TAG_BOXED && h != 0 {
-            unsafe {
-                let t = h as *const u64;
-                if *t == (2 << 8) | KIND_TUPLE && *t.add(1) & TAG_MASK == TAG_ATOM {
-                    let v = *t.add(2);
-                    match atom_bytes(*t.add(1)) {
-                        b"mode" => {
-                            if v & TAG_MASK == TAG_ATOM {
-                                match atom_bytes(v) {
-                                    b"binary" => o.binary = true,
-                                    b"list" => o.binary = false,
-                                    _ => return Err(()),
-                                }
-                            }
-                        }
-                        b"active" => {
-                            o.active = if v & TAG_MASK == TAG_ATOM {
-                                match atom_bytes(v) {
-                                    b"false" => ActiveMode::Passive,
-                                    b"once" => ActiveMode::Once,
-                                    b"true" => ActiveMode::Always,
-                                    _ => return Err(()),
-                                }
-                            } else {
-                                return Err(());
-                            }
-                        }
-                        b"packet" => {
-                            // Only raw and 0 are accepted. TODO(packet): other packet modes.
-                            let raw = (v & TAG_MASK == TAG_SMALL && v >> 3 == 0)
-                                || (v & TAG_MASK == TAG_ATOM
-                                    && matches!(atom_bytes(v), b"raw" | b"0"));
-                            if !raw {
-                                return Err(());
-                            }
-                        }
-                        // Other options, for example reuseaddr, backlog, and
-                        // nodelay, are accepted and ignored.
-                        _ => {}
-                    }
-                }
-            }
-        }
-        cur = unsafe { *p.add(1) };
+fn host_of(t: u64) -> Option<Host> {
+    if let Some(ip) = ip_of(t) {
+        return Some(Host::Address(ip));
     }
-    Ok(o)
-}
-
-/// Converts an address term to an IpAddr. The term is an {A,B,C,D} tuple, a
-/// binary, a charlist, or the atom 'localhost'.
-pub(crate) fn ip_of(t: u64) -> Result<std::net::IpAddr, ()> {
-    use std::net::{IpAddr, Ipv4Addr};
-    if t & TAG_MASK == TAG_BOXED && t != 0 {
-        unsafe {
-            let p = t as *const u64;
-            if *p == (4 << 8) | KIND_TUPLE {
-                let mut o = [0u8; 4];
-                for (i, b) in o.iter_mut().enumerate() {
-                    let v = *p.add(1 + i);
-                    if v & TAG_MASK != TAG_SMALL {
-                        return Err(());
-                    }
-                    let v = v as i64 >> 3;
-                    if !(0..=255).contains(&v) {
-                        return Err(());
-                    }
-                    *b = v as u8;
-                }
-                return Ok(IpAddr::V4(Ipv4Addr::new(o[0], o[1], o[2], o[3])));
-            }
-        }
-    }
-    // A hostname as chardata or an atom: only a numeric address or localhost
-    // stays nonblocking. A general getaddrinfo call blocks, so it is not
-    // supported.
     let mut bytes = Vec::new();
     if t & TAG_MASK == TAG_ATOM {
         bytes.extend_from_slice(atom_bytes(t));
-    } else if chardata_flatten(t, &mut bytes).is_err() {
-        return Err(());
+    } else if t & TAG_MASK != TAG_CONS || chardata_flatten(t, &mut bytes).is_err() {
+        return None;
     }
-    let s = std::str::from_utf8(&bytes).map_err(|_| ())?;
-    if s == "localhost" {
-        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
-    }
-    s.parse().map_err(|_| ())
+    String::from_utf8(bytes).ok().map(Host::Name)
 }
 
-pub(crate) fn timeout_deadline(t: u64) -> Result<Option<std::time::Instant>, ()> {
+/// The addresses of a host, or the reason of the error.
+fn addresses(
+    ctx: &mut ProcCtx,
+    host: Host,
+    family: Option<Family>,
+    deadline: Option<Instant>,
+) -> Result<Vec<IpAddr>, &'static [u8]> {
+    let fits = |ip: IpAddr| family.is_none_or(|f| f == Family::of(ip));
+    let name = match host {
+        Host::Address(ip) if fits(ip) => return Ok(vec![ip]),
+        Host::Address(_) => return Err(b"eafnosupport"),
+        Host::Name(name) => name,
+    };
+    if name == "localhost" {
+        return Ok(vec![match family {
+            Some(Family::V6) => Ipv6Addr::LOCALHOST.into(),
+            _ => Ipv4Addr::LOCALHOST.into(),
+        }]);
+    }
+    match name.parse() {
+        Ok(ip) if fits(ip) => Ok(vec![ip]),
+        Ok(_) => Err(b"nxdomain"),
+        Err(_) => resolve(ctx, name, family.unwrap_or(Family::V4), deadline),
+    }
+}
+
+/// The addresses of a host name. The lookup blocks, so it has its own thread.
+fn resolve(
+    ctx: &mut ProcCtx,
+    name: String,
+    family: Family,
+    deadline: Option<Instant>,
+) -> Result<Vec<IpAddr>, &'static [u8]> {
+    use std::net::ToSocketAddrs;
+    let found = std::sync::Arc::new(std::sync::OnceLock::new());
+    let (pid, notifier) = (ctx.current, Notifier::new(ctx.global));
+    let answer = found.clone();
+    let lookup = move || {
+        let wanted = |ip: &IpAddr| Family::of(*ip) == family;
+        let addresses: Vec<_> = (name.as_str(), 0)
+            .to_socket_addrs()
+            .map(|a| a.map(|a| a.ip()).filter(wanted).collect())
+            .unwrap_or_default();
+        let _ = answer.set(addresses);
+        IO_WAKES.push(pid);
+        notifier.wake_all();
+    };
+    std::thread::Builder::new()
+        .name("mana-resolver".into())
+        .spawn(lookup)
+        .map_err(|_| b"system_limit".as_slice())?;
+    while found.get().is_none() {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return Err(b"timeout");
+        }
+        drain_ingress(cur_proc(ctx));
+        park(ctx, deadline, || found.get().is_none());
+    }
+    match found.get() {
+        Some(addresses) if !addresses.is_empty() => Ok(addresses.clone()),
+        _ => Err(b"nxdomain"),
+    }
+}
+
+fn check(status: i32) -> Result<i32, std::io::Error> {
+    match status {
+        -1 => Err(std::io::Error::last_os_error()),
+        status => Ok(status),
+    }
+}
+
+/// Takes a new socket and makes it nonblocking.
+unsafe fn own_socket(fd: RawFd) -> Result<OwnedFd, std::io::Error> {
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    unsafe {
+        check(libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC))?;
+        check(libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK))?;
+    }
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        let on: i32 = 1;
+        // It fails for an accepted socket whose peer is gone. Such a socket has
+        // the option from the listener.
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&raw const on).cast(),
+            size_of_val(&on) as libc::socklen_t,
+        );
+    }
+    Ok(fd)
+}
+
+/// A nonblocking socket with the options and the local address of `open`.
+fn open_socket(
+    family: Family,
+    open: &OpenOpts,
+) -> Result<(OwnedFd, SockOpts, Applied), std::io::Error> {
+    let (domain, any) = match family {
+        Family::V4 => (libc::AF_INET, Some(Ipv4Addr::UNSPECIFIED.into())),
+        Family::V6 => (libc::AF_INET6, Some(Ipv6Addr::UNSPECIFIED.into())),
+        Family::Local => (libc::AF_UNIX, None),
+    };
+    let fd = unsafe { own_socket(check(libc::socket(domain, libc::SOCK_STREAM, 0))?)? };
+    let mut opts = SockOpts::default();
+    let applied = opts
+        .apply(fd.as_raw_fd(), &open.opts)
+        .map_err(|()| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    let local = match &open.addr {
+        Some(LocalAddr::Path(path)) => Some(EndPoint::Local(path.clone())),
+        Some(LocalAddr::Ip(ip)) => Some(EndPoint::Inet((*ip, open.port).into())),
+        None => any
+            .filter(|_| open.port != 0)
+            .map(|ip: IpAddr| EndPoint::Inet((ip, open.port).into())),
+    };
+    if let Some(local) = local {
+        local.with_raw(|addr, len| unsafe { libc::bind(fd.as_raw_fd(), addr, len) })?;
+    }
+    Ok((fd, opts, applied))
+}
+
+/// The stream, and whether it is connected.
+fn start_connect(
+    fd: OwnedFd,
+    addr: &EndPoint,
+) -> Result<(mio::net::TcpStream, bool), std::io::Error> {
+    let status = addr.with_raw(|addr, len| unsafe { libc::connect(fd.as_raw_fd(), addr, len) });
+    let connected = status.is_ok();
+    match status {
+        Err(e) if e.raw_os_error() != Some(libc::EINPROGRESS) => return Err(e),
+        _ => {}
+    }
+    let stream = unsafe { mio::net::TcpStream::from_raw_fd(fd.into_raw_fd()) };
+    Ok((stream, connected))
+}
+
+fn start_listen(open: &OpenOpts) -> Result<(mio::net::TcpListener, SockOpts), std::io::Error> {
+    let (fd, opts, _) = open_socket(open.family.unwrap_or(Family::V4), open)?;
+    check(unsafe { libc::listen(fd.as_raw_fd(), open.backlog) })?;
+    let listener = unsafe { mio::net::TcpListener::from_raw_fd(fd.into_raw_fd()) };
+    Ok((listener, opts))
+}
+
+/// The `accept` of mio rejects the address of a local socket.
+fn accept_stream(listener: RawFd) -> Result<mio::net::TcpStream, std::io::Error> {
+    let none = std::ptr::null_mut();
+    let fd = unsafe { own_socket(check(libc::accept(listener, none, none.cast()))?)? };
+    inherit_kernel_opts(listener, fd.as_raw_fd());
+    Ok(unsafe { mio::net::TcpStream::from_raw_fd(fd.into_raw_fd()) })
+}
+
+fn port_of(t: u64) -> Option<u16> {
+    let small = t & TAG_MASK == TAG_SMALL;
+    small.then(|| u16::try_from(t as i64 >> 3).ok()).flatten()
+}
+
+fn exit_badarg(ctx: &mut ProcCtx) -> u64 {
+    ctx.exc_class = atom_intern(b"exit");
+    ctx.exc_reason = known().badarg;
+    EXC_SENTINEL
+}
+
+/// What the call of a function of the internet modules without a clause for its
+/// arguments becomes in `gen_tcp:connect/3`.
+fn exit_function_clause(ctx: &mut ProcCtx) -> u64 {
+    let reason = [atom_intern(b"function_clause"), NIL].map(Promoted::immediate);
+    ctx.exc_class = atom_intern(b"exit");
+    ctx.exc_reason = shared_tuple(ctx, &reason).term();
+    EXC_SENTINEL
+}
+
+fn raise_function_clause(ctx: &mut ProcCtx) -> u64 {
+    raise_atom(ctx, b"function_clause")
+}
+
+fn sock_err(ctx: &mut ProcCtx, reason: &[u8]) -> u64 {
+    pair_term(ctx, b"error", atom_intern(reason))
+}
+
+/// The result of `connect` and `listen` for a list with a bad option.
+fn bad_open_option(ctx: &mut ProcCtx, e: OptError) -> u64 {
+    match e {
+        OptError::Invalid => exit_badarg(ctx),
+        OptError::Unsupported(option) => raise_unsupported_option(ctx, option),
+    }
+}
+
+/// The result of `setopts` and `getopts` for a list with a bad option.
+fn bad_option(ctx: &mut ProcCtx, e: OptError) -> u64 {
+    match e {
+        OptError::Invalid => pair_term(ctx, b"error", atom_intern(b"einval")),
+        OptError::Unsupported(option) => raise_unsupported_option(ctx, option),
+    }
+}
+
+pub(crate) fn timeout_deadline(t: u64) -> Result<Option<Instant>, ()> {
     if t & TAG_MASK == TAG_ATOM && atom_bytes(t) == b"infinity" {
         return Ok(None);
     }
     if t & TAG_MASK == TAG_SMALL && (t as i64 >> 3) >= 0 {
         let ms = (t as i64 >> 3) as u64;
-        return Ok(Some(
-            std::time::Instant::now() + std::time::Duration::from_millis(ms),
-        ));
+        return Ok(Some(Instant::now() + std::time::Duration::from_millis(ms)));
     }
     Err(())
 }
@@ -168,84 +262,190 @@ pub(crate) fn closed_err(ctx: &mut ProcCtx) -> u64 {
     pair_term(ctx, b"error", atom_intern(b"closed"))
 }
 
-/// Arms the read or write waiter and the reactor registration, then parks the
-/// process. The reactor wakes it, or idle_wait wakes it at the deadline.
-/// Returns false on timeout. The caller must NOT hold the SOCKETS lock.
-pub(crate) fn park_on_socket(
-    ctx: &mut ProcCtx,
-    idx: usize,
-    want_read: bool,
-    deadline: Option<std::time::Instant>,
-) -> bool {
-    let pid = ctx.current;
-    {
-        let mut tab = SOCKETS.lock().unwrap();
-        let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
-            return true; // The socket closed under us. The caller's retry observes it.
-        };
-        if want_read {
-            entry.read_waiter = Some(pid);
-        } else {
-            entry.write_waiter = Some(pid);
-        }
-        if !entry.registered {
-            entry.registered = true;
-            REACTOR_CMDS.push(idx);
-        }
-    }
-    ensure_reactor(ctx.global);
+/// Parks until the socket is ready. The caller then retries its syscall, or
+/// sees the close. Returns false on timeout.
+pub(crate) fn park_on_socket(ctx: &mut ProcCtx, armed: Armed, deadline: Option<Instant>) -> bool {
+    let (idx, pid, want_read) = armed.parts();
+    ensure_reactor(Notifier::new(ctx.global));
     reactor_wake();
-    if let Some(dl) = deadline {
-        if std::time::Instant::now() >= dl {
-            clear_waiter(idx, pid, want_read);
-            return false;
-        }
+    let expired = || deadline.is_some_and(|dl| Instant::now() >= dl);
+    if expired() {
+        clear_waiter(idx, pid, want_read);
+        return false;
     }
-    {
-        // Publish Waiting, then check the mailbox again under the lock. A
-        // sender that saw us Running pushed to ingress and did not enqueue
-        // us for a run. A message is not what this park waits for. But if
-        // the message waits until the process next blocks in `receive`, that
-        // is a lost wakeup (Bandit's connection loop: tcp op, then gen_server
-        // receive). Instead, return spuriously. The op retries and parks
-        // again.
-        let p = cur_proc(ctx);
-        let mut st = p.state.lock();
-        *st = PState::Waiting(deadline);
-        if !p.ingress.is_empty() {
-            *st = PState::Running;
-            drop(st);
-            clear_waiter(idx, pid, want_read);
-            return true;
-        }
+    // Only a message that arrives after this drain skips the park. An
+    // undrained message makes every retry skip it, and the caller spins.
+    drain_ingress(cur_proc(ctx));
+    // A close before the park frees the entry, and its wake is lost on a
+    // process that still runs.
+    let waiter_present = || {
+        let mut tab = SOCKETS.lock();
+        let entry = tab.get_mut(idx);
+        entry.is_some_and(|e| e.waiters(want_read).contains(&pid))
+    };
+    if !park(ctx, deadline, waiter_present) {
+        clear_waiter(idx, pid, want_read);
+        return true;
     }
-    suspend_current(ctx);
-    if let Some(dl) = deadline {
-        if std::time::Instant::now() >= dl {
-            clear_waiter(idx, pid, want_read);
-            return false;
-        }
+    if expired() {
+        clear_waiter(idx, pid, want_read);
+        return false;
     }
     true
 }
 
 pub(crate) fn clear_waiter(idx: usize, pid: usize, want_read: bool) {
-    let mut tab = SOCKETS.lock().unwrap();
-    if let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) {
-        if want_read && entry.read_waiter == Some(pid) {
-            entry.read_waiter = None;
-        }
-        if !want_read && entry.write_waiter == Some(pid) {
-            entry.write_waiter = None;
+    let mut tab = SOCKETS.lock();
+    if let Some(entry) = tab.get_mut(idx) {
+        entry.waiters(want_read).retain(|&w| w != pid);
+    }
+}
+
+/// Waits until no other process sends on the socket. `Err` holds the result of
+/// the BIF. Call `end_write` after the last `send_all`.
+fn begin_write(ctx: &mut ProcCtx, idx: usize) -> Result<(), u64> {
+    // `process_death` ends the write of a killed process.
+    cur_proc(ctx).owns_sockets.store(true, Ordering::Release);
+    let deadline = send_deadline(idx);
+    loop {
+        let armed = {
+            let mut tab = SOCKETS.lock();
+            let Some(entry) = tab.get_mut(idx) else {
+                drop(tab);
+                return Err(closed_err(ctx));
+            };
+            if entry.writer.is_none() {
+                entry.writer = Some(ctx.current);
+                entry.write_waiters.retain(|&w| w != ctx.current);
+                return Ok(());
+            }
+            entry.arm(idx, ctx.current, false)
+        };
+        if !park_on_socket(ctx, armed, deadline) {
+            return Err(send_timed_out(ctx, idx));
         }
     }
 }
 
-// TCP op codes. The codegen compile dispatch mirrors these values.
+fn send_deadline(idx: usize) -> Option<Instant> {
+    let tab = SOCKETS.lock();
+    let timeout = tab.get(idx)?.opts.send_timeout?;
+    Some(Instant::now() + timeout)
+}
 
-/// file:sendfile/5 (RawFile, Socket, Offset, Bytes, _Opts). Reads the file at
-/// an offset and sends with a parking send loop. Bytes == 0 streams to EOF.
-/// Returns {ok, Sent}.
+fn send_timed_out(ctx: &mut ProcCtx, idx: usize) -> u64 {
+    let mut remove = false;
+    let mut woke = false;
+    if let Some(entry) = SOCKETS.lock().get_mut(idx) {
+        if entry.opts.send_timeout_close {
+            remove = entry.opts.active != ActiveMode::Passive;
+            woke = !remove && entry.disconnect();
+        }
+    }
+    if remove {
+        close_socket(ctx, idx);
+    }
+    if woke {
+        Notifier::new(ctx.global).wake_all();
+    }
+    pair_term(ctx, b"error", atom_intern(b"timeout"))
+}
+
+/// The reason of a failed read or write. BEAM hides a reset of the peer unless
+/// the program asks for it with `show_econnreset`.
+fn socket_error(e: &std::io::Error, show_econnreset: bool) -> u64 {
+    match e.raw_os_error() {
+        Some(libc::EPIPE) => atom_intern(b"closed"),
+        Some(libc::ECONNRESET) if !show_econnreset => atom_intern(b"closed"),
+        _ => posix_atom(e),
+    }
+}
+
+fn end_write(ctx: &ProcCtx, idx: usize, pid: usize) {
+    let woke = {
+        let mut tab = SOCKETS.lock();
+        match tab.get_mut(idx) {
+            Some(entry) if entry.writer == Some(pid) => {
+                entry.writer = None;
+                entry.write_waiters.retain(|&w| w != pid);
+                entry.wake_waiters(false)
+            }
+            _ => false,
+        }
+    };
+    if woke {
+        Notifier::new(ctx.global).wake_all();
+    }
+}
+
+/// Sends all of `data`. `Err` holds the result of the BIF. After a timeout or
+/// the death of the process, the reactor sends the rest, so that the peer never
+/// gets a part of a message.
+fn send_all(ctx: &mut ProcCtx, idx: usize, data: &[u8]) -> Result<(), u64> {
+    let deadline = send_deadline(idx);
+    let mut unsent = Some(data);
+    loop {
+        let armed = {
+            let mut tab = SOCKETS.lock();
+            let Some(entry) = tab.get_mut(idx) else {
+                drop(tab);
+                return Err(closed_err(ctx));
+            };
+            if !matches!(entry.source, SockSource::Stream(_)) {
+                entry.write_waiters.retain(|&w| w != ctx.current);
+                let reason = entry.send_reason.take();
+                drop(tab);
+                let reason = reason.unwrap_or_else(|| atom_intern(b"enotconn"));
+                return Err(pair_term(ctx, b"error", reason));
+            }
+            if let (Some(data), None) = (unsent.take(), &entry.send_error) {
+                entry.send(idx, data);
+            }
+            if let Some(e) = entry.send_error.take() {
+                entry.write_waiters.retain(|&w| w != ctx.current);
+                let mut reason = match e.raw_os_error() {
+                    // Some systems give EPIPE after a reset.
+                    Some(libc::EPIPE) if !entry.write_shut && entry.opts.show_econnreset => {
+                        atom_intern(b"econnreset")
+                    }
+                    _ => socket_error(&e, entry.opts.show_econnreset),
+                };
+                entry.recv_reason = Some(reason);
+                let active = entry.opts.active != ActiveMode::Passive;
+                let removes = active && entry.opts.exit_on_close;
+                let woke = entry.disconnect();
+                drop(tab);
+                if woke {
+                    Notifier::new(ctx.global).wake_all();
+                }
+                if active {
+                    active_pump(ctx, idx); // It tells the owner.
+                }
+                if removes {
+                    reason = atom_intern(b"closed");
+                }
+                return Err(pair_term(ctx, b"error", reason));
+            }
+            if entry.output.is_empty() {
+                entry.write_waiters.retain(|&w| w != ctx.current);
+                return Ok(());
+            }
+            entry.arm(idx, ctx.current, false)
+        };
+        if !park_on_socket(ctx, armed, deadline) {
+            return Err(send_timed_out(ctx, idx));
+        }
+    }
+}
+
+fn count_sent(idx: usize, len: usize) {
+    if let Some(entry) = SOCKETS.lock().get_mut(idx) {
+        if matches!(entry.source, SockSource::Stream(_)) {
+            entry.sent.add(len);
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_sendfile(
     ctx: *mut ProcCtx,
@@ -255,10 +455,11 @@ pub extern "C" fn mana_rt_sendfile(
     len_t: u64,
     _opts: u64,
 ) -> u64 {
-    use std::os::unix::fs::FileExt;
     let ctx = unsafe { &mut *ctx };
-    let Some(fidx) = file_resolve(fd_t) else {
-        return raise_badarg(ctx);
+    let file = match raw_file(fd_t) {
+        Some(Ok(file)) => file,
+        Some(Err(e)) => return err_tuple(ctx, &e),
+        None => return pair_term(ctx, b"error", known().badarg),
     };
     let Some(sidx) = sock_resolve(sock) else {
         return raise_badarg(ctx);
@@ -271,7 +472,31 @@ pub extern "C" fn mana_rt_sendfile(
         return raise_badarg(ctx);
     }
     let base = (off_t as i64 >> 3) as u64;
-    let want = (len_t as i64 >> 3) as u64; // 0 means: stream to EOF.
+    let want = (len_t as i64 >> 3) as u64;
+    if let Err(r) = begin_write(ctx, sidx) {
+        return r;
+    }
+    let sent = send_file(ctx, &file, sidx, base, want);
+    if let Ok(sent) = sent {
+        count_sent(sidx, sent as usize);
+    }
+    end_write(ctx, sidx, ctx.current);
+    match sent {
+        Ok(sent) => pair_term(ctx, b"ok", (sent << 3) | TAG_SMALL),
+        Err(r) => r,
+    }
+}
+
+/// Sends `want` bytes, or up to the end of the file if `want` is 0. Returns the
+/// number of bytes. `Err` holds the result of the BIF.
+fn send_file(
+    ctx: &mut ProcCtx,
+    file: &std::fs::File,
+    sidx: usize,
+    base: u64,
+    want: u64,
+) -> Result<u64, u64> {
+    use std::os::unix::fs::FileExt;
     let mut sent = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -283,238 +508,177 @@ pub extern "C" fn mana_rt_sendfile(
         } else {
             buf.len()
         };
-        let n = {
-            let tab = FILES.lock().unwrap();
-            let Some(entry) = tab.slots.get(fidx).and_then(|s| s.as_ref()) else {
-                return pair_term(ctx, b"error", atom_intern(b"ebadf"));
-            };
-            match entry.file.read_at(&mut buf[..cap], base + sent) {
-                Ok(n) => n,
-                Err(e) => {
-                    drop(tab);
-                    return err_tuple(ctx, &e);
-                }
-            }
+        let n = match file.read_at(&mut buf[..cap], base + sent) {
+            Ok(n) => n,
+            Err(e) => return Err(err_tuple(ctx, &e)),
         };
         if n == 0 {
             break; // EOF: return {ok, Sent} with the real count, like BEAM.
         }
-        // Socket send with partial-write parking, the same discipline as T_SEND.
-        let mut off = 0usize;
-        while off < n {
-            let step: Result<Option<usize>, std::io::Error> = {
-                let mut tab = SOCKETS.lock().unwrap();
-                let Some(entry) = tab.slots.get_mut(sidx).and_then(|s| s.as_mut()) else {
-                    drop(tab);
-                    return closed_err(ctx);
-                };
-                let SockSource::Stream(st) = &mut entry.source else {
-                    drop(tab);
-                    return raise_badarg(ctx);
-                };
-                match st.write(&buf[off..n]) {
-                    Ok(k) => {
-                        entry.send_oct += k as u64;
-                        Ok(Some(k))
-                    }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::Interrupted =>
-                    {
-                        Ok(None)
-                    }
-                    Err(e) => Err(e),
-                }
-            };
-            match step {
-                Ok(Some(k)) => off += k,
-                Ok(None) => {
-                    park_on_socket(ctx, sidx, false, None);
-                }
-                Err(e) => {
-                    clear_waiter(sidx, ctx.current, false);
-                    if e.kind() == std::io::ErrorKind::BrokenPipe
-                        || e.kind() == std::io::ErrorKind::ConnectionReset
-                    {
-                        return closed_err(ctx);
-                    }
-                    return err_tuple(ctx, &e);
-                }
-            }
-        }
-        clear_waiter(sidx, ctx.current, false);
+        send_all(ctx, sidx, &buf[..n])?;
         sent += n as u64;
     }
-    let t = alloc_nursery(ctx, 3);
-    unsafe {
-        *t = (2 << 8) | KIND_TUPLE;
-        *t.add(1) = atom_intern(b"ok");
-        *t.add(2) = ((sent << 3) as u64) | TAG_SMALL;
-    }
-    t as u64
+    Ok(sent)
 }
 
-pub(crate) fn addr_tuple(ctx: &mut ProcCtx, addr: std::net::SocketAddr) -> u64 {
-    let small = |v: i64| ((v << 3) as u64) | TAG_SMALL;
-    let ip = match addr.ip() {
-        std::net::IpAddr::V4(v4) => v4.octets(),
-        std::net::IpAddr::V6(_) => [0, 0, 0, 0], // TODO(ipv6): return the real IPv6 address.
+fn connect_host(
+    ctx: &mut ProcCtx,
+    host: Host,
+    port: u16,
+    open: &OpenOpts,
+    deadline: Option<Instant>,
+) -> u64 {
+    let addresses = match addresses(ctx, host, open.family, deadline) {
+        Ok(addresses) => addresses,
+        Err(reason) => return sock_err(ctx, reason),
     };
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 1, NIL];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    let a = alloc_nursery(ctx, 5);
-    unsafe {
-        *a = (4 << 8) | KIND_TUPLE;
-        for (i, o) in ip.iter().enumerate() {
-            *a.add(1 + i) = small(*o as i64);
+    let mut failure = NIL;
+    for ip in addresses {
+        match connect_to(ctx, &EndPoint::Inet((ip, port).into()), open, deadline) {
+            Ok(connected) => return connected,
+            Err(error) => failure = error,
         }
     }
-    fr[2] = a as u64;
-    let pair = alloc_nursery(ctx, 3);
-    unsafe {
-        *pair = (2 << 8) | KIND_TUPLE;
-        *pair.add(1) = fr[2];
-        *pair.add(2) = small(addr.port() as i64);
+    failure
+}
+
+/// Returns `{ok, Socket}` or an `{error, Reason}`.
+fn connect_to(
+    ctx: &mut ProcCtx,
+    addr: &EndPoint,
+    open: &OpenOpts,
+    deadline: Option<Instant>,
+) -> Result<u64, u64> {
+    let family = match addr {
+        EndPoint::Inet(addr) => Family::of(addr.ip()),
+        EndPoint::Local(_) => Family::Local,
+    };
+    let opened = open_socket(family, open)
+        .and_then(|(fd, opts, applied)| Ok((start_connect(fd, addr)?, opts, applied)));
+    let ((stream, connected), mut opts, applied) = match opened {
+        Ok(opened) => opened,
+        Err(e) => return Err(err_tuple(ctx, &e)),
+    };
+    // Passive until the connect completes. The active pump reads the
+    // socket, and that read consumes SO_ERROR.
+    let active = std::mem::replace(&mut opts.active, ActiveMode::Passive);
+    let idx = insert_socket(ctx, SockSource::Stream(stream), opts);
+    loop {
+        let armed = {
+            let mut tab = SOCKETS.lock();
+            let Some(entry) = tab.get_mut(idx) else {
+                drop(tab);
+                return Err(closed_err(ctx));
+            };
+            let SockSource::Stream(s) = &mut entry.source else {
+                drop(tab);
+                return Err(closed_err(ctx));
+            };
+            let state = match connected {
+                true => Ok(()),
+                false => EndPoint::of_peer(s.as_raw_fd()).map(drop),
+            };
+            match state {
+                Ok(()) => {
+                    entry.opts.active = active;
+                    entry.write_waiters.clear();
+                    drop(tab);
+                    ensure_registered_active(ctx, idx);
+                    if active != ActiveMode::Passive {
+                        IO_ACTIVE.push(idx);
+                    }
+                    if applied.used_up {
+                        send_passive(ctx, ctx.current, idx);
+                    }
+                    let h = sock_handle(ctx, idx);
+                    return Ok(pair_term(ctx, b"ok", h));
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotConnected
+                        || e.raw_os_error() == Some(libc::EINPROGRESS) =>
+                {
+                    // A refused connect also reports NotConnected
+                    // from peer_addr. The verdict lives in SO_ERROR.
+                    if let Ok(Some(err)) = s.take_error() {
+                        tab.remove(idx);
+                        drop(tab);
+                        return Err(err_tuple(ctx, &err));
+                    }
+                    entry.arm(idx, ctx.current, false)
+                }
+                Err(_) => {
+                    let e = s
+                        .take_error()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::Other));
+                    tab.remove(idx);
+                    drop(tab);
+                    return Err(err_tuple(ctx, &e));
+                }
+            }
+        };
+        if !park_on_socket(ctx, armed, deadline) {
+            let mut tab = SOCKETS.lock();
+            tab.remove(idx);
+            drop(tab);
+            return Err(pair_term(ctx, b"error", atom_intern(b"timeout")));
+        }
     }
-    ctx.roots_head = saved;
-    pair as u64
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
-    use std::io::{Read, Write};
+    use std::io::Read;
     let ctx = unsafe { &mut *ctx };
     match op {
         T_CONNECT => {
-            // Arguments: a is addr, b is port, c is opts, d is timeout.
-            let Ok(ip) = ip_of(a) else {
-                return raise_badarg(ctx);
-            };
-            if b & TAG_MASK != TAG_SMALL {
-                return raise_badarg(ctx);
+            let path = local_path(a);
+            let host = host_of(a);
+            if path.is_none() && host.is_none() {
+                return exit_badarg(ctx);
             }
-            let port = (b as i64 >> 3) as u16;
-            let Ok(opts) = parse_tcp_opts(c) else {
-                return raise_badarg(ctx);
+            let Some(port) = port_of(b) else {
+                return exit_badarg(ctx);
+            };
+            let open = match parse_open_opts(c, false) {
+                Ok(open) => open,
+                Err(e) => return bad_open_option(ctx, e),
             };
             let Ok(deadline) = timeout_deadline(d) else {
                 return raise_badarg(ctx);
             };
-            let addr = std::net::SocketAddr::new(ip, port);
-            let stream = match mio::net::TcpStream::connect(addr) {
-                Ok(s) => s,
-                Err(e) => return err_tuple(ctx, &e),
+            let path = match (path, host) {
+                (Some(path), _) if port == 0 => path.unwrap_or_default(),
+                (None, Some(host)) if open.family != Some(Family::Local) => {
+                    return connect_host(ctx, host, port, &open, deadline);
+                }
+                _ => return exit_function_clause(ctx),
             };
-            let idx = SOCKETS.lock().unwrap().insert(SockEntry {
-                source: SockSource::Stream(stream),
-                read_waiter: None,
-                write_waiter: None,
-                registered: false,
-                owner: ctx.current,
-                active: opts.active,
-                binary: opts.binary,
-                rbuf: Vec::new(),
-                recv_oct: 0,
-                send_oct: 0,
-            });
-            // Wait for writability, then check SO_ERROR.
-            loop {
-                {
-                    let mut tab = SOCKETS.lock().unwrap();
-                    let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
-                        drop(tab);
-                        return closed_err(ctx);
-                    };
-                    let SockSource::Stream(s) = &mut entry.source else {
-                        drop(tab);
-                        return raise_badarg(ctx);
-                    };
-                    match s.peer_addr() {
-                        Ok(_) => {
-                            drop(tab);
-                            ensure_registered_active(ctx, idx);
-                            let h = sock_handle(ctx, idx);
-                            return pair_term(ctx, b"ok", h);
-                        }
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::NotConnected
-                                || e.raw_os_error() == Some(libc_einprogress()) =>
-                        {
-                            // A refused connect also reports NotConnected
-                            // from peer_addr. The verdict lives in SO_ERROR.
-                            if let Ok(Some(err)) = s.take_error() {
-                                tab.slots[idx] = None;
-                                tab.free.push(idx);
-                                drop(tab);
-                                return pair_term(
-                                    ctx,
-                                    b"error",
-                                    if err.raw_os_error() == Some(111) {
-                                        atom_intern(b"econnrefused")
-                                    } else {
-                                        posix_atom(&err)
-                                    },
-                                );
-                            }
-                        }
-                        Err(_) => {
-                            let e =
-                                s.take_error().ok().flatten().unwrap_or_else(|| {
-                                    std::io::Error::from(std::io::ErrorKind::Other)
-                                });
-                            tab.slots[idx] = None;
-                            tab.free.push(idx);
-                            drop(tab);
-                            return pair_term(
-                                ctx,
-                                b"error",
-                                if e.raw_os_error() == Some(111) {
-                                    atom_intern(b"econnrefused")
-                                } else {
-                                    posix_atom(&e)
-                                },
-                            );
-                        }
-                    }
-                }
-                if !park_on_socket(ctx, idx, false, deadline) {
-                    let mut tab = SOCKETS.lock().unwrap();
-                    tab.slots[idx] = None;
-                    tab.free.push(idx);
-                    drop(tab);
-                    return pair_term(ctx, b"error", atom_intern(b"timeout"));
-                }
+            let addr = EndPoint::Local(path);
+            let internet = !matches!(open.family, None | Some(Family::Local));
+            if internet || addr.with_raw(|_, _| 0).is_err() {
+                return exit_badarg(ctx);
             }
+            connect_to(ctx, &addr, &open, deadline).unwrap_or_else(|error| error)
         }
         T_LISTEN => {
-            // Arguments: a is port, b is opts.
-            if a & TAG_MASK != TAG_SMALL {
-                return raise_badarg(ctx);
-            }
-            let port = (a as i64 >> 3) as u16;
-            let Ok(opts) = parse_tcp_opts(b) else {
-                return raise_badarg(ctx);
+            let Some(port) = port_of(a) else {
+                return exit_badarg(ctx);
             };
-            let addr = std::net::SocketAddr::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-                port,
-            );
-            match mio::net::TcpListener::bind(addr) {
-                Ok(l) => {
-                    let idx = SOCKETS.lock().unwrap().insert(SockEntry {
-                        source: SockSource::Listener(l),
-                        read_waiter: None,
-                        write_waiter: None,
-                        registered: false,
-                        owner: ctx.current,
-                        active: opts.active,
-                        binary: opts.binary,
-                        rbuf: Vec::new(),
-                        recv_oct: 0,
-                        send_oct: 0,
-                    });
+            let mut open = match parse_open_opts(b, true) {
+                Ok(open) => open,
+                Err(e) => return bad_open_option(ctx, e),
+            };
+            if port != 0 {
+                if open.family == Some(Family::Local) {
+                    return raise_function_clause(ctx);
+                }
+                open.port = port;
+            }
+            match start_listen(&open) {
+                Ok((listener, opts)) => {
+                    let idx = insert_socket(ctx, SockSource::Listener(listener), opts);
                     let h = sock_handle(ctx, idx);
                     pair_term(ctx, b"ok", h)
                 }
@@ -522,7 +686,6 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             }
         }
         T_ACCEPT => {
-            // Arguments: a is lsock, b is timeout.
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
@@ -530,54 +693,42 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 return raise_badarg(ctx);
             };
             loop {
-                let accepted = {
-                    let mut tab = SOCKETS.lock().unwrap();
-                    let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+                let accepted: Result<Result<usize, Armed>, std::io::Error> = {
+                    let mut tab = SOCKETS.lock();
+                    let Some(entry) = tab.get_mut(idx) else {
                         drop(tab);
                         return closed_err(ctx);
                     };
-                    let opts = TcpOpts {
-                        binary: entry.binary,
-                        active: entry.active,
-                    };
-                    let SockSource::Listener(l) = &mut entry.source else {
+                    let opts = entry.opts.clone();
+                    let SockSource::Listener(l) = &entry.source else {
                         drop(tab);
-                        return raise_badarg(ctx);
+                        return sock_err(ctx, b"einval");
                     };
-                    match l.accept() {
-                        Ok((stream, _)) => {
-                            let owner = ctx.current;
-                            let i = tab.insert(SockEntry {
-                                source: SockSource::Stream(stream),
-                                read_waiter: None,
-                                write_waiter: None,
-                                registered: false,
-                                owner,
-                                active: opts.active,
-                                binary: opts.binary,
-                                rbuf: Vec::new(),
-                                recv_oct: 0,
-                                send_oct: 0,
-                            });
-                            Some(Ok(i))
+                    match accept_stream(l.as_raw_fd()) {
+                        Ok(stream) => {
+                            drop(tab);
+                            let i = insert_socket(ctx, SockSource::Stream(stream), opts);
+                            Ok(Ok(i))
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
-                        Err(e) => Some(Err(e)),
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            Ok(Err(entry.arm(idx, ctx.current, true)))
+                        }
+                        Err(e) => Err(e),
                     }
                 };
                 match accepted {
-                    Some(Ok(i)) => {
+                    Ok(Ok(i)) => {
                         clear_waiter(idx, ctx.current, true);
                         ensure_registered_active(ctx, i);
                         let h = sock_handle(ctx, i);
                         return pair_term(ctx, b"ok", h);
                     }
-                    Some(Err(e)) => {
+                    Err(e) => {
                         clear_waiter(idx, ctx.current, true);
                         return err_tuple(ctx, &e);
                     }
-                    None => {
-                        if !park_on_socket(ctx, idx, true, deadline) {
+                    Ok(Err(armed)) => {
+                        if !park_on_socket(ctx, armed, deadline) {
                             return pair_term(ctx, b"error", atom_intern(b"timeout"));
                         }
                     }
@@ -585,91 +736,114 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             }
         }
         T_RECV => {
-            // Arguments: a is sock, b is len, c is timeout.
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
+            if !SOCKETS.lock().contains(idx) {
+                return closed_err(ctx);
+            }
             if b & TAG_MASK != TAG_SMALL || (b as i64 >> 3) < 0 {
-                return raise_badarg(ctx);
+                return raise_function_clause(ctx);
             }
             let want = (b as i64 >> 3) as usize;
             let Ok(deadline) = timeout_deadline(c) else {
-                return raise_badarg(ctx);
+                return raise_function_clause(ctx);
             };
+            let me = ctx.current;
+            // `process_death` ends the read of a killed process.
+            cur_proc(ctx).owns_sockets.store(true, Ordering::Release);
             loop {
                 enum Step {
-                    Done(Vec<u8>, bool),
-                    Closed(bool),
-                    Park,
-                    Err(std::io::Error),
+                    Done(Vec<u8>, Form),
+                    Park(Armed),
+                    Retry,
+                    Err(u64),
                 }
                 let step = {
-                    let mut tab = SOCKETS.lock().unwrap();
-                    let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+                    let mut tab = SOCKETS.lock();
+                    let Some(entry) = tab.get_mut(idx) else {
                         drop(tab);
                         return closed_err(ctx);
                     };
-                    let binary = entry.binary;
-                    if want > 0 && entry.rbuf.len() >= want {
-                        let rest = entry.rbuf.split_off(want);
-                        let data = std::mem::replace(&mut entry.rbuf, rest);
-                        Step::Done(data, binary)
-                    } else if want == 0 && !entry.rbuf.is_empty() {
-                        let data = std::mem::take(&mut entry.rbuf);
-                        Step::Done(data, binary)
+                    if let Some(reason) = recv_refusal(entry, me, want) {
+                        entry.end_read(me);
+                        drop(tab);
+                        return pair_term(ctx, b"error", reason);
+                    }
+                    let form = Form::of(&entry.opts);
+                    let limit = entry.opts.read_limit();
+                    // The number of bytes to return, if the buffer has them.
+                    let ready = |len: usize| match want {
+                        0 if len > 0 => Some(len.min(limit)),
+                        0 => None,
+                        _ => (len >= want).then_some(want),
+                    };
+                    let take = |rbuf: &mut Vec<u8>, n: usize| {
+                        let rest = rbuf.split_off(n);
+                        std::mem::replace(rbuf, rest)
+                    };
+                    let step = if let Some(n) = ready(entry.rbuf.len()) {
+                        Step::Done(take(&mut entry.rbuf, n), form)
                     } else {
                         let SockSource::Stream(s) = &mut entry.source else {
-                            drop(tab);
-                            return raise_badarg(ctx);
+                            unreachable!("recv_refusal checks it");
                         };
                         match with_recv_scratch(|chunk| {
-                            s.read(chunk).map(|k| {
-                                entry.recv_oct += k as u64;
+                            s.read(chunk).inspect(|&k| {
+                                INPUT_BYTES.fetch_add(k as u64, Ordering::Relaxed);
                                 entry.rbuf.extend_from_slice(&chunk[..k]);
-                                k
                             })
                         }) {
-                            Ok(0) => Step::Closed(binary),
-                            Ok(_) => {
-                                if want == 0 || entry.rbuf.len() >= want {
-                                    let take = if want == 0 { entry.rbuf.len() } else { want };
-                                    let rest = entry.rbuf.split_off(take);
-                                    let data = std::mem::replace(&mut entry.rbuf, rest);
-                                    Step::Done(data, binary)
-                                } else {
-                                    Step::Park
-                                }
+                            Ok(0) => Step::Err(atom_intern(b"closed")),
+                            Ok(_) => match ready(entry.rbuf.len()) {
+                                Some(n) => Step::Done(take(&mut entry.rbuf, n), form),
+                                // Readiness is edge-triggered: only
+                                // WouldBlock promises another edge.
+                                None => Step::Retry,
+                            },
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                Step::Park(entry.arm(idx, ctx.current, true))
                             }
-                            Err(e)
-                                if e.kind() == std::io::ErrorKind::WouldBlock
-                                    || e.kind() == std::io::ErrorKind::Interrupted =>
-                            {
-                                Step::Park
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Step::Retry,
+                            Err(e) => Step::Err(socket_error(&e, entry.opts.show_econnreset)),
+                        }
+                    };
+                    match &step {
+                        Step::Park(_) => entry.reader = Some(me),
+                        Step::Retry => {}
+                        Step::Done(data, _) => {
+                            entry.received.add(data.len());
+                            entry.end_read(me);
+                        }
+                        Step::Err(reason) => {
+                            entry.end_read(me);
+                            entry.rbuf.clear();
+                            if *reason == atom_intern(b"closed") {
+                                entry.send_reason = Some(*reason);
                             }
-                            Err(e) => Step::Err(e),
+                            if entry.opts.exit_on_close && entry.disconnect() {
+                                Notifier::new(ctx.global).wake_all();
+                            }
                         }
                     }
+                    step
                 };
                 match step {
-                    Step::Done(data, binary) => {
-                        clear_waiter(idx, ctx.current, true);
-                        let term = if binary {
-                            bytes_to_new_bin(ctx, &data)
-                        } else {
-                            bytes_to_byte_list(ctx, &data)
+                    Step::Done(data, form) => {
+                        let term = match form {
+                            Form::Binary => bytes_to_new_bin(ctx, &data),
+                            Form::List => bytes_to_byte_list(ctx, &data),
+                            Form::Header(_) => form.shared(ctx, &data).term(),
                         };
                         return pair_term(ctx, b"ok", term);
                     }
-                    Step::Closed(_) => {
-                        clear_waiter(idx, ctx.current, true);
-                        return closed_err(ctx);
-                    }
-                    Step::Err(e) => {
-                        clear_waiter(idx, ctx.current, true);
-                        return err_tuple(ctx, &e);
-                    }
-                    Step::Park => {
-                        if !park_on_socket(ctx, idx, true, deadline) {
+                    Step::Err(reason) => return pair_term(ctx, b"error", reason),
+                    Step::Retry => {}
+                    Step::Park(armed) => {
+                        if !park_on_socket(ctx, armed, deadline) {
+                            if let Some(entry) = SOCKETS.lock().get_mut(idx) {
+                                entry.end_read(me);
+                            }
                             return pair_term(ctx, b"error", atom_intern(b"timeout"));
                         }
                     }
@@ -677,115 +851,64 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             }
         }
         T_SEND => {
-            // Arguments: a is sock, b is iodata.
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
-            let mut data = Vec::new();
-            if iolist_flatten(b, &mut data).is_err() {
-                return raise_badarg(ctx);
+            if !SOCKETS.lock().contains(idx) {
+                return closed_err(ctx);
             }
-            let mut off = 0usize;
-            loop {
-                let step: Result<Option<usize>, std::io::Error> = {
-                    let mut tab = SOCKETS.lock().unwrap();
-                    let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
-                        drop(tab);
-                        return closed_err(ctx);
-                    };
-                    let SockSource::Stream(s) = &mut entry.source else {
-                        drop(tab);
-                        return raise_badarg(ctx);
-                    };
-                    match s.write(&data[off..]) {
-                        Ok(k) => {
-                            entry.send_oct += k as u64;
-                            Ok(Some(k))
-                        }
-                        Err(e)
-                            if e.kind() == std::io::ErrorKind::WouldBlock
-                                || e.kind() == std::io::ErrorKind::Interrupted =>
-                        {
-                            Ok(None)
-                        }
-                        Err(e) => Err(e),
-                    }
-                };
-                match step {
-                    Ok(Some(k)) => {
-                        off += k;
-                        if off == data.len() {
-                            clear_waiter(idx, ctx.current, false);
-                            return atom_intern(b"ok");
-                        }
-                    }
-                    Ok(None) => {
-                        park_on_socket(ctx, idx, false, None);
-                    }
-                    Err(e) => {
-                        clear_waiter(idx, ctx.current, false);
-                        if e.kind() == std::io::ErrorKind::BrokenPipe
-                            || e.kind() == std::io::ErrorKind::ConnectionReset
-                        {
-                            return closed_err(ctx);
-                        }
-                        return err_tuple(ctx, &e);
-                    }
-                }
+            let mut data = Vec::new();
+            // The BIF that writes to a port also takes one byte.
+            match small_int(b).map(u8::try_from) {
+                Some(Ok(byte)) => data.push(byte),
+                None if iolist_flatten(b, &mut data).is_ok() => {}
+                _ => return sock_err(ctx, b"einval"),
+            }
+            if let Err(r) = begin_write(ctx, idx) {
+                return r;
+            }
+            count_sent(idx, data.len());
+            let sent = send_all(ctx, idx, &data);
+            end_write(ctx, idx, ctx.current);
+            match sent {
+                Ok(()) => atom_intern(b"ok"),
+                Err(r) => r,
             }
         }
         T_CLOSE => {
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
-            let entry = {
-                let mut tab = SOCKETS.lock().unwrap();
-                let e = tab.slots.get_mut(idx).and_then(|s| s.take());
-                if e.is_some() {
-                    tab.free.push(idx);
-                }
-                e
-            };
-            if let Some(e) = entry {
-                // Waiters retry, see the missing entry, and return {error, closed}.
-                if let Some(pid) = e.read_waiter {
-                    IO_WAKES.push((pid, idx, true));
-                }
-                if let Some(pid) = e.write_waiter {
-                    IO_WAKES.push((pid, idx, false));
-                }
-                for s in 0..ctx.global.n_scheds {
-                    wake_sched(ctx.global, s);
-                }
-                // The drop of the source closes the fd. epoll deregisters it
-                // on close.
-            }
+            close_and_flush(ctx, idx);
             atom_intern(b"ok")
         }
         T_SHUTDOWN => {
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
-            let how = if b & TAG_MASK == TAG_ATOM {
-                match atom_bytes(b) {
-                    b"read" => std::net::Shutdown::Read,
-                    b"write" => std::net::Shutdown::Write,
-                    b"read_write" => std::net::Shutdown::Both,
-                    _ => return raise_badarg(ctx),
-                }
-            } else {
-                return raise_badarg(ctx);
+            let how = match (b & TAG_MASK == TAG_ATOM).then(|| atom_bytes(b)) {
+                Some(b"read") => Some(std::net::Shutdown::Read),
+                Some(b"write") => Some(std::net::Shutdown::Write),
+                Some(b"read_write") => Some(std::net::Shutdown::Both),
+                _ => None,
             };
-            let mut tab = SOCKETS.lock().unwrap();
-            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+            let mut tab = SOCKETS.lock();
+            let Some(entry) = tab.get_mut(idx) else {
                 drop(tab);
                 return closed_err(ctx);
             };
-            let SockSource::Stream(s) = &mut entry.source else {
-                drop(tab);
-                return raise_badarg(ctx);
+            let res = match (how, &mut entry.source) {
+                (None, _) => {
+                    drop(tab);
+                    return raise_function_clause(ctx);
+                }
+                (Some(how), SockSource::Stream(s)) => {
+                    let done = s.shutdown(how);
+                    entry.write_shut |= done.is_ok() && how != std::net::Shutdown::Read;
+                    done
+                }
+                _ => Err(std::io::Error::from_raw_os_error(libc::ENOTCONN)),
             };
-            let res = s.shutdown(how);
             drop(tab);
             match res {
                 Ok(()) => atom_intern(b"ok"),
@@ -796,301 +919,329 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
-            let Ok(opts) = parse_tcp_opts(b) else {
+            let Some(items) = list_elems(b) else {
                 return raise_badarg(ctx);
             };
-            let has_mode_opt = |mut cur: u64, name: &[u8]| -> bool {
-                while cur & TAG_MASK == TAG_CONS {
-                    let p = (cur & !TAG_MASK) as *const u64;
-                    let h = unsafe { *p };
-                    if h & TAG_MASK == TAG_ATOM && atom_bytes(h) == name {
-                        return true;
-                    }
-                    if h & TAG_MASK == TAG_BOXED && h != 0 {
-                        unsafe {
-                            let t = h as *const u64;
-                            if *t == (2 << 8) | KIND_TUPLE
-                                && *t.add(1) & TAG_MASK == TAG_ATOM
-                                && atom_bytes(*t.add(1)) == name
-                            {
-                                return true;
-                            }
-                        }
-                    }
-                    cur = unsafe { *p.add(1) };
-                }
-                false
-            };
-            let mut tab = SOCKETS.lock().unwrap();
-            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+            let closed_or_bad = OptError::Invalid;
+            let mut tab = SOCKETS.lock();
+            let Some(entry) = tab.get_mut(idx) else {
                 drop(tab);
-                return closed_err(ctx);
+                return bad_option(ctx, closed_or_bad);
             };
-            let mut activated = false;
-            if has_mode_opt(b, b"active") {
-                let was = entry.active;
-                entry.active = opts.active;
-                activated = was == ActiveMode::Passive && opts.active != ActiveMode::Passive;
-            }
-            if has_mode_opt(b, b"binary") {
-                entry.binary = true;
-            }
-            if has_mode_opt(b, b"list") {
-                entry.binary = false;
-            }
+            let applied = parse_opts(&items).and_then(|opts| {
+                let fd = entry.source.fd();
+                entry.opts.apply(fd, &opts).map_err(|()| closed_or_bad)
+            });
+            let owner = entry.owner;
+            let always = entry.opts.active == ActiveMode::Always
+                && matches!(entry.source, SockSource::Stream(_));
             drop(tab);
-            if activated {
-                // Deliver data that is already buffered, or an edge that the
-                // kernel already reported. If the socket is quiet, the pump
-                // does nothing.
-                ensure_registered_active(ctx, idx);
-                IO_ACTIVE.push(idx);
-                for s in 0..ctx.global.n_scheds {
-                    wake_sched(ctx.global, s);
-                }
+            let applied = match applied {
+                Ok(applied) => applied,
+                Err(e) => return bad_option(ctx, e),
+            };
+            if applied.activated {
+                start_active(ctx, idx, always);
+            }
+            if applied.used_up {
+                send_passive(ctx, owner, idx);
             }
             atom_intern(b"ok")
         }
         T_CONTROLLING => {
-            let Some(idx) = sock_resolve(a) else {
-                return raise_badarg(ctx);
+            let (Some(idx), Some(pid)) = (sock_resolve(a), pid_id(b)) else {
+                return raise_function_clause(ctx);
             };
-            if b & 0xF != PID_TAG4 {
-                return raise_badarg(ctx);
-            }
-            let pid = (b >> 4) as usize;
-            let mut tab = SOCKETS.lock().unwrap();
-            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
-                drop(tab);
-                return closed_err(ctx);
-            };
-            entry.owner = pid;
-            atom_intern(b"ok")
+            controlling_process(ctx, idx, pid)
         }
         T_PEERNAME | T_SOCKNAME | T_PORT => {
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
             let addr = {
-                let mut tab = SOCKETS.lock().unwrap();
-                let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
-                    drop(tab);
-                    return closed_err(ctx);
-                };
-                match (&entry.source, op) {
-                    (SockSource::Stream(s), T_PEERNAME) => s.peer_addr(),
-                    (SockSource::Stream(s), _) => s.local_addr(),
-                    (SockSource::Listener(_), T_PEERNAME) => {
-                        drop(tab);
-                        return raise_badarg(ctx);
+                let tab = SOCKETS.lock();
+                tab.get(idx).map(|entry| match (&entry.source, op) {
+                    (SockSource::Closed, T_PEERNAME) => {
+                        Err(std::io::Error::from_raw_os_error(libc::ENOTCONN))
                     }
-                    (SockSource::Listener(l), _) => l.local_addr(),
-                }
+                    (source, T_PEERNAME) => EndPoint::of_peer(source.fd()),
+                    (source, _) => EndPoint::of_socket(source.fd()),
+                })
             };
             match addr {
-                Ok(sa) => {
-                    if op == T_PORT {
-                        let small = ((sa.port() as i64) << 3) as u64 | TAG_SMALL;
-                        pair_term(ctx, b"ok", small)
-                    } else {
-                        let t = addr_tuple(ctx, sa);
-                        pair_term(ctx, b"ok", t)
-                    }
+                Some(Ok(addr)) => {
+                    let parts = addr.parts(ctx);
+                    let result = match op {
+                        T_PORT => parts[1],
+                        _ => shared_tuple(ctx, &parts),
+                    };
+                    pair_term(ctx, b"ok", result.term())
                 }
-                Err(e) => err_tuple(ctx, &e),
+                Some(Err(e)) => err_tuple(ctx, &e),
+                None => sock_err(ctx, b"einval"),
             }
         }
         T_GETSTAT => {
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
-            let (recv_oct, send_oct) = {
-                let tab = SOCKETS.lock().unwrap();
-                let Some(entry) = tab.slots.get(idx).and_then(|s| s.as_ref()) else {
-                    drop(tab);
-                    return closed_err(ctx);
-                };
-                (entry.recv_oct, entry.send_oct)
+            // `inet:getstat/1` has no list.
+            let items = match b {
+                0 => Some(STATS.iter().map(|name| atom_intern(name)).collect()),
+                items => list_elems(items),
             };
-            let stats: [(&[u8], u64); 8] = [
-                (b"recv_oct", recv_oct),
-                (b"recv_cnt", 0),
-                (b"recv_max", 0),
-                (b"recv_avg", 0),
-                (b"send_oct", send_oct),
-                (b"send_cnt", 0),
-                (b"send_max", 0),
-                (b"send_avg", 0),
-            ];
-            let saved = ctx.roots_head;
-            let mut fr = [0u64, 2, NIL, NIL];
-            fr[0] = saved;
-            ctx.roots_head = fr.as_ptr() as u64;
-            for (name, v) in stats.iter().rev() {
-                let t = alloc_nursery(ctx, 3);
-                unsafe {
-                    *t = (2 << 8) | KIND_TUPLE;
-                    *t.add(1) = atom_intern(name);
-                    *t.add(2) = ((*v as i64) << 3) as u64 | TAG_SMALL;
+            let Some(items) = items else {
+                return raise_function_clause(ctx);
+            };
+            let stats: Option<Vec<Promoted>> = {
+                let tab = SOCKETS.lock();
+                tab.get(idx).and_then(|entry| {
+                    let pair = |&item: &u64| {
+                        let value = Promoted::immediate(small_term(entry.stat(item)?));
+                        Some(shared_tuple(ctx, &[Promoted::immediate(item), value]))
+                    };
+                    items.iter().map(pair).collect()
+                })
+            };
+            match stats {
+                Some(stats) => {
+                    let list = shared_list(ctx, &stats);
+                    pair_term(ctx, b"ok", list.term())
                 }
-                fr[3] = t as u64;
-                let cell = alloc_nursery(ctx, 2);
-                unsafe {
-                    *cell = fr[3];
-                    *cell.add(1) = fr[2];
-                }
-                fr[2] = cell as u64 | TAG_CONS;
+                None => sock_err(ctx, b"einval"),
             }
-            let list = fr[2];
-            ctx.roots_head = saved;
-            pair_term(ctx, b"ok", list)
         }
         T_GETOPTS => {
             let Some(idx) = sock_resolve(a) else {
                 return raise_badarg(ctx);
             };
-            let (active, binary) = {
-                let tab = SOCKETS.lock().unwrap();
-                let Some(entry) = tab.slots.get(idx).and_then(|s| s.as_ref()) else {
-                    drop(tab);
-                    return closed_err(ctx);
-                };
-                (entry.active, entry.binary)
+            let Some(items) = list_elems(b) else {
+                return raise_badarg(ctx);
             };
-            // Answer only the requested option names that the runtime models.
-            // Skip unknown names.
-            let mut wanted: Vec<&'static [u8]> = Vec::new();
-            let mut cur = b;
-            while cur & TAG_MASK == TAG_CONS {
-                let p = (cur & !TAG_MASK) as *const u64;
-                let o = unsafe { *p };
-                if o & TAG_MASK == TAG_ATOM {
-                    match atom_bytes(o) {
-                        b"active" => wanted.push(b"active"),
-                        b"mode" => wanted.push(b"mode"),
-                        b"packet" => wanted.push(b"packet"),
-                        b"nodelay" => wanted.push(b"nodelay"),
-                        b"keepalive" => wanted.push(b"keepalive"),
-                        b"reuseaddr" => wanted.push(b"reuseaddr"),
-                        _ => {}
-                    }
+            let answers = {
+                let tab = SOCKETS.lock();
+                match tab.get(idx) {
+                    Some(entry) => entry.opts.answers(ctx, entry.source.fd(), &items),
+                    None => Err(OptError::Invalid),
                 }
-                cur = unsafe { *p.add(1) };
+            };
+            match answers {
+                Ok(list) => pair_term(ctx, b"ok", list.term()),
+                Err(e) => bad_option(ctx, e),
             }
-            let saved = ctx.roots_head;
-            let mut fr = [0u64, 2, NIL, NIL];
-            fr[0] = saved;
-            ctx.roots_head = fr.as_ptr() as u64;
-            for name in wanted.iter().rev() {
-                let val = match *name {
-                    b"active" => match active {
-                        ActiveMode::Passive => known().false_a,
-                        ActiveMode::Once => atom_intern(b"once"),
-                        ActiveMode::Always => known().true_a,
-                    },
-                    b"mode" => {
-                        if binary {
-                            atom_intern(b"binary")
-                        } else {
-                            atom_intern(b"list")
-                        }
-                    }
-                    b"packet" => TAG_SMALL, // The small integer 0.
-                    _ => known().true_a,    // nodelay, keepalive, and reuseaddr always report true.
-                };
-                let t = alloc_nursery(ctx, 3);
-                unsafe {
-                    *t = (2 << 8) | KIND_TUPLE;
-                    *t.add(1) = atom_intern(name);
-                    *t.add(2) = val;
-                }
-                fr[3] = t as u64;
-                let cell = alloc_nursery(ctx, 2);
-                unsafe {
-                    *cell = fr[3];
-                    *cell.add(1) = fr[2];
-                }
-                fr[2] = cell as u64 | TAG_CONS;
-            }
-            let list = fr[2];
-            ctx.roots_head = saved;
-            pair_term(ctx, b"ok", list)
         }
         _ => raise_badarg(ctx),
     }
 }
 
-pub(crate) fn libc_einprogress() -> i32 {
-    115 // Linux EINPROGRESS.
+/// The items of `inet:getstat/1`, in the order of `inet:stats/0`.
+const STATS: [&[u8]; 10] = [
+    b"recv_oct",
+    b"recv_cnt",
+    b"recv_max",
+    b"recv_avg",
+    b"recv_dvi",
+    b"send_oct",
+    b"send_cnt",
+    b"send_max",
+    b"send_avg",
+    b"send_pend",
+];
+
+impl SockEntry {
+    fn stat(&self, item: u64) -> Option<i64> {
+        if item & TAG_MASK != TAG_ATOM {
+            return None;
+        }
+        Some(match atom_bytes(item) {
+            b"recv_oct" => self.received.octets as i64,
+            b"recv_cnt" => self.received.count as i64,
+            b"recv_max" => self.received.max as i64,
+            b"recv_avg" => self.received.average as i64,
+            b"recv_dvi" => self.received.deviation.abs() as i64,
+            b"send_oct" => self.sent.octets as i64,
+            b"send_cnt" => self.sent.count as i64,
+            b"send_max" => self.sent.max as i64,
+            b"send_avg" => self.sent.average as i64,
+            b"send_pend" => self.output.len() as i64,
+            _ => return None,
+        })
+    }
+
+    fn end_read(&mut self, pid: usize) {
+        self.read_waiters.retain(|&w| w != pid);
+        if self.reader == Some(pid) {
+            self.reader = None;
+        }
+    }
 }
 
-// Active mode ({active, once | true})
+/// `gen_tcp` does not read more at once.
+const MAX_RECV: usize = 0x400_0000;
 
-/// Queue of active sockets that have a readable event and no parked reader.
-/// The reactor never reads sockets. It pushes the socket index here. A
-/// scheduler drains the queue at its loop top, performs the nonblocking
-/// reads, and delivers {tcp, Sock, Data} and {tcp_closed, Sock} messages to
-/// the owner. The messages are built in the shared old space, because
-/// push_and_wake requires shared-safe terms.
+/// The reason that `gen_tcp:recv` of `want` bytes fails before it reads.
+fn recv_refusal(entry: &mut SockEntry, pid: usize, want: usize) -> Option<u64> {
+    let reason: &[u8] = match entry.source {
+        SockSource::Closed => {
+            if let Some(reason) = entry.recv_reason.take() {
+                entry.send_reason = None;
+                return Some(reason);
+            }
+            b"enotconn"
+        }
+        SockSource::Listener(_) => b"enotconn",
+        SockSource::Stream(_) if entry.reader == Some(pid) => return None,
+        _ if entry.opts.active != ActiveMode::Passive => b"einval",
+        _ if want > MAX_RECV => b"enomem",
+        _ if entry.reader.is_some() => b"ealready",
+        _ => return None,
+    };
+    Some(atom_intern(reason))
+}
+
+/// Starts to send messages after the mode of a passive socket has changed.
+fn start_active(ctx: &mut ProcCtx, idx: usize, always: bool) {
+    ensure_registered_active(ctx, idx);
+    // BEAM reads before it returns only for `once` and a count. Mint
+    // relies on it to see that the peer has closed the socket.
+    if always {
+        IO_ACTIVE.push(idx);
+        Notifier::new(ctx.global).wake_all();
+    } else {
+        active_pump(ctx, idx);
+    }
+}
+
+/// The steps of `inet:tcp_controlling_process/2`. The socket is passive while the
+/// messages move, so that no new one goes in front of them.
+fn controlling_process(ctx: &mut ProcCtx, idx: usize, pid: usize) -> u64 {
+    let active = {
+        let mut tab = SOCKETS.lock();
+        let Some(entry) = tab.get_mut(idx) else {
+            drop(tab);
+            return closed_err(ctx);
+        };
+        if entry.owner == pid {
+            return known().ok;
+        }
+        if entry.owner != ctx.current {
+            drop(tab);
+            return sock_err(ctx, b"not_owner");
+        }
+        std::mem::replace(&mut entry.opts.active, ActiveMode::Passive)
+    };
+    // A pump that took data before the change still sends it to this process.
+    while SOCKETS.lock().get(idx).is_some_and(|e| e.pumping) || CLOSES.load(Ordering::SeqCst) != 0 {
+        std::thread::yield_now();
+    }
+    let (tcp, tcp_closed) = (atom_intern(b"tcp"), atom_intern(b"tcp_closed"));
+    let mut moved = Vec::new();
+    let mut closed = false;
+    remove_messages(cur_proc(ctx), None, |msg| {
+        let ours = match tuple_elems(msg) {
+            Some(&[tag, socket, _]) => tag == tcp && sock_resolve(socket) == Some(idx),
+            Some(&[tag, socket]) if tag == tcp_closed && sock_resolve(socket) == Some(idx) => {
+                closed = true;
+                true
+            }
+            _ => false,
+        };
+        if ours {
+            moved.push(msg);
+        }
+        ours
+    });
+    let moved: Vec<Promoted> = moved.into_iter().map(|m| promote_term(ctx, m)).collect();
+    push_all_and_wake(ctx, pid, &moved);
+    if closed {
+        return known().ok;
+    }
+    // On BEAM too, a failure here loses the messages and leaves the socket passive.
+    if !mark_socket_owner(ctx, pid) {
+        return sock_err(ctx, b"badarg");
+    }
+    let always = {
+        let mut tab = SOCKETS.lock();
+        let Some(entry) = tab.get_mut(idx) else {
+            return known().ok;
+        };
+        entry.owner = pid;
+        entry.opts.active = active;
+        active == ActiveMode::Always && matches!(entry.source, SockSource::Stream(_))
+    };
+    if !is_open(ctx.global, pid) {
+        close_socket(ctx, idx); // It died before it was the owner.
+    } else if active != ActiveMode::Passive {
+        start_active(ctx, idx, always);
+    }
+    known().ok
+}
+
+/// How the bytes of a socket look to the program.
+#[derive(Clone, Copy)]
+enum Form {
+    Binary,
+    List,
+    /// A list of this many bytes with a binary as its tail.
+    Header(usize),
+}
+
+impl Form {
+    fn of(opts: &SockOpts) -> Form {
+        match opts.header {
+            _ if !opts.binary => Form::List,
+            0 => Form::Binary,
+            n => Form::Header(n),
+        }
+    }
+
+    fn shared(self, ctx: &mut ProcCtx, bytes: &[u8]) -> Promoted {
+        match self {
+            Form::Binary => shared_bin(ctx, bytes),
+            Form::Header(n) if n <= bytes.len() => {
+                let rest = shared_bin(ctx, &bytes[n..]);
+                shared_bytes_onto(ctx, &bytes[..n], rest)
+            }
+            Form::List | Form::Header(_) => shared_byte_list(ctx, bytes),
+        }
+    }
+}
+
+/// Tells the owner that the socket sends no more messages.
+fn send_passive(ctx: &mut ProcCtx, owner: usize, idx: usize) {
+    let tag = Promoted::immediate(atom_intern(b"tcp_passive"));
+    let handle = shared_sock_handle(ctx, idx);
+    let msg = shared_tuple(ctx, &[tag, handle]);
+    push_and_wake(ctx, owner, msg);
+}
+
 pub(crate) static IO_ACTIVE: SegQueue<usize> = SegQueue::new();
 
-pub(crate) fn shared_bin(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
-    let words = 1 + bytes.len().div_ceil(8);
-    let p = alloc_shared(ctx, words);
-    unsafe {
-        *p = ((bytes.len() as u64) << 8) | KIND_BIN;
-        if words > 1 {
-            *p.add(words - 1) = 0; // The padding tail word must be zero.
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(1) as *mut u8, bytes.len());
-    }
-    p as u64
-}
-
-pub(crate) fn shared_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
-    let mut tail = NIL;
-    for &b in bytes.iter().rev() {
-        let cell = alloc_shared(ctx, 2);
-        unsafe {
-            *cell = ((b as u64) << 3) | TAG_SMALL;
-            *cell.add(1) = tail;
-        }
-        tail = cell as u64 | TAG_CONS;
-    }
-    tail
-}
-
-pub(crate) fn shared_sock_handle(ctx: &mut ProcCtx, idx: usize) -> u64 {
+pub(crate) fn shared_sock_handle(ctx: &mut ProcCtx, idx: usize) -> Promoted {
     shared_tuple(
         ctx,
-        &[atom_intern(b"mana_socket"), ((idx as u64) << 3) | TAG_SMALL],
+        &[atom_intern(b"mana_socket"), ((idx as u64) << 3) | TAG_SMALL].map(Promoted::immediate),
     )
 }
 
-/// Registers an active socket with the reactor if it is not registered yet.
-/// Without this, a socket that never parks never gets events.
 pub(crate) fn ensure_registered_active(ctx: &mut ProcCtx, idx: usize) {
     let mut need = false;
     {
-        let mut tab = SOCKETS.lock().unwrap();
-        if let Some(e) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) {
-            if e.active != ActiveMode::Passive {
-                if !e.registered {
-                    e.registered = true;
-                    need = true;
-                }
+        let mut tab = SOCKETS.lock();
+        if let Some(e) = tab.get_mut(idx) {
+            if e.opts.active != ActiveMode::Passive && !e.registered {
+                e.registered = true;
+                need = true;
             }
         }
     }
     if need {
         REACTOR_CMDS.push(idx);
-        ensure_reactor(ctx.global);
+        ensure_reactor(Notifier::new(ctx.global));
         reactor_wake();
     }
 }
 
-/// Drains the pending active-mode sockets. The scheduler calls this at its
-/// loop top, which is a safepoint.
 pub(crate) fn drain_io_active(ctx: &mut ProcCtx) {
     let n = IO_ACTIVE.len();
     for _ in 0..n {
@@ -1099,83 +1250,198 @@ pub(crate) fn drain_io_active(ctx: &mut ProcCtx) {
     }
 }
 
+fn insert_socket(ctx: &mut ProcCtx, source: SockSource, opts: SockOpts) -> usize {
+    cur_proc(ctx).owns_sockets.store(true, Ordering::Release);
+    let entry = SockEntry::new(source, ctx.current, opts);
+    SOCKETS.lock().insert(entry)
+}
+
+/// False if the process is dead.
+fn mark_socket_owner(ctx: &ProcCtx, pid: usize) -> bool {
+    proc_ref(ctx.global, pid).is_some_and(|cell| {
+        let p = unsafe { &*cell.0.get() };
+        let ls = p.lstate.lock();
+        p.owns_sockets.store(true, Ordering::Release);
+        !ls.dead
+    })
+}
+
+fn peer_closed(ctx: &ProcCtx, idx: usize) {
+    let close = SOCKETS
+        .lock()
+        .get(idx)
+        .is_some_and(|e| e.opts.exit_on_close);
+    if close {
+        close_socket(ctx, idx);
+    }
+}
+
+/// The pumps between the end of a stream and its `tcp_closed` message.
+static CLOSES: AtomicUsize = AtomicUsize::new(0);
+
+/// `gen_tcp:close/1` also removes the `tcp_closed` message of the socket.
+fn close_and_flush(ctx: &ProcCtx, idx: usize) {
+    close_socket(ctx, idx);
+    // A pump does not block or collect there, so the wait is short.
+    while CLOSES.load(Ordering::SeqCst) != 0 {
+        std::thread::yield_now();
+    }
+    remove_messages(cur_proc(ctx), None, |msg| match tuple_elems(msg) {
+        Some(&[tag, socket]) => {
+            tag == atom_intern(b"tcp_closed") && sock_resolve(socket) == Some(idx)
+        }
+        _ => false,
+    });
+}
+
+fn close_socket(ctx: &ProcCtx, idx: usize) {
+    // The drop of the source closes the fd. epoll deregisters it on close.
+    let entry = SOCKETS.lock().remove(idx);
+    if let Some(mut entry) = entry {
+        entry.wake_waiters(true);
+        entry.wake_waiters(false);
+        Notifier::new(ctx.global).wake_all();
+    }
+}
+
+pub(crate) fn socket_owner_died(ctx: &ProcCtx, pid: usize) {
+    let used: Vec<(usize, bool)> = {
+        let mut tab = SOCKETS.lock();
+        tab.iter_mut().for_each(|(_, e)| e.end_read(pid));
+        let used = tab
+            .iter()
+            .filter(|(_, e)| e.owner == pid || e.writer == Some(pid));
+        used.map(|(idx, e)| (idx, e.owner == pid)).collect()
+    };
+    for (idx, owned) in used {
+        if owned {
+            close_socket(ctx, idx);
+        } else {
+            end_write(ctx, idx, pid);
+        }
+    }
+}
+
+/// A sender that never stops must not hold the scheduler.
+const PUMP_READS: usize = 16;
+
 pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
     use std::io::Read;
-    loop {
-        enum Ev {
-            Data(Vec<u8>, usize, bool, bool), // Fields: bytes, owner, binary, once.
-            Closed(usize),
-            Quiet,
-        }
-        // Read and change state under the lock. Deliver outside the lock.
-        // push_and_wake takes state locks. Never nest them under SOCKETS.
-        let ev = {
-            let mut tab = SOCKETS.lock().unwrap();
-            let Some(entry) = tab.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+    enum Ev {
+        /// Whether it is the last message.
+        Data(Vec<u8>, Form, bool),
+        /// The error to tell the owner before the end, and whether it does not
+        /// know the end yet.
+        Closed(Option<u64>, bool),
+    }
+    for round in 0.. {
+        let (ev, owner) = {
+            let mut tab = SOCKETS.lock();
+            let Some(entry) = tab.get_mut(idx) else {
                 return;
             };
-            if entry.active == ActiveMode::Passive {
-                return; // The socket is passive now, or tcp_closed was already sent.
+            if round == 0 && entry.pumping {
+                return; // The other pump reads until the socket blocks.
             }
-            let owner = entry.owner;
-            let binary = entry.binary;
-            let once = entry.active == ActiveMode::Once;
-            if !entry.rbuf.is_empty() {
-                let data = std::mem::take(&mut entry.rbuf);
-                if once {
-                    entry.active = ActiveMode::Passive;
-                }
-                Ev::Data(data, owner, binary, once)
-            } else {
-                let SockSource::Stream(s) = &mut entry.source else {
-                    return; // A listener has no active data.
-                };
-                match with_recv_scratch(|chunk| s.read(chunk).map(|k| chunk[..k].to_vec())) {
-                    Ok(data) if data.is_empty() => {
-                        entry.active = ActiveMode::Passive; // Send tcp_closed only once.
-                        Ev::Closed(owner)
-                    }
-                    Ok(data) => {
-                        entry.recv_oct += data.len() as u64;
-                        if once {
-                            entry.active = ActiveMode::Passive;
-                        }
-                        Ev::Data(data, owner, binary, once)
-                    }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.kind() == std::io::ErrorKind::Interrupted =>
-                    {
-                        Ev::Quiet
-                    }
-                    Err(_) => {
-                        entry.active = ActiveMode::Passive;
-                        Ev::Closed(owner)
-                    }
-                }
-            }
-        };
-        match ev {
-            Ev::Data(bytes, owner, binary, once) => {
-                let handle = shared_sock_handle(ctx, idx);
-                let payload = if binary {
-                    shared_bin(ctx, &bytes)
-                } else {
-                    shared_byte_list(ctx, &bytes)
-                };
-                let msg = shared_tuple(ctx, &[atom_intern(b"tcp"), handle, payload]);
-                push_and_wake(ctx, owner, msg);
-                if once {
-                    return;
-                }
-            }
-            Ev::Closed(owner) => {
-                let handle = shared_sock_handle(ctx, idx);
-                let msg = shared_tuple(ctx, &[atom_intern(b"tcp_closed"), handle]);
-                push_and_wake(ctx, owner, msg);
+            entry.pumping = false;
+            if entry.opts.active == ActiveMode::Passive {
                 return;
             }
-            Ev::Quiet => return,
-        }
+            if round == PUMP_READS {
+                IO_ACTIVE.push(idx);
+                wake_sched(ctx.global, ctx.sched_id);
+                return;
+            }
+            let limit = entry.opts.read_limit();
+            let ended = matches!(entry.source, SockSource::Closed);
+            if entry.told_closed && (!ended || entry.recv_reason.is_none()) {
+                return;
+            }
+            let read = if let SockSource::Listener(_) = entry.source {
+                return;
+            } else if ended {
+                Ok(Vec::new())
+            } else if let (true, SockSource::Stream(s)) = (entry.rbuf.is_empty(), &mut entry.source)
+            {
+                with_recv_scratch(|chunk| {
+                    let size = chunk.len().min(limit);
+                    s.read(&mut chunk[..size]).map(|k| chunk[..k].to_vec())
+                })
+                .inspect(|data| {
+                    INPUT_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed);
+                })
+            } else {
+                let rest = entry.rbuf.split_off(limit.min(entry.rbuf.len()));
+                Ok(std::mem::replace(&mut entry.rbuf, rest))
+            };
+            let ev = match read {
+                Ok(data) if !data.is_empty() => {
+                    let (next, last) = match entry.opts.active {
+                        ActiveMode::Once => (ActiveMode::Passive, false),
+                        ActiveMode::Count(1) => (ActiveMode::Passive, true),
+                        ActiveMode::Count(n) => (ActiveMode::Count(n - 1), false),
+                        mode => (mode, false),
+                    };
+                    entry.opts.active = next;
+                    entry.received.add(data.len());
+                    Ev::Data(data, Form::of(&entry.opts), last)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    entry.pumping = true;
+                    continue;
+                }
+                read => {
+                    // Under the lock, so that a close that finds no socket or
+                    // removes it waits for the message.
+                    CLOSES.fetch_add(1, Ordering::SeqCst);
+                    let closed = atom_intern(b"closed");
+                    let reason = match read {
+                        Err(e) => socket_error(&e, entry.opts.show_econnreset),
+                        Ok(_) => entry.recv_reason.take().unwrap_or(closed),
+                    };
+                    if !ended && reason == closed {
+                        entry.send_reason = Some(closed);
+                    }
+                    let first = !std::mem::replace(&mut entry.told_closed, true);
+                    Ev::Closed(Some(reason).filter(|&r| r != closed), first)
+                }
+            };
+            entry.pumping = true;
+            (ev, entry.owner)
+        };
+        let handle = shared_sock_handle(ctx, idx);
+        let msg = match ev {
+            Ev::Data(bytes, form, last) => {
+                let payload = form.shared(ctx, &bytes);
+                let tag = Promoted::immediate(atom_intern(b"tcp"));
+                let msg = shared_tuple(ctx, &[tag, handle, payload]);
+                if last {
+                    push_and_wake(ctx, owner, msg);
+                    send_passive(ctx, owner, idx);
+                    continue;
+                }
+                msg
+            }
+            Ev::Closed(reason, first) => {
+                if let Some(reason) = reason {
+                    let error = [atom_intern(b"tcp_error"), reason].map(Promoted::immediate);
+                    let msg = shared_tuple(ctx, &[error[0], handle, error[1]]);
+                    push_and_wake(ctx, owner, msg);
+                }
+                let tag = Promoted::immediate(atom_intern(b"tcp_closed"));
+                let msg = shared_tuple(ctx, &[tag, handle]);
+                peer_closed(ctx, idx);
+                if first {
+                    push_and_wake(ctx, owner, msg);
+                }
+                CLOSES.fetch_sub(1, Ordering::SeqCst);
+                if let Some(entry) = SOCKETS.lock().get_mut(idx) {
+                    entry.pumping = false;
+                }
+                return;
+            }
+        };
+        push_and_wake(ctx, owner, msg);
     }
 }

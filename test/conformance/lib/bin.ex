@@ -8,6 +8,7 @@ defmodule Conf.Bin do
   """
 
   def go do
+    scopes()
     # Literals and display heuristics.
     :erlang.display("hello")
     :erlang.display(<<>>)
@@ -27,6 +28,15 @@ defmodule Conf.Bin do
     b = "abc"
     :erlang.display(<<b::binary, 0, b::binary>>)
     :erlang.display(byte_size(<<1, b::binary, n::32>>))
+
+    # a literal size takes the start of the source
+    :erlang.display(sized("abcdefgh", "xyz"))
+    :erlang.display(sized(:erlang.binary_part("0123456789", 3, 7), "xyz123"))
+    :erlang.display(catcher(fn -> sized("abc", "xyz") end))
+    :erlang.display(catcher(fn -> sized("abcd", "xy") end))
+    :erlang.display(catcher(fn -> sized("abcd", :xyz) end))
+    :erlang.display(mixed(n, "abcdef", 3, "tail"))
+    :erlang.display(catcher(fn -> mixed(n, "abcdef", 7, "tail") end))
 
     # patterns
     <<h::8, rest::binary>> = "hello"
@@ -108,6 +118,12 @@ defmodule Conf.Bin do
 
   defp opaque, do: :atom
 
+  defp sized(x, y), do: <<x::binary-size(4), y::binary-size(3)>>
+
+  defp mixed(n, x, size, y) do
+    <<1, x::binary-size(2), n::16, x::binary-size(size), "lit", x::binary-size(0), y::binary>>
+  end
+
   defp parse(<<"MAGIC-", payload::binary>>), do: {:ok, payload}
   defp parse(_), do: :error
 
@@ -125,6 +141,23 @@ defmodule Conf.Bin do
 
   defp insert(x, [h | t]) do
     if x <= h, do: [x, h | t], else: [h | insert(x, t)]
+  end
+
+  defp scopes do
+    for {pat, opts} <- [
+          {"a", [scope: {1, 5}]},
+          {"a", [scope: {6, -4}]},
+          {"abc", [scope: {0, 2}]},
+          {["b", "bc"], [scope: {2, 4}]},
+          {"a", []},
+          {"a", [scope: {4, 9}]},
+          {"a", [scope: {0, 6}, scope: {3, 3}]},
+          {"a", [:global]}
+        ] do
+      :erlang.display(catcher(fn -> :binary.match("abcabc", pat, opts) end))
+      :erlang.display(catcher(fn -> :binary.matches("abcabc", pat, opts) end))
+      :erlang.display(catcher(fn -> :binary.split("abcabc", pat, [:global | opts]) end))
+    end
   end
 
   defp catcher(f) do

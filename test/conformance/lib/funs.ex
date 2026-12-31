@@ -28,6 +28,42 @@ defmodule Conf.Funs do
 
     :erlang.display(pick.({:a, 7}))
     :erlang.display(pick.({:b, 7}))
+    external()
+    unicode_names(1)
+  end
+
+  defp external do
+    made = :erlang.make_fun(:lists, :map, 2)
+    funs = [&:lists.map/2, &Enum.map/2, &:nosuch."a b"/3, &:erlang.+/2, made]
+
+    for f <- funs do
+      :erlang.display(f)
+      :erlang.display(:erlang.fun_to_list(f))
+      :io.format("~p ~w~n", [f, f])
+      IO.puts(inspect(f))
+      :erlang.display(:erlang.fun_info_mfa(f))
+      for i <- [:module, :name, :arity, :type, :env], do: :erlang.display(:erlang.fun_info(f, i))
+    end
+
+    :erlang.display(made === (&:lists.map/2))
+    :erlang.display(%{(&:lists.map/2) => 1}[made])
+    :erlang.display(Enum.sort([&:lists.nth/2, made, &:erlang.abs/1, &:lists.foldl/3]))
+    :erlang.display(fn x -> x end < made)
+    :erlang.display(:erlang.fun_info(made))
+    :erlang.display(is_binary(inspect(fn x -> x end)))
+    :erlang.display(made.(fn x -> x + 1 end, [1, 2]))
+
+    try do
+      :erlang.fun_info(made, :nosuch)
+    rescue
+      ArgumentError -> :erlang.display(:badarg)
+    end
+  end
+
+  defp unicode_names(été) do
+    naïve = été + 1
+    日本 = fn λ -> λ + naïve end
+    :erlang.display(日本.(été))
   end
 
   defp triple(x), do: x * 3

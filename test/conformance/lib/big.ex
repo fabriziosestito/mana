@@ -98,8 +98,64 @@ defmodule Conf.Big do
     back = :erlang.convert_time_unit(ns, :nanosecond, :second)
     :erlang.display(abs(back - secs) <= 2)
 
+    segments(huge)
+
     :erlang.display(:done)
     :ok
+  end
+
+  # Integer segments whose values or sizes exceed a small integer.
+  defp segments(huge) do
+    vals = [0, 1, -1, 0xF0 * Bitwise.bsl(1, 56), @small_max + 1, @small_min - 1, huge, -huge]
+    vals = vals ++ [Bitwise.bsl(1, 100), -Bitwise.bsl(1, 100), -Bitwise.bsl(1, 64)]
+
+    for v <- vals, v = opaque(v) do
+      :erlang.display({<<v::64>>, <<v::little-64>>, <<v::56>>, <<v::72>>, <<v::little-72>>})
+      :erlang.display({<<v::128>>, <<v::little-128>>, <<v::256>>, <<v::signed-little-200>>})
+      size = opaque(96)
+      :erlang.display({<<v::size(size)>>, <<v::little-size(size)>>})
+      read(<<v::128, "ab">>)
+    end
+
+    for top <- [0x0F, 0x10, 0x7F, 0x80, 0xEF, 0xF0, 0xFF], low <- [0, 1] do
+      read(opaque(<<top, low::56, "ab">>))
+      read(opaque(<<low, 0::48, top, "ab">>))
+    end
+
+    <<x::64, r::binary>> = opaque(<<0xF0, 1::56, "ab">>)
+    :erlang.display({x, r, x == 0xF000000000000001, x + 1, x - Bitwise.bsl(1, 63)})
+    :erlang.display(literal(opaque(<<0xF000000000000001::64>>)))
+    :erlang.display(literal(opaque(<<Bitwise.bsl(1, 100)::128>>)))
+    :erlang.display(<<-0x10000000000000000000000001::128, -0x8000000000000001::little-72>>)
+    :erlang.display(catch_error(fn -> <<opaque(:atom)::128>> end))
+  end
+
+  defp read(bin) do
+    <<a::64, _::binary>> = bin
+    <<b::signed-64, _::binary>> = bin
+    <<c::little-64, _::binary>> = bin
+    <<d::little-signed-64, _::binary>> = bin
+    :erlang.display({a, b, c, d})
+    wide = byte_size(bin) - 1
+    <<e::size(^wide)-unit(8), _::binary>> = bin
+    <<f::signed-size(^wide)-unit(8), _::binary>> = bin
+    <<g::little-size(^wide)-unit(8), _::binary>> = bin
+    <<h::little-signed-size(^wide)-unit(8), _::binary>> = bin
+    :erlang.display({e, f, g, h})
+    <<i::72, _::binary>> = bin
+    <<j::little-signed-72, _::binary>> = bin
+    :erlang.display({i, j})
+  end
+
+  defp literal(<<0xF000000000000001::64>>), do: :high
+  defp literal(<<0x10000000000000000000000000::128>>), do: :wide
+
+  defp opaque(x), do: Process.get(:none, x)
+
+  defp catch_error(f) do
+    f.()
+  rescue
+    e -> e.__struct__
   end
 
   defp fact(0), do: 1

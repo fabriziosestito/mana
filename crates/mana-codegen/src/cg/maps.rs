@@ -1,9 +1,5 @@
 use crate::*;
 
-/// Erlang term order for the literal keys that the presorted-map-literal path
-/// accepts: numbers < atoms < nil. Nil is the empty list, and lists sort after
-/// maps. Atoms compare by name bytes. This is the same order as the atom_bytes
-/// memcmp in mana_rt_compare in the runtime.
 pub(crate) fn lit_key_ord(a: &Literal, b: &Literal) -> std::cmp::Ordering {
     fn rank(l: &Literal) -> u8 {
         match l {
@@ -21,9 +17,6 @@ pub(crate) fn lit_key_ord(a: &Literal, b: &Literal) -> std::cmp::Ordering {
 }
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// Inline flatmap lookup for a key whose equality is bit identity
-    /// (atoms, smalls, nil). The caller must already know that the subject is a map.
-    /// A miss branches to `fail`. The hit path returns the value.
     pub(crate) fn inline_map_get(
         &self,
         f: FunctionValue<'ctx>,
@@ -128,29 +121,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("get", 3) => {
-                // A miss or a non-map yields the default. TODO(badmap): a
-                // non-map must raise.
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_tt_i64("mana_rt_map_pat_get"),
-                        &[argv[1].into(), argv[0].into()],
-                        "mg3",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                let miss = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, v, self.sentinel(), "mg3.m")
-                    .map_err(be)?;
-                Ok(self
-                    .builder
-                    .build_select(miss, argv[2], v, "mg3.v")
-                    .map_err(be)?
-                    .into_int_value())
-            }
             ("find", 2) => {
+                self.guard_map(f, argv[1])?;
                 let call = self
                     .builder
                     .build_call(
@@ -171,7 +143,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .build_conditional_branch(miss, miss_bb, hit_bb)
                     .map_err(be)?;
                 self.builder.position_at_end(hit_bb);
-                // The {ok, V} tuple needs an allocation. Root v in a temporary slot first.
                 let vslot = if self.framed() {
                     Some(self.spill(v)?)
                 } else {
@@ -271,38 +242,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("to_list", 1) => {
+            ("from_keys", 2) => {
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_map_to_list"),
-                        &[ctxv, argv[0].into()],
-                        "mtl",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("size", 1) => self.map_size_of(f, argv[0]),
-            ("iterator", 1) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_pt_i64("mana_rt_map_iterator"),
-                        &[self.ctx_val().into(), argv[0].into()],
-                        "miter",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("next", 1) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_pt_i64("mana_rt_map_next"),
-                        &[self.ctx_val().into(), argv[0].into()],
-                        "mnext",
+                        self.rt_ptt_i64("mana_rt_map_from_keys"),
+                        &[ctxv, argv[0].into(), argv[1].into()],
+                        "mfk",
                     )
                     .map_err(be)?;
                 let v = call_result(call)?.into_int_value();
@@ -335,8 +281,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("update", 3) => {
-                // update(K, V, M): the key must exist. A missing key raises badkey.
-                let callee = self.rt_fn("mana_rt_map_update_exact", || {
+                let callee = self.rt_fn("mana_rt_maps_update", || {
                     self.i64t.fn_type(
                         &[
                             BasicMetadataTypeEnum::PointerType(self.ptrt),
@@ -398,28 +343,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             self.i64t.const_int((name == "with") as u64, false).into(),
                         ],
                         "mw",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("foreach", 2) => {
-                let callee = self.rt_fn("mana_rt_maps_foreach", || {
-                    self.i64t.fn_type(
-                        &[
-                            BasicMetadataTypeEnum::PointerType(self.ptrt),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                        ],
-                        false,
-                    )
-                });
-                let call = self
-                    .builder
-                    .build_call(
-                        callee,
-                        &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                        "mfe",
                     )
                     .map_err(be)?;
                 let v = call_result(call)?.into_int_value();
@@ -511,44 +434,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("fold", 3) => {
-                // Argument order: fold(Fun, Acc, Map).
-                let callee = self.rt_fn("mana_rt_maps_fold", || {
-                    self.i64t.fn_type(
-                        &[
-                            BasicMetadataTypeEnum::PointerType(self.ptrt),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                        ],
-                        false,
-                    )
-                });
-                let call = self
-                    .builder
-                    .build_call(
-                        callee,
-                        &[
-                            self.ctx_val().into(),
-                            argv[0].into(),
-                            argv[1].into(),
-                            argv[2].into(),
-                        ],
-                        "mfold",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
             _ => Err(format!("unsupported BIF maps:{}/{}", name, argv.len())),
         }
     }
 
-    pub(crate) fn map_size_of(
-        &self,
-        f: FunctionValue<'ctx>,
-        m: IntValue<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
+    /// Raises `{badmap, M}` when `m` is not a map.
+    fn guard_map(&self, f: FunctionValue<'ctx>, m: IntValue<'ctx>) -> CgResult<()> {
         let is_map = self.kind_test(f, m, |s, header| {
             let k = s
                 .builder
@@ -563,7 +454,33 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 )
                 .map_err(be)
         })?;
-        self.guard_badarg(f, is_map)?;
+        let bad = self.ctx.append_basic_block(f, "badmap");
+        let cont = self.ctx.append_basic_block(f, "ok");
+        self.builder
+            .build_conditional_branch(is_map, cont, bad)
+            .map_err(be)?;
+        self.builder.position_at_end(bad);
+        self.builder
+            .build_call(
+                self.rt_pt_i64("mana_rt_raise_badmap"),
+                &[self.ctx_val().into(), m.into()],
+                "",
+            )
+            .map_err(be)?;
+        let target = self.unwind_target(f)?;
+        self.builder
+            .build_unconditional_branch(target)
+            .map_err(be)?;
+        self.builder.position_at_end(cont);
+        Ok(())
+    }
+
+    pub(crate) fn map_size_of(
+        &self,
+        f: FunctionValue<'ctx>,
+        m: IntValue<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        self.guard_map(f, m)?;
         let p = self
             .builder
             .build_int_to_ptr(m, self.ptrt, "ms.p")

@@ -1,31 +1,146 @@
-//! System BIFs: environment, hashing, process and system flags, memory and
-//! statistics reports, time, `system_info/1`, external commands, and timers.
-//! Values that BEAM computes from VM internals are approximations here. The
-//! doc of each function states where the value diverges from BEAM. The
-//! timer thread runs outside the stop-the-world protocol. It never touches
-//! process or scheduler state. It only enqueues deliveries that schedulers
-//! drain at a safepoint.
-
 use super::*;
+use std::collections::{BTreeMap, HashMap};
+use std::os::unix::ffi::OsStringExt;
 
-/// os:getenv/1. In os.erl this is a nif_error stub. On BEAM it is a real BIF.
+/// The variables that Erlang code reads and that ports pass on. As on BEAM, a
+/// change does not reach the environment of the C libraries.
+pub(crate) fn os_env() -> std::sync::MutexGuard<'static, BTreeMap<Vec<u8>, Vec<u8>>> {
+    static ENV: std::sync::LazyLock<std::sync::Mutex<BTreeMap<Vec<u8>, Vec<u8>>>> =
+        std::sync::LazyLock::new(|| {
+            let vars = std::env::vars_os().map(|(k, v)| (k.into_vec(), v.into_vec()));
+            std::sync::Mutex::new(vars.collect())
+        });
+    ENV.lock().unwrap()
+}
+
+/// The bytes of a charlist that can cross the system interface.
+pub(crate) fn env_text(t: u64) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let is_list = t == NIL || t & TAG_MASK == TAG_CONS;
+    (is_list && chardata_flatten(t, &mut bytes).is_ok() && !bytes.contains(&0)).then_some(bytes)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_os_getenv(ctx: *mut ProcCtx, name: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let mut bytes = Vec::new();
-    if chardata_flatten(name, &mut bytes).is_err() {
-        return raise_badarg(ctx);
-    }
-    let Ok(name) = String::from_utf8(bytes) else {
+    let Some(name) = env_text(name) else {
         return raise_badarg(ctx);
     };
-    match std::env::var(&name) {
-        Ok(v) => bytes_to_byte_list(ctx, v.as_bytes()),
-        Err(_) => known().false_a,
+    let value = os_env().get(&name).cloned();
+    match value {
+        Some(v) => os_text_to_list(ctx, &v),
+        None => known().false_a,
     }
 }
 
-/// erlang:iolist_size/1.
+/// Unsets the variable when `value` is 0.
+#[no_mangle]
+pub extern "C" fn mana_rt_os_putenv(ctx: *mut ProcCtx, name: u64, value: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(name) = env_text(name).filter(|n| !n.contains(&b'=')) else {
+        return raise_badarg(ctx);
+    };
+    if value == 0 {
+        os_env().remove(&name);
+        return known().true_a;
+    }
+    let Some(value) = env_text(value) else {
+        return raise_badarg(ctx);
+    };
+    os_env().insert(name, value);
+    known().true_a
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_os_env(ctx: *mut ProcCtx) -> u64 {
+    let vars = os_env().clone();
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let list = roots.push(NIL);
+    let (name, value) = (roots.push(NIL), roots.push(NIL));
+    for (k, v) in vars.iter().rev() {
+        let t = os_text_to_list(roots.ctx, k);
+        roots.set(name, t);
+        let t = os_text_to_list(roots.ctx, v);
+        roots.set(value, t);
+        let pair = alloc_nursery(roots.ctx, 3);
+        unsafe {
+            *pair = (2 << 8) | KIND_TUPLE;
+            *pair.add(1) = roots.get(name);
+            *pair.add(2) = roots.get(value);
+        }
+        roots.prepend(list, pair as u64);
+    }
+    roots.get(list)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_os_getpid(ctx: *mut ProcCtx) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    bytes_to_charlist(ctx, std::process::id().to_string().as_bytes())
+}
+
+/// `init:get_plain_arguments/0`
+#[no_mangle]
+pub extern "C" fn mana_rt_plain_arguments(ctx: *mut ProcCtx) -> u64 {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let list = roots.push(NIL);
+    for arg in args.into_iter().rev() {
+        let arg = os_text_to_list(roots.ctx, &arg.into_vec());
+        roots.prepend(list, arg);
+    }
+    roots.get(list)
+}
+
+/// `init:get_argument/1`. A native binary has only the flags that say where
+/// it runs.
+#[no_mangle]
+pub extern "C" fn mana_rt_init_argument(ctx: *mut ProcCtx, flag: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let name = if flag & TAG_MASK == TAG_ATOM {
+        atom_bytes(flag)
+    } else {
+        b""
+    };
+    let value = match name {
+        b"home" => os_env().get(&b"HOME"[..]).cloned(),
+        b"progname" => std::env::args_os().next().map(|program| {
+            let path = std::path::PathBuf::from(program);
+            path.file_name().unwrap_or_default().to_owned().into_vec()
+        }),
+        b"root" => Some(ROOT_DIR.to_vec()),
+        _ => None,
+    };
+    let Some(value) = value else {
+        return atom_error();
+    };
+    let mut roots = Roots::new(ctx);
+    let text = os_text_to_list(roots.ctx, &value);
+    let values = roots.push(NIL);
+    roots.prepend(values, text);
+    let text = roots.get(values);
+    roots.set(values, NIL);
+    roots.prepend(values, text);
+    let values = roots.get(values);
+    pair_term(roots.ctx, b"ok", values)
+}
+
+/// `code:root_dir/0`. There is no installation of Erlang.
+pub(crate) const ROOT_DIR: &[u8] = b"/mana";
+
+#[no_mangle]
+pub extern "C" fn mana_rt_root_dir(ctx: *mut ProcCtx) -> u64 {
+    bytes_to_charlist(unsafe { &mut *ctx }, ROOT_DIR)
+}
+
+/// Codepoints, or bytes if the text is not UTF-8.
+pub(crate) fn os_text_to_list(ctx: &mut ProcCtx, text: &[u8]) -> u64 {
+    match std::str::from_utf8(text) {
+        Ok(_) => utf8_to_codepoint_list(ctx, text),
+        Err(_) => bytes_to_charlist(ctx, text),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_iolist_size(ctx: *mut ProcCtx, t: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -36,86 +151,102 @@ pub extern "C" fn mana_rt_iolist_size(ctx: *mut ProcCtx, t: u64) -> u64 {
     ((out.len() as i64) << 3) as u64 | TAG_SMALL
 }
 
-/// erlang:phash2/1,2: a structural term hash. Values are stable for this
-/// runtime. They do not match the phash2 values of BEAM. This is a documented
-/// divergence. Callers use the hash for sharding and ids, not for persisted
-/// values.
-pub(crate) fn phash2_term(t: u64, h: &mut u64) {
-    fn mix(h: &mut u64, v: u64) {
-        *h = (*h ^ v).wrapping_mul(0x100000001b3); // FNV-style mix
-    }
-    match t & TAG_MASK {
-        TAG_SMALL => mix(h, t),
-        TAG_ATOM => {
-            mix(h, 2);
-            for &b in atom_bytes(t) {
-                mix(h, b as u64);
+const PHASH: [u32; 14] = [
+    268440163, 268439161, 268435459, 268436141, 268438633, 268437017, 268438039, 268437511,
+    268439627, 268440479, 268440577, 268440581, 268440593, 268440611,
+];
+
+/// The hash of an atom in the atom table of BEAM.
+pub(crate) fn atom_hash(name: &[u8]) -> u32 {
+    // Text that is latin1 has the hash of its latin1 bytes.
+    let mut hash = 0u32;
+    let mut bytes = name.iter().copied().peekable();
+    while let Some(mut b) = bytes.next() {
+        if b & 0xfe == 0xc2 {
+            if let Some(next) = bytes.next_if(|n| n & 0xc0 == 0x80) {
+                b = (b << 6) | (next & 0x3f);
             }
         }
-        _ if t == NIL => mix(h, 3),
+        hash = (hash << 4).wrapping_add(b as u32);
+        let high = hash & 0xf000_0000;
+        hash ^= high >> 24;
+        hash ^= high;
+    }
+    hash
+}
+
+/// `erlang:phash/2` is the same on every BEAM. The order of the elements of
+/// `dict` and of version 1 of `sets` depends on it.
+fn phash_term(ctx: &ProcCtx, t: u64, hash: &mut u32) {
+    let step = |hash: &mut u32, prime: usize, v: u32| {
+        *hash = hash.wrapping_mul(PHASH[prime - 1]).wrapping_add(v);
+    };
+    if let Some((negative, mag)) = int_mag(t) {
+        let high = mag
+            .last()
+            .map_or(4, |&limb| if limb >> 32 == 0 { 4 } else { 8 });
+        let limbs = if mag.is_empty() { vec![0] } else { mag };
+        for (i, limb) in limbs.iter().enumerate() {
+            let len = if i + 1 == limbs.len() { high } else { 8 };
+            for b in &limb.to_le_bytes()[..len] {
+                step(hash, 2, *b as u32);
+            }
+        }
+        *hash = hash.wrapping_mul(PHASH[if negative { 3 } else { 2 }]);
+        return;
+    }
+    if let Some(elems) = tuple_elems(t) {
+        for &e in elems {
+            phash_term(ctx, e, hash);
+        }
+        return step(hash, 9, elems.len() as u32);
+    }
+    if bin_parts(t).is_some() {
+        let bytes = bin_bytes(ctx, t);
+        for &b in bytes {
+            step(hash, 1, b as u32);
+        }
+        return step(hash, 4, bytes.len() as u32);
+    }
+    if let Some((x, _)) = num_of(t) {
+        let bits = if x == 0.0 { 0 } else { x.to_bits() };
+        return step(hash, 6, (bits >> 32) as u32 ^ bits as u32);
+    }
+    match t & TAG_MASK {
+        _ if t == NIL => step(hash, 3, 1),
+        TAG_ATOM => step(hash, 1, atom_hash(atom_bytes(t))),
         TAG_CONS => {
             let mut cur = t;
             while cur & TAG_MASK == TAG_CONS {
                 let p = (cur & !TAG_MASK) as *const u64;
-                phash2_term(unsafe { *p }, h);
+                let head = unsafe { *p };
+                match small_int(head).and_then(|c| u8::try_from(c).ok()) {
+                    Some(b) => step(hash, 2, b as u32),
+                    None => phash_term(ctx, head, hash),
+                }
                 cur = unsafe { *p.add(1) };
             }
-            mix(h, 4);
-            if cur != NIL {
-                phash2_term(cur, h);
-            }
+            phash_term(ctx, cur, hash);
+            *hash = hash.wrapping_mul(PHASH[7]);
         }
-        TAG_BOXED if t != 0 => unsafe {
-            let p = t as *const u64;
-            let kind = *p & 0xff;
-            // Views hash as binaries. Equal bytes must hash equal.
-            mix(h, 5 + if kind == KIND_SUBBIN { KIND_BIN } else { kind });
-            match kind {
-                KIND_TUPLE | KIND_MAP => {
-                    let words = payload_words(*p);
-                    for i in 1..=words {
-                        phash2_term(*p.add(i), h);
-                    }
-                }
-                KIND_FLOAT => mix(h, *p.add(1)),
-                KIND_BIN | KIND_SUBBIN => {
-                    for &b in bin_bytes(t) {
-                        mix(h, b as u64);
-                    }
-                }
-                KIND_BIGNUM => {
-                    let (neg, mag) = bignum_parts(t).unwrap();
-                    mix(h, neg as u64);
-                    for &l in mag {
-                        mix(h, l);
-                    }
-                }
-                _ => mix(h, *p),
-            }
-        },
-        _ => mix(h, t), // pids and other immediates hash by identity word
+        TAG_PID => step(hash, 5, (t >> 4) as u32),
+        _ => {
+            step(hash, 13, phash2_term(t).wrapping_add(PHASH[13]));
+        }
     }
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_phash2(ctx: *mut ProcCtx, t: u64, range: u64) -> u64 {
+pub extern "C" fn mana_rt_phash(ctx: *mut ProcCtx, t: u64, range: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let modulus = if range == 0 {
-        1u64 << 27 // the default range of phash2/1
-    } else {
-        if range & TAG_MASK != TAG_SMALL || (range as i64 >> 3) <= 0 {
-            return raise_badarg(ctx);
-        }
-        (range as i64 >> 3) as u64
+    let Some(range) = small_int(range).filter(|r| (1..=1 << 32).contains(r)) else {
+        return raise_badarg(ctx);
     };
-    let mut h: u64 = 0xcbf29ce484222325;
-    phash2_term(t, &mut h);
-    (((h % modulus) as i64) << 3) as u64 | TAG_SMALL
+    let mut hash = 0;
+    phash_term(ctx, t, &mut hash);
+    ((1 + hash as u64 % range as u64) << 3) | TAG_SMALL
 }
 
-/// erlang:unique_integer/0,1: a global counter. It gives uniqueness only. A
-/// counter that counts up also satisfies the positive and monotonic option
-/// atoms.
 pub(crate) static UNIQUE_INTEGER: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(1);
 
@@ -125,11 +256,12 @@ pub extern "C" fn mana_rt_unique_integer(_ctx: *mut ProcCtx) -> u64 {
     ((v << 3) as u64) | TAG_SMALL
 }
 
-/// erlang:is_record/3: true for a tuple of arity Size whose first element is
-/// Tag.
 #[no_mangle]
-pub extern "C" fn mana_rt_is_record(t: u64, tag: u64, size: u64) -> u64 {
-    if size & TAG_MASK != TAG_SMALL || t & TAG_MASK != TAG_BOXED || t == 0 {
+pub extern "C" fn mana_rt_is_record(ctx: *mut ProcCtx, t: u64, tag: u64, size: u64) -> u64 {
+    if size & TAG_MASK != TAG_SMALL || tag & TAG_MASK != TAG_ATOM {
+        return raise_badarg(unsafe { &mut *ctx });
+    }
+    if t & TAG_MASK != TAG_BOXED || t == 0 {
         return known().false_a;
     }
     let want = (size as i64 >> 3) as usize;
@@ -146,9 +278,6 @@ pub extern "C" fn mana_rt_is_record(t: u64, tag: u64, size: u64) -> u64 {
     }
 }
 
-/// erlang:process_flag/2. The trap_exit flag is real. The scheduler tuning
-/// flags are accepted no-ops that return plausible old values. Unknown flags
-/// raise badarg.
 #[no_mangle]
 pub extern "C" fn mana_rt_process_flag(ctx: *mut ProcCtx, flag: u64, value: u64) -> u64 {
     let ctxp = ctx;
@@ -156,67 +285,151 @@ pub extern "C" fn mana_rt_process_flag(ctx: *mut ProcCtx, flag: u64, value: u64)
     if flag & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
+    let size = value & TAG_MASK == TAG_SMALL && value as i64 >= 0;
+    let boolean = value == known().true_a || value == known().false_a;
+    let small = |v: usize| ((v as u64) << 3) | TAG_SMALL;
+    let origin = &cur_proc(ctx).origin;
     match atom_bytes(flag) {
-        b"trap_exit" => mana_rt_trap_exit(ctxp, value),
-        b"priority" => atom_intern(b"normal"),
-        b"message_queue_data" => atom_intern(b"off_heap"),
-        b"min_heap_size" | b"min_bin_vheap_size" | b"max_heap_size" | b"fullsweep_after" => {
-            (0 << 3) | TAG_SMALL
+        b"trap_exit" if boolean => mana_rt_trap_exit(ctxp, value),
+        b"priority" if is_one_of(value, PRIORITIES) => {
+            origin.priority.swap(value, Ordering::Relaxed)
         }
-        b"sensitive" | b"error_handler" => known().false_a,
+        b"message_queue_data" if is_one_of(value, QUEUE_DATA) => {
+            origin.message_queue_data.swap(value, Ordering::Relaxed)
+        }
+        b"max_heap_size" => match HeapLimit::parse(value) {
+            Some(limit) => set_heap_limit(ctx, limit).term(ctx).term(),
+            None => raise_badarg(ctx),
+        },
+        b"save_calls" if is_save_calls(value) => origin.save_calls.swap(value, Ordering::Relaxed),
+        // The settings below have no effect.
+        b"min_heap_size" if size => small(MIN_HEAP_SIZE),
+        b"min_bin_vheap_size" if size => small(MIN_BIN_VHEAP_SIZE),
+        b"fullsweep_after" if size => small(FULLSWEEP_AFTER),
+        b"sensitive" | b"async_dist" if boolean => known().false_a,
+        b"error_handler" if value & TAG_MASK == TAG_ATOM => atom_intern(b"error_handler"),
         _ => raise_badarg(ctx),
     }
 }
 
-/// erlang:system_flag/2: accepted no-ops that return plausible old values.
-/// These VM tuning knobs have no meaning in this runtime. Phoenix sets
-/// backtrace_depth at application start.
+fn is_save_calls(value: u64) -> bool {
+    small_int(value).is_some_and(|n| (0..=10_000).contains(&n))
+}
+
+/// Only `save_calls` can be set for another process.
 #[no_mangle]
-pub extern "C" fn mana_rt_system_flag(ctx: *mut ProcCtx, flag: u64, _value: u64) -> u64 {
+pub extern "C" fn mana_rt_process_flag3(ctx: *mut ProcCtx, pid: u64, flag: u64, value: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let process = pid_id(pid)
+        .filter(|&id| is_open(ctx.global, id))
+        .and_then(|id| proc_ref(ctx.global, id));
+    match process {
+        Some(cell) if flag == atom_intern(b"save_calls") && is_save_calls(value) => {
+            let origin = unsafe { &(*cell.0.get()).origin };
+            origin.save_calls.swap(value, Ordering::Relaxed)
+        }
+        _ => raise_badarg(ctx),
+    }
+}
+
+/// The process yields at its next check when nothing of its slice remains.
+#[no_mangle]
+pub extern "C" fn mana_rt_bump_reductions(ctx: *mut ProcCtx, count: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    match small_int(count) {
+        Some(n) if (0..1 << 59).contains(&n) => {
+            ctx.reductions = ctx.reductions.saturating_sub(n);
+            known().true_a
+        }
+        _ => raise_badarg(ctx),
+    }
+}
+
+/// The functions for which `erlang:is_builtin/3` of OTP 28 is true.
+static BUILTINS: std::sync::LazyLock<rustc_hash::FxHashSet<&'static [u8]>> =
+    std::sync::LazyLock::new(|| {
+        let names = include_bytes!("builtins.txt");
+        names.split(|&b| b == b'\n').collect()
+    });
+
+#[no_mangle]
+pub extern "C" fn mana_rt_is_builtin(ctx: *mut ProcCtx, m: u64, f: u64, a: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let (TAG_ATOM, TAG_ATOM, Some(arity)) = (m & TAG_MASK, f & TAG_MASK, small_int(a)) else {
+        return raise_badarg(ctx);
+    };
+    let mut name = atom_bytes(m).to_vec();
+    name.push(b':');
+    name.extend_from_slice(atom_bytes(f));
+    name.extend_from_slice(format!("/{arity}").as_bytes());
+    if BUILTINS.contains(&name[..]) {
+        known().true_a
+    } else {
+        known().false_a
+    }
+}
+
+/// Where the messages of the emulator go: a pid, `undefined`, or 0 for the process
+/// `logger`.
+static SYSTEM_LOGGER: AtomicU64 = AtomicU64::new(0);
+
+/// The process `logger` takes the place of one that has ended.
+pub(crate) fn system_logger(g: &Global) -> Option<usize> {
+    let logger = || whereis_id(atom_intern(b"logger"));
+    match SYSTEM_LOGGER.load(Ordering::Relaxed) {
+        0 => logger(),
+        set if set == known().undefined => None,
+        set => pid_id(set).filter(|&id| is_open(g, id)).or_else(logger),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_system_flag(ctx: *mut ProcCtx, flag: u64, value: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if flag & TAG_MASK != TAG_ATOM {
         return raise_badarg(ctx);
     }
     match atom_bytes(flag) {
-        b"backtrace_depth"
-        | b"fullsweep_after"
-        | b"min_heap_size"
-        | b"min_bin_vheap_size"
-        | b"max_heap_size" => (8 << 3) | TAG_SMALL,
+        b"backtrace_depth" | b"fullsweep_after" | b"min_heap_size" | b"min_bin_vheap_size" => {
+            (8 << 3) | TAG_SMALL
+        }
+        b"max_heap_size" => match HeapLimit::parse(value) {
+            Some(limit) => limit.set_for_system().term(ctx).term(),
+            None => raise_badarg(ctx),
+        },
+        b"system_logger" => {
+            let logger = atom_intern(b"logger");
+            let set = match value {
+                v if v == logger => 0,
+                v if v == known().undefined || pid_id(v).is_some() => v,
+                _ => return raise_badarg(ctx),
+            };
+            match SYSTEM_LOGGER.swap(set, Ordering::Relaxed) {
+                0 => logger,
+                old => old,
+            }
+        }
         _ => raise_badarg(ctx),
     }
 }
 
-/// persistent_term:info/0: returns #{count => N, memory => Bytes}. The memory
-/// value is an estimate.
 #[no_mangle]
 pub extern "C" fn mana_rt_pt_info(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let count = PERSISTENT_TERMS
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|m| m.len() as u64)
-        .unwrap_or(0);
+    let count = PERSISTENT_TERMS.lock().len() as u64;
     let t = alloc_nursery(ctx, 5);
     unsafe {
         *t = (2 << 8) | KIND_MAP;
-        // A flatmap is sorted. Atoms sort by name, so count comes before memory.
         *t.add(1) = atom_intern(b"count");
-        *t.add(2) = (count << 3) | TAG_SMALL;
-        *t.add(3) = atom_intern(b"memory");
+        *t.add(2) = atom_intern(b"memory");
+        *t.add(3) = (count << 3) | TAG_SMALL;
         *t.add(4) = ((count * 64) << 3) | TAG_SMALL;
     }
     t as u64
 }
 
-/// erlang:memory/0: allocator statistics mapped onto the key set of BEAM.
-/// The values come from the heaps of this runtime (old space plus nurseries).
-/// The absolute numbers diverge from BEAM. This is documented. Consumers
-/// chart trends, not identities.
-#[no_mangle]
-pub extern "C" fn mana_rt_memory(ctx: *mut ProcCtx) -> u64 {
-    let ctx = unsafe { &mut *ctx };
+/// The kinds of memory with the words of their small integers.
+fn memory_kinds(ctx: &ProcCtx) -> [(u64, u64); 9] {
     let g = ctx.global;
     let old_bytes = g.old_used.load(Ordering::Relaxed) as u64 * 8;
     let nursery_bytes = g.n_scheds as u64 * ctx.nursery_words as u64 * 8;
@@ -224,7 +437,7 @@ pub extern "C" fn mana_rt_memory(ctx: *mut ProcCtx) -> u64 {
     let atom = interned_atom_count() * 64;
     let system = atom + 1_048_576;
     let total = processes + system;
-    let pairs: [(&[u8], u64); 9] = [
+    let kinds: [(&[u8], u64); 9] = [
         (b"total", total),
         (b"processes", processes),
         (b"processes_used", processes),
@@ -235,70 +448,59 @@ pub extern "C" fn mana_rt_memory(ctx: *mut ProcCtx) -> u64 {
         (b"code", 0),
         (b"ets", 0),
     ];
-    // Build [{k, v} | ...] back to front. Both the list and the fresh tuple
-    // must be frame-rooted across the cons allocation. A Rust local is not a
-    // GC root, and the cons allocation can move the tuple.
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 2, NIL, NIL];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    for (k, v) in pairs.iter().rev() {
-        let t = alloc_nursery(ctx, 3);
-        unsafe {
-            *t = (2 << 8) | KIND_TUPLE;
-            *t.add(1) = atom_intern(k);
-            *t.add(2) = (v << 3) | TAG_SMALL;
-        }
-        fr[3] = t as u64;
-        let cell = alloc_nursery(ctx, 2);
-        unsafe {
-            *cell = fr[3];
-            *cell.add(1) = fr[2];
-        }
-        fr[2] = cell as u64 | TAG_CONS;
-        fr[3] = NIL;
-    }
-    ctx.roots_head = saved;
-    fr[2]
+    kinds.map(|(kind, bytes)| (atom_intern(kind), (bytes << 3) | TAG_SMALL))
 }
 
-/// erlang:statistics/1: only the keys that telemetry_poller reads.
+fn memory_list(ctx: &mut ProcCtx, kinds: &[(u64, u64)]) -> u64 {
+    let pairs: Vec<Promoted> = kinds
+        .iter()
+        .map(|&(kind, bytes)| shared_tuple(ctx, &[kind, bytes].map(Promoted::immediate)))
+        .collect();
+    shared_list(ctx, &pairs).term()
+}
+
 #[no_mangle]
-pub extern "C" fn mana_rt_statistics(ctx: *mut ProcCtx, item: u64) -> u64 {
+pub extern "C" fn mana_rt_memory(ctx: *mut ProcCtx) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    if item & TAG_MASK != TAG_ATOM {
-        return raise_badarg(ctx);
-    }
-    match atom_bytes(item) {
-        // Run queues drain at safepoints. A snapshot of 0 is accurate enough
-        // for poller charts.
-        b"total_run_queue_lengths" | b"total_run_queue_lengths_all" | b"run_queue" => TAG_SMALL,
-        _ => raise_badarg(ctx),
-    }
+    let kinds = memory_kinds(ctx);
+    memory_list(ctx, &kinds)
 }
 
-// Time
+/// `erlang:memory/1`
+#[no_mangle]
+pub extern "C" fn mana_rt_memory_of(ctx: *mut ProcCtx, kinds: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let all = memory_kinds(ctx);
+    let find = |kind: u64| all.iter().copied().find(|&(k, _)| k == kind);
+    if let Some((_, bytes)) = find(kinds) {
+        return bytes;
+    }
+    let found = list_elems(kinds).and_then(|kinds| kinds.into_iter().map(find).collect());
+    let found: Option<Vec<(u64, u64)>> = found;
+    match found {
+        Some(found) => memory_list(ctx, &found),
+        None => raise_badarg(ctx),
+    }
+}
 
 pub(crate) fn monotonic_epoch() -> std::time::Instant {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     *EPOCH.get_or_init(std::time::Instant::now)
 }
 
-/// Converts nanoseconds to the requested unit. The unit is an atom or an
-/// integer in hertz.
 pub(crate) fn in_time_unit(ctx: &mut ProcCtx, nanos: i128, unit: u64) -> u64 {
     let v: i128 = if unit & TAG_MASK == TAG_SMALL {
         let hz = unit as i64 >> 3;
         if hz <= 0 {
             return raise_badarg(ctx);
         }
-        nanos * hz as i128 / 1_000_000_000
+        (nanos * hz as i128).div_euclid(1_000_000_000)
     } else if unit & TAG_MASK == TAG_ATOM {
         match atom_bytes(unit) {
             b"native" | b"nanosecond" | b"nano_seconds" => nanos,
-            b"microsecond" | b"micro_seconds" => nanos / 1_000,
-            b"millisecond" | b"milli_seconds" => nanos / 1_000_000,
-            b"second" | b"seconds" => nanos / 1_000_000_000,
+            b"microsecond" | b"micro_seconds" => nanos.div_euclid(1_000),
+            b"millisecond" | b"milli_seconds" => nanos.div_euclid(1_000_000),
+            b"second" | b"seconds" => nanos.div_euclid(1_000_000_000),
             b"perf_counter" => nanos,
             _ => return raise_badarg(ctx),
         }
@@ -311,81 +513,20 @@ pub(crate) fn in_time_unit(ctx: &mut ProcCtx, nanos: i128, unit: u64) -> u64 {
     make_int_mag(ctx, neg && !mag.is_empty(), &mag)
 }
 
-/// erlang:fun_info/2. Closures carry no module or name metadata. The arity
-/// and env items answer truthfully. Every other item is undefined. Callers
-/// only pass the {Item, Value} shape through, for example the initial_call
-/// bookkeeping of Agent.
-#[no_mangle]
-pub extern "C" fn mana_rt_fun_info(ctx: *mut ProcCtx, fun: u64, item: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if fun & TAG_MASK != TAG_BOXED || fun == 0 || item & TAG_MASK != TAG_ATOM {
-        return raise_badarg(ctx);
-    }
-    let header = unsafe { *(fun as *const u64) };
-    if header & 0xff != KIND_FUN {
-        return raise_badarg(ctx);
-    }
-    let value = match atom_bytes(item) {
-        b"arity" => ((((header >> 8) & 0xff) << 3) as u64) | TAG_SMALL,
-        b"env" => NIL,
-        // Closures carry no MFA metadata, so every fun reports as local.
-        // telemetry:attach warns and proceeds on local. BEAM answers external
-        // for `fun M:F/A` captures. This is a documented divergence.
-        b"type" => atom_intern(b"local"),
-        _ => known().undefined,
-    };
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 2, item, value];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    let t = alloc_nursery(ctx, 3);
-    ctx.roots_head = saved;
-    unsafe {
-        *t = (2 << 8) | KIND_TUPLE;
-        *t.add(1) = fr[2];
-        *t.add(2) = fr[3];
-    }
-    t as u64
-}
-
-/// erlang:fun_info_mfa/1. Closures carry no MFA metadata. The arity is real.
-/// The module and the name are undefined. Callers only display them.
-#[no_mangle]
-pub extern "C" fn mana_rt_fun_info_mfa(ctx: *mut ProcCtx, fun: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if fun & TAG_MASK != TAG_BOXED || fun == 0 {
-        return raise_badarg(ctx);
-    }
-    let header = unsafe { *(fun as *const u64) };
-    if header & 0xff != KIND_FUN {
-        return raise_badarg(ctx);
-    }
-    let arity = (header >> 8) & 0xff;
-    let t = alloc_nursery(ctx, 4);
-    unsafe {
-        *t = (3 << 8) | KIND_TUPLE;
-        *t.add(1) = known().undefined;
-        *t.add(2) = known().undefined;
-        *t.add(3) = (arity << 3) | TAG_SMALL;
-    }
-    t as u64
-}
-
-/// erlang:is_process_alive/1.
 #[no_mangle]
 pub extern "C" fn mana_rt_is_process_alive(ctx: *mut ProcCtx, pid: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if pid & 0xF != PID_TAG4 {
         return raise_badarg(ctx);
     }
-    if proc_ref(ctx.global, (pid >> 4) as usize).is_some() {
+    let id = (pid >> 4) as usize;
+    if id == ctx.current || outlives_signals(ctx, id) {
         known().true_a
     } else {
         known().false_a
     }
 }
 
-/// erlang:monotonic_time/1. The unit 'native' is one nanosecond here.
 #[no_mangle]
 pub extern "C" fn mana_rt_monotonic_time(ctx: *mut ProcCtx, unit: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -393,224 +534,59 @@ pub extern "C" fn mana_rt_monotonic_time(ctx: *mut ProcCtx, unit: u64) -> u64 {
     in_time_unit(ctx, nanos, unit)
 }
 
-/// erlang:system_time/1: the true Unix epoch. Nanosecond magnitudes come back
-/// as bignums.
 #[no_mangle]
 pub extern "C" fn mana_rt_system_time(ctx: *mut ProcCtx, unit: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    // Absolute nanoseconds since the Unix epoch exceed the small range. They
-    // come back as bignums. An earlier 2020 offset put every absolute wall
-    // clock reading 50 years in the past. That caused the 1976 Date header.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(0);
-    in_time_unit(ctx, nanos, unit)
+    in_time_unit(unsafe { &mut *ctx }, unix_nanos(), unit)
 }
 
-/// erlang:convert_time_unit/3. The from and to arguments are unit terms.
+/// The parts per second of a time unit. Another positive number is a unit too.
+fn time_unit_hz(unit: u64) -> Option<u64> {
+    let hz = match unit & TAG_MASK {
+        TAG_ATOM => match atom_bytes(unit) {
+            b"native" | b"perf_counter" | b"nanosecond" | b"nano_seconds" => 1_000_000_000,
+            b"microsecond" | b"micro_seconds" => 1_000_000,
+            b"millisecond" | b"milli_seconds" => 1_000,
+            b"second" | b"seconds" => 1,
+            _ => return None,
+        },
+        _ => {
+            let (negative, mag) = int_mag(unit)?;
+            return (!negative && !mag.is_empty()).then_some(unit);
+        }
+    };
+    Some((hz << 3) | TAG_SMALL)
+}
+
+/// The formula of `erlang:convert_time_unit/3`. It rounds down.
 #[no_mangle]
 pub extern "C" fn mana_rt_convert_time_unit(ctx: *mut ProcCtx, t: u64, from: u64, to: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let v: i128 = if t & TAG_MASK == TAG_SMALL {
-        (t as i64 >> 3) as i128
-    } else if let Some((neg, mag)) = bignum_parts(t) {
-        // Wall clock magnitudes fit in two limbs.
-        if mag.len() > 2 {
-            return raise_badarg(ctx);
-        }
-        let uv = mag[0] as i128 | ((*mag.get(1).unwrap_or(&0) as i128) << 64);
-        if neg {
-            -uv
-        } else {
-            uv
-        }
-    } else {
+    let (Some(from), Some(to), Some((negative, _))) =
+        (time_unit_hz(from), time_unit_hz(to), int_mag(t))
+    else {
         return raise_badarg(ctx);
     };
-    let nanos: i128 = if from & TAG_MASK == TAG_SMALL {
-        let hz = from as i64 >> 3;
-        if hz <= 0 {
-            return raise_badarg(ctx);
-        }
-        v * 1_000_000_000 / hz as i128
-    } else {
-        match atom_bytes(from) {
-            b"native" | b"nanosecond" | b"nano_seconds" => v,
-            b"microsecond" | b"micro_seconds" => v * 1_000,
-            b"millisecond" | b"milli_seconds" => v * 1_000_000,
-            b"second" | b"seconds" => v * 1_000_000_000,
-            _ => return raise_badarg(ctx),
-        }
-    };
-    in_time_unit(ctx, nanos, to)
+    // Integer arithmetic does not collect.
+    let mut parts = int_arith(ctx, AR_MUL, to, t);
+    if negative {
+        let last = int_arith(ctx, AR_SUB, from, (1 << 3) | TAG_SMALL);
+        parts = int_arith(ctx, AR_SUB, parts, last);
+    }
+    int_arith(ctx, AR_IDIV, parts, from)
 }
-
-/// erlang:system_info/1: the closed-world answer sheet. Extend it when new
-/// callers appear. An unknown item raises badarg, so a gap is loud.
-#[no_mangle]
-pub extern "C" fn mana_rt_system_info(ctx: *mut ProcCtx, item: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if item & TAG_MASK != TAG_ATOM {
-        return raise_badarg(ctx);
-    }
-    let cpus = || {
-        std::thread::available_parallelism()
-            .map(|n| n.get() as u64)
-            .unwrap_or(1)
-    };
-    match atom_bytes(item) {
-        b"endian" => find_atom("little").unwrap_or(NIL),
-        b"otp_release" => bytes_to_charlist(ctx, b"26"),
-        b"system_version" => bytes_to_charlist(ctx, b"mana\n"),
-        b"version" => bytes_to_charlist(ctx, b"14.0"),
-        b"emu_flavor" => atom_intern(b"emu"),
-        b"os_type" => {
-            let t = alloc_nursery(ctx, 3);
-            unsafe {
-                *t = (2 << 8) | KIND_TUPLE;
-                *t.add(1) = atom_intern(b"unix");
-                *t.add(2) = atom_intern(b"linux");
-            }
-            t as u64
-        }
-        b"logical_processors" | b"logical_processors_available" | b"logical_processors_online" => {
-            ((cpus() << 3) as u64) | TAG_SMALL
-        }
-        b"schedulers" | b"schedulers_online" => {
-            let n = ctx.global.n_scheds as u64;
-            ((n << 3) as u64) | TAG_SMALL
-        }
-        // The system_counts of telemetry_poller. The counts are real where
-        // they are cheap. The BEAM-only limits are plausible constants.
-        b"process_count" => {
-            let n = ctx
-                .global
-                .procs
-                .read()
-                .iter()
-                .filter(|s| s.is_some())
-                .count() as u64;
-            ((n << 3) as u64) | TAG_SMALL
-        }
-        b"atom_count" => ((interned_atom_count() << 3) as u64) | TAG_SMALL,
-        b"port_count" => TAG_SMALL, // 0
-        b"process_limit" => ((262_144u64 << 3) as u64) | TAG_SMALL,
-        b"atom_limit" => ((1_048_576u64 << 3) as u64) | TAG_SMALL,
-        b"port_limit" => ((65_536u64 << 3) as u64) | TAG_SMALL,
-        b"os_monotonic_time_source" => {
-            // A property list. The repeated_measurement of benchee reads it.
-            let cell = alloc_nursery(ctx, 2);
-            let t = alloc_nursery(ctx, 3);
-            unsafe {
-                *t = (2 << 8) | KIND_TUPLE;
-                *t.add(1) = atom_intern(b"resolution");
-                *t.add(2) = ((1_000_000_000u64) << 3) | TAG_SMALL;
-                *cell = t as u64;
-                *cell.add(1) = NIL;
-            }
-            cell as u64 | TAG_CONS
-        }
-        _ => raise_badarg(ctx),
-    }
-}
-
-/// Elixir.System.cmd/2,3 (native override). Runs a command, captures stdout,
-/// and returns {Output, ExitCode}. The call is synchronous on the scheduler
-/// thread of the caller. This is acceptable for system probing. Real port
-/// support is TODO(port).
-#[no_mangle]
-pub extern "C" fn mana_rt_system_cmd(ctx: *mut ProcCtx, cmd: u64, args: u64, _opts: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Some(cmd_b) = term_to_source(cmd) else {
-        return raise_badarg(ctx);
-    };
-    let Ok(cmd_s) = String::from_utf8(cmd_b) else {
-        return raise_badarg(ctx);
-    };
-    let mut argv: Vec<String> = Vec::new();
-    let mut cur = args;
-    while cur != NIL {
-        if cur & TAG_MASK != TAG_CONS {
-            return raise_badarg(ctx);
-        }
-        let p = (cur & !TAG_MASK) as *const u64;
-        let h = unsafe { *p };
-        let Some(b) = term_to_source(h) else {
-            return raise_badarg(ctx);
-        };
-        let Ok(s) = String::from_utf8(b) else {
-            return raise_badarg(ctx);
-        };
-        argv.push(s);
-        cur = unsafe { *p.add(1) };
-    }
-    let out = std::process::Command::new(&cmd_s).args(&argv).output();
-    let (bytes, code): (Vec<u8>, i64) = match out {
-        Ok(o) => (o.stdout, o.status.code().unwrap_or(1) as i64),
-        Err(_) => (Vec::new(), 127),
-    };
-    let saved = ctx.roots_head;
-    let mut fr = [0u64, 1, 0];
-    fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
-    fr[2] = bytes_to_new_bin(ctx, &bytes);
-    let t = alloc_nursery(ctx, 3);
-    ctx.roots_head = saved;
-    unsafe {
-        *t = (2 << 8) | KIND_TUPLE;
-        *t.add(1) = fr[2];
-        *t.add(2) = ((code << 3) as u64) | TAG_SMALL;
-    }
-    t as u64
-}
-
-/// timer:tc. Times a fun application in microseconds and returns
-/// {Us, Result}.
-#[no_mangle]
-pub extern "C" fn mana_rt_timer_tc(ctx: *mut ProcCtx, fun: u64, args: u64) -> u64 {
-    let ctxr = unsafe { &mut *ctx };
-    let t0 = monotonic_epoch().elapsed();
-    let v = mana_rt_apply_fun(ctx, fun, args);
-    if v == EXC_SENTINEL {
-        return v;
-    }
-    let us = (monotonic_epoch().elapsed() - t0).as_micros() as i64;
-    let ctxr = unsafe { &mut *ctx };
-    let saved = ctxr.roots_head;
-    let mut fr = [0u64, 1, v];
-    fr[0] = saved;
-    ctxr.roots_head = fr.as_ptr() as u64;
-    let t = alloc_nursery(ctxr, 3);
-    ctxr.roots_head = saved;
-    unsafe {
-        *t = (2 << 8) | KIND_TUPLE;
-        *t.add(1) = ((us << 3) as u64) | TAG_SMALL;
-        *t.add(2) = fr[2];
-    }
-    let _ = ctxr;
-    t as u64
-}
-
-// Timers (send_after / start_timer / cancel_timer)
-//
-// A dedicated timer thread sleeps until the nearest deadline. To deliver, it
-// pushes to the ingress of the target and wakes its scheduler. This is the
-// same cross-thread path that sends use. Messages are eternal deep copies.
-// They are immortal, so the timer heap needs no GC integration. Timer volume
-// is low on our paths. TODO(timer-gc): GC integration for the timer heap.
 
 pub(crate) struct TimerEntry {
-    pub(crate) deadline: std::time::Instant,
-    pub(crate) ref_id: u64,
     pub(crate) dest_pid: Option<usize>,
-    pub(crate) dest_name: Option<u64>, // a registered-name atom, resolved at fire time
-    pub(crate) msg: u64,               // an eternal copy
+    pub(crate) dest_name: Option<u64>,
+    pub(crate) msg: Block,
 }
 
 pub(crate) struct Timers {
-    pub(crate) entries: Vec<TimerEntry>,
-    pub(crate) global: &'static Global,
+    /// By deadline, then by reference. References increase, so timers with one
+    /// deadline fire in the order of their start.
+    pub(crate) entries: BTreeMap<(std::time::Instant, u64), TimerEntry>,
+    pub(crate) deadlines: HashMap<u64, std::time::Instant>,
+    pub(crate) notifier: Notifier,
     pub(crate) thread_started: bool,
 }
 
@@ -618,85 +594,122 @@ pub(crate) static TIMERS: std::sync::Mutex<Option<Timers>> = std::sync::Mutex::n
 
 pub(crate) static TIMER_CV: std::sync::Condvar = std::sync::Condvar::new();
 
-/// The timer thread is outside the STW protocol. It must not change process
-/// or scheduler state directly. A state flip in the middle of a major GC
-/// corrupts the run queues. The thread only enqueues (pid, msg) here and
-/// wakes a scheduler. Schedulers drain the queue at their loop top, which is
-/// a safepoint.
-pub(crate) static TIMER_DELIVERIES: SegQueue<(usize, u64)> = SegQueue::new();
+pub(crate) static TIMER_DELIVERIES: SegQueue<(usize, Block)> = SegQueue::new();
 
-pub(crate) fn deliver_cross_thread(g: &'static Global, id: usize, msg: u64) {
-    TIMER_DELIVERIES.push((id, msg));
-    for s in 0..g.n_scheds {
-        wake_sched(g, s);
-    }
-}
-
-/// The scheduler loop calls this next to a safepoint.
 pub(crate) fn drain_timer_deliveries(ctx: &mut ProcCtx) {
+    if TIMER_DELIVERIES.is_empty() {
+        return;
+    }
+    // Two schedulers must not reorder the messages of one process.
+    static ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _order = ORDER.lock().unwrap();
     while let Some((id, msg)) = TIMER_DELIVERIES.pop() {
-        push_and_wake(ctx, id, msg);
+        push_and_wake(ctx, id, Promoted::from(&msg));
     }
 }
 
 pub(crate) fn timer_thread() {
+    let mut guard = TIMERS.lock().unwrap();
     loop {
-        let mut guard = TIMERS.lock().unwrap();
-        loop {
-            let now = std::time::Instant::now();
-            let t = guard.as_mut().unwrap();
-            let g = t.global;
-            let mut i = 0;
-            while i < t.entries.len() {
-                if t.entries[i].deadline <= now {
-                    let e = t.entries.swap_remove(i);
-                    let pid = e.dest_pid.or_else(|| {
-                        e.dest_name.and_then(|name| {
-                            NAME_REGISTRY
-                                .lock()
-                                .unwrap()
-                                .as_ref()
-                                .and_then(|m| m.get(&name).copied())
-                        })
-                    });
-                    if let Some(pid) = pid {
-                        deliver_cross_thread(g, pid, e.msg);
-                    }
-                } else {
-                    i += 1;
-                }
+        let now = std::time::Instant::now();
+        let t = guard.as_mut().unwrap();
+        let notifier = t.notifier;
+        while let Some(first) = t.entries.first_entry() {
+            if first.key().0 > now {
+                break;
             }
-            let next = t.entries.iter().map(|e| e.deadline).min();
-            match next {
-                Some(dl) => {
-                    let wait = dl.saturating_duration_since(std::time::Instant::now());
-                    let (g2, _) = TIMER_CV.wait_timeout(guard, wait).unwrap();
-                    guard = g2;
-                }
-                None => {
-                    guard = TIMER_CV.wait(guard).unwrap();
-                }
+            let ((_, ref_id), e) = first.remove_entry();
+            t.deadlines.remove(&ref_id);
+            let pid = e.dest_pid.or_else(|| {
+                e.dest_name.and_then(|name| {
+                    NAME_REGISTRY
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|m| m.get(&name).copied())
+                })
+            });
+            if let Some(pid) = pid {
+                notifier.deliver(pid, e.msg);
+            }
+        }
+        let next = t.entries.first_key_value().map(|(&(dl, _), _)| dl);
+        match next {
+            Some(dl) => {
+                let wait = dl.saturating_duration_since(std::time::Instant::now());
+                let (g2, _) = TIMER_CV.wait_timeout(guard, wait).unwrap();
+                guard = g2;
+            }
+            None => {
+                guard = TIMER_CV.wait(guard).unwrap();
             }
         }
     }
 }
 
-/// send_after/start_timer. If `wrap != 0`, the message is wrapped as
-/// {timeout, Ref, Msg}. This is the start_timer behavior. Returns the timer
-/// ref.
+/// Reads a `[{Name, boolean()}]` option list of a timer BIF. `spec` holds the
+/// names and their defaults. The last occurrence of a name wins.
+fn timer_bool_opts<const N: usize>(opts: u64, spec: [(&[u8], bool); N]) -> Result<[bool; N], ()> {
+    let mut out = spec.map(|(_, default)| default);
+    let mut cur = opts;
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return Err(());
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        let opt = unsafe { *p };
+        cur = unsafe { *p.add(1) };
+        if opt & TAG_MASK != TAG_BOXED || opt == 0 {
+            return Err(());
+        }
+        let t = opt as *const u64;
+        let (k, v) = unsafe {
+            if *t != (2 << 8) | KIND_TUPLE {
+                return Err(());
+            }
+            (*t.add(1), *t.add(2))
+        };
+        if k & TAG_MASK != TAG_ATOM || v & TAG_MASK != TAG_ATOM {
+            return Err(());
+        }
+        let i = spec
+            .iter()
+            .position(|(name, _)| *name == atom_bytes(k))
+            .ok_or(())?;
+        out[i] = match atom_bytes(v) {
+            b"true" => true,
+            b"false" => false,
+            _ => return Err(()),
+        };
+    }
+    Ok(out)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_send_after(
     ctx: *mut ProcCtx,
     ms: u64,
     dest: u64,
     msg: u64,
+    opts: u64,
     wrap: u64,
 ) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    if ms & TAG_MASK != TAG_SMALL || (ms as i64 >> 3) < 0 {
+    let Ok([abs]) = timer_bool_opts(opts, [(b"abs", false)]) else {
+        return raise_badarg(ctx);
+    };
+    // The clock of BEAM counts nanoseconds in 63 bits.
+    const MAX_MS: i64 = i64::MAX / 1_000_000;
+    let range = if abs { i64::MIN } else { 0 }..=MAX_MS;
+    if ms & TAG_MASK != TAG_SMALL || !range.contains(&(ms as i64 >> 3)) {
         return raise_badarg(ctx);
     }
-    let millis = (ms as i64 >> 3) as u64;
+    let start = if abs {
+        monotonic_epoch()
+    } else {
+        std::time::Instant::now()
+    };
+    let millis = (ms as i64 >> 3).max(0) as u64;
     let (dest_pid, dest_name) = if dest & 0xF == PID_TAG4 {
         (Some((dest >> 4) as usize), None)
     } else if dest & TAG_MASK == TAG_ATOM {
@@ -706,22 +719,24 @@ pub extern "C" fn mana_rt_send_after(
     };
     let r = mana_rt_make_ref(ctx as *mut ProcCtx);
     let payload = if wrap != 0 {
-        let m = eternal_deep_copy(msg);
-        let p = alloc_space(4);
+        let mut roots = Roots::new(ctx);
+        let msg = roots.push(msg);
+        let p = alloc_nursery(roots.ctx, 4);
         unsafe {
             *p = (3 << 8) | KIND_TUPLE;
             *p.add(1) = atom_intern(b"timeout");
             *p.add(2) = r;
-            *p.add(3) = m;
+            *p.add(3) = roots.get(msg);
         }
-        p as u64
+        Block::copy(p as u64)
     } else {
-        eternal_deep_copy(msg)
+        Block::copy(msg)
     };
     let mut guard = TIMERS.lock().unwrap();
     let t = guard.get_or_insert_with(|| Timers {
-        entries: Vec::new(),
-        global: ctx.global,
+        entries: BTreeMap::new(),
+        deadlines: HashMap::new(),
+        notifier: Notifier::new(ctx.global),
         thread_started: false,
     });
     if !t.thread_started {
@@ -731,39 +746,269 @@ pub extern "C" fn mana_rt_send_after(
             .spawn(timer_thread)
             .expect("timer thread");
     }
-    t.entries.push(TimerEntry {
-        deadline: std::time::Instant::now() + std::time::Duration::from_millis(millis),
-        ref_id: r >> 4,
+    let deadline = start + std::time::Duration::from_millis(millis);
+    let entry = TimerEntry {
         dest_pid,
         dest_name,
         msg: payload,
-    });
+    };
+    t.entries.insert((deadline, r >> 4), entry);
+    t.deadlines.insert(r >> 4, deadline);
     drop(guard);
     TIMER_CV.notify_one();
     r
 }
 
-/// cancel_timer/1,2. Returns the remaining milliseconds, or false.
 #[no_mangle]
-pub extern "C" fn mana_rt_cancel_timer(ctx: *mut ProcCtx, r: u64) -> u64 {
+pub extern "C" fn mana_rt_cancel_timer(ctx: *mut ProcCtx, r: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if r & 0xF != REF_TAG4 {
         return raise_badarg(ctx);
     }
-    let ref_id = r >> 4;
+    let Ok([is_async, info]) = timer_bool_opts(opts, [(b"async", false), (b"info", true)]) else {
+        return raise_badarg(ctx);
+    };
+    let left = cancel_timer_entry(r >> 4);
+    if !info {
+        return known().ok;
+    }
+    if is_async {
+        let msg = shared_tuple(
+            ctx,
+            &[atom_intern(b"cancel_timer"), r, left].map(Promoted::immediate),
+        );
+        push_and_wake(ctx, ctx.current, msg);
+        return known().ok;
+    }
+    left
+}
+
+/// Removes the timer. Returns the milliseconds left, or `false` if the timer
+/// is gone.
+fn cancel_timer_entry(ref_id: u64) -> u64 {
     let mut guard = TIMERS.lock().unwrap();
-    let Some(t) = guard.as_mut() else {
+    let deadline = guard.as_mut().and_then(|t| {
+        let deadline = t.deadlines.remove(&ref_id)?;
+        t.entries.remove(&(deadline, ref_id));
+        Some(deadline)
+    });
+    time_left(deadline)
+}
+
+fn time_left(deadline: Option<std::time::Instant>) -> u64 {
+    let Some(deadline) = deadline else {
         return known().false_a;
     };
-    match t.entries.iter().position(|e| e.ref_id == ref_id) {
-        Some(i) => {
-            let e = t.entries.swap_remove(i);
-            let rem = e
-                .deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis() as u64;
-            ((rem << 3) as u64) | TAG_SMALL
-        }
-        None => known().false_a,
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    ((left.as_millis() as u64) << 3) | TAG_SMALL
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_read_timer(ctx: *mut ProcCtx, r: u64) -> u64 {
+    mana_rt_read_timer2(ctx, r, NIL)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_read_timer2(ctx: *mut ProcCtx, r: u64, opts: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let opts = timer_bool_opts(opts, [(b"async", false)]);
+    let (REF_TAG4, Ok([is_async])) = (r & 0xF, opts) else {
+        return raise_badarg(ctx);
+    };
+    let left = {
+        let guard = TIMERS.lock().unwrap();
+        let deadlines = guard.as_ref().map(|t| &t.deadlines);
+        time_left(deadlines.and_then(|d| d.get(&(r >> 4)).copied()))
+    };
+    if !is_async {
+        return left;
     }
+    let fields = [atom_intern(b"read_timer"), r, left].map(Promoted::immediate);
+    let msg = shared_tuple(ctx, &fields);
+    push_and_wake(ctx, ctx.current, msg);
+    known().ok
+}
+
+/// The fields of `{{Year, Month, Day}, {Hour, Minute, Second}}`.
+fn datetime_fields(t: u64) -> Option<[i64; 6]> {
+    let &[date, time] = tuple_elems(t)? else {
+        return None;
+    };
+    let (&[y, mo, d], &[h, mi, s]) = (tuple_elems(date)?, tuple_elems(time)?) else {
+        return None;
+    };
+    let mut fields = [0; 6];
+    for (field, t) in fields.iter_mut().zip([y, mo, d, h, mi, s]) {
+        *field = small_int(t)?;
+    }
+    let [y, mo, d, h, mi, s] = fields;
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match mo {
+        2 => 28 + leap as i64,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    let valid = y >= 0
+        && (1..=days).contains(&d)
+        && (0..24).contains(&h)
+        && (0..60).contains(&mi)
+        && (0..60).contains(&s);
+    valid.then_some(fields)
+}
+
+fn posix_seconds([y, mo, d, h, mi, s]: [i64; 6]) -> i64 {
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let year = y.rem_euclid(400);
+    let day = (153 * ((mo + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + year * 365 + year / 4 - year / 100 + day - 719_468;
+    days * 86_400 + h * 3600 + mi * 60 + s
+}
+
+/// The difference between the local time and UTC at this time.
+fn local_offset(secs: i64) -> i64 {
+    let secs = secs as libc::time_t;
+    let mut tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&secs, &mut tm) };
+    tm.tm_gmtoff as i64
+}
+
+fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_universaltime(ctx: *mut ProcCtx) -> u64 {
+    civil_datetime(unsafe { &mut *ctx }, now_seconds())
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_localtime(ctx: *mut ProcCtx) -> u64 {
+    let now = now_seconds();
+    civil_datetime(unsafe { &mut *ctx }, now + local_offset(now))
+}
+
+/// The date or the time of a local `{Date, Time}`.
+fn local_part(ctx: *mut ProcCtx, part: usize) -> u64 {
+    tuple_elems(mana_rt_localtime(ctx)).expect("a date and a time")[part]
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_date(ctx: *mut ProcCtx) -> u64 {
+    local_part(ctx, 0)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_time(ctx: *mut ProcCtx) -> u64 {
+    local_part(ctx, 1)
+}
+
+pub(crate) fn unix_nanos() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as i128)
+}
+
+/// `{MegaSecs, Secs, MicroSecs}`
+fn timestamp_term(ctx: *mut ProcCtx, micros: i64) -> u64 {
+    const M: i64 = 1_000_000;
+    let parts = [micros / M / M, micros / M % M, micros % M];
+    let parts = parts.map(|n| ((n as u64) << 3) | TAG_SMALL);
+    tuple_term(unsafe { &mut *ctx }, &parts)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_timestamp(ctx: *mut ProcCtx) -> u64 {
+    timestamp_term(ctx, (unix_nanos() / 1_000) as i64)
+}
+
+/// `erlang:now/0`: every call returns a later time.
+#[no_mangle]
+pub extern "C" fn mana_rt_now(ctx: *mut ProcCtx) -> u64 {
+    static LAST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = (unix_nanos() / 1_000) as i64;
+    let next = |last: i64| Some(now.max(last + 1));
+    let order = Ordering::Relaxed;
+    let last = LAST.fetch_update(order, order, next).unwrap_or_default();
+    timestamp_term(ctx, now.max(last + 1))
+}
+
+/// The difference between the system time and the monotonic time.
+#[no_mangle]
+pub extern "C" fn mana_rt_time_offset(ctx: *mut ProcCtx, unit: u64) -> u64 {
+    static OFFSET: std::sync::OnceLock<i128> = std::sync::OnceLock::new();
+    let offset =
+        *OFFSET.get_or_init(|| unix_nanos() - monotonic_epoch().elapsed().as_nanos() as i128);
+    in_time_unit(unsafe { &mut *ctx }, offset, unit)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_posixtime_to_universaltime(ctx: *mut ProcCtx, secs: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    match small_int(secs) {
+        Some(secs) => civil_datetime(ctx, secs),
+        None => raise_badarg(ctx),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_universaltime_to_posixtime(ctx: *mut ProcCtx, time: u64) -> u64 {
+    match datetime_fields(time) {
+        Some(fields) => ((posix_seconds(fields) << 3) as u64) | TAG_SMALL,
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_universaltime_to_localtime(ctx: *mut ProcCtx, time: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(fields) = datetime_fields(time) else {
+        return raise_badarg(ctx);
+    };
+    let secs = posix_seconds(fields);
+    civil_datetime(ctx, secs + local_offset(secs))
+}
+
+/// `is_dst` is `true`, `false`, or `undefined`. It decides a time that occurs
+/// twice.
+#[no_mangle]
+pub extern "C" fn mana_rt_localtime_to_universaltime(
+    ctx: *mut ProcCtx,
+    time: u64,
+    is_dst: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let is_dst = match is_dst {
+        t if t == known().true_a => 1,
+        t if t == known().false_a => 0,
+        t if t == known().undefined => -1,
+        _ => return raise_badarg(ctx),
+    };
+    let Some([y, mo, d, h, mi, s]) = datetime_fields(time) else {
+        return raise_badarg(ctx);
+    };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = (y - 1900) as i32;
+    tm.tm_mon = (mo - 1) as i32;
+    tm.tm_mday = d as i32;
+    tm.tm_hour = h as i32;
+    tm.tm_min = mi as i32;
+    tm.tm_sec = s as i32;
+    tm.tm_isdst = is_dst;
+    let secs = unsafe { libc::mktime(&mut tm) };
+    civil_datetime(ctx, secs as i64)
+}
+
+/// `inet:gethostname/0`: `{ok, Name}` without the domain.
+#[no_mangle]
+pub extern "C" fn mana_rt_gethostname(ctx: *mut ProcCtx) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut name = [0u8; 256];
+    unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+    let host = name.split(|&b| b == 0 || b == b'.').next().unwrap_or(b"");
+    let host = bytes_to_charlist(ctx, host);
+    pair_term(ctx, b"ok", host)
 }

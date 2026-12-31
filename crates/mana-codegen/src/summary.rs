@@ -1,29 +1,16 @@
-//! Per-module analysis summaries. A summary holds everything that
-//! `reachable_funs`, the effect fixpoints, and `action_key` consume, WITHOUT
-//! the AST. The same collectors and condensers that the analysis runs on a
-//! parsed module produce the summary. So a summary can never diverge from
-//! the result of a parse.
-//!
-//! The disk cache keys summaries by (format, tool_hash, source_hash). Any
-//! source or compiler change moves the key. So a stale summary is impossible
-//! by construction.
-//!
-//! The serialization is a hand-rolled length-prefixed format (no dependency,
-//! fully deterministic). Any decode irregularity counts as a miss.
-
 use crate::{
     collect_atom_arg_pairs, collect_atoms, collect_dyn_names, collect_edges, cond_may_gc,
-    cond_may_raise, Edge,
+    cond_may_raise, for_each_tail_call, Edge,
 };
-use mana_syntax::{FunName, Module};
+use mana_syntax::{ApplyTarget, Expr, FunName, Module};
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 
 /// If the summary contents or the encoding change, bump this value. It is
 /// part of the key.
-pub const SUMMARY_FORMAT: u32 = 2;
+pub const SUMMARY_FORMAT: u32 = 10;
 
-const MAGIC: u32 = 0x4d41_4e53; // "MANS"
+const MAGIC: u32 = 0x4d41_4e53;
 
 pub struct ModuleSummary {
     pub name: String,
@@ -33,23 +20,21 @@ pub struct ModuleSummary {
 
 pub struct FunSummary {
     pub name: FunName,
-    // reachable_funs inputs
-    pub atoms: Vec<String>,               // collect_atoms (sorted)
-    pub arg_pairs: Vec<(String, String)>, // collect_atom_arg_pairs (in order)
-    pub dyn_pairs: Vec<(String, usize)>,  // collect_dyn_names pairs (sorted)
-    pub dyn_any_names: Vec<String>,       // MFA-tuple names, any arity (sorted)
+    pub atoms: Vec<String>,
+    pub arg_pairs: Vec<(String, String)>,
+    pub dyn_pairs: Vec<(String, usize)>,
+    pub dyn_any_names: Vec<String>,
     pub fun_dyn: bool,
-    pub tuple_heads: Vec<String>, // collect_dyn_names heads (sorted)
-    pub edges: Vec<Edge>,         // collect_edges (in order)
-    // effect condensations (cond_may_gc, cond_may_raise)
+    pub tuple_heads: Vec<String>,
+    pub(crate) edges: Vec<Edge>,
     pub gc_base: bool,
     pub gc_deps: Vec<(String, FunName)>,
     pub raise_base: bool,
     pub raise_deps: Vec<(String, FunName)>,
+    /// Every function that this one tail-calls.
+    pub tail_calls: Vec<(String, FunName)>,
 }
 
-/// Condense a parsed module. This runs the exact walkers of the analysis,
-/// once per function instead of once per fixpoint iteration.
 pub fn summarize(m: &Module) -> ModuleSummary {
     let funs = m
         .definitions
@@ -77,6 +62,23 @@ pub fn summarize(m: &Module) -> ModuleSummary {
             let mut gc_deps = BTreeSet::new();
             let mut letrec = HashSet::new();
             cond_may_gc(&fun.body, &m.name, &mut letrec, &mut gc_base, &mut gc_deps);
+            let mut tail_calls = BTreeSet::new();
+            for_each_tail_call(&fun.body, &mut |e| {
+                tail_calls.insert(match e {
+                    Expr::Apply {
+                        target: ApplyTarget::LocalFun(f),
+                        ..
+                    } => (m.name.clone(), f.clone()),
+                    Expr::Call { module, name, args } => (
+                        module.clone(),
+                        FunName {
+                            name: name.clone(),
+                            arity: args.len(),
+                        },
+                    ),
+                    _ => unreachable!("for_each_tail_call yields calls"),
+                });
+            });
             let mut raise_base = false;
             let mut raise_deps = BTreeSet::new();
             let mut letrec = HashSet::new();
@@ -106,6 +108,7 @@ pub fn summarize(m: &Module) -> ModuleSummary {
                 gc_deps: gc_deps.into_iter().collect(),
                 raise_base,
                 raise_deps: raise_deps.into_iter().collect(),
+                tail_calls: tail_calls.into_iter().collect(),
             }
         })
         .collect();
@@ -115,8 +118,6 @@ pub fn summarize(m: &Module) -> ModuleSummary {
         funs,
     }
 }
-
-// Disk cache
 
 impl crate::ObjCache {
     fn summary_path(&self, source_hash: &[u8; 32]) -> PathBuf {
@@ -137,8 +138,6 @@ impl crate::ObjCache {
         decode(&bytes)
     }
 
-    /// Idempotent publish, like the object cache: write a tmp file, then an
-    /// atomic rename.
     pub fn put_summary(&self, source_hash: &[u8; 32], s: &ModuleSummary) {
         let dst = self.summary_path(source_hash);
         let Some(parent) = dst.parent() else { return };
@@ -151,7 +150,6 @@ impl crate::ObjCache {
         }
     }
 
-    /// Age-trim the summary bucket with the policy of the object cache.
     pub(crate) fn trim_summaries(&self, cutoff: std::time::SystemTime) {
         if let Ok(buckets) = std::fs::read_dir(self.root.join("summary")) {
             for bucket in buckets.flatten() {
@@ -171,8 +169,6 @@ impl crate::ObjCache {
         }
     }
 }
-
-// Encoding
 
 fn encode(s: &ModuleSummary) -> Vec<u8> {
     let mut b = Vec::with_capacity(4096);
@@ -217,12 +213,32 @@ fn encode(s: &ModuleSummary) -> Vec<u8> {
                     wstr(&mut b, m);
                     wstr(&mut b, f);
                 }
+                Edge::Compiled(m, f) => {
+                    b.push(3);
+                    wstr(&mut b, m);
+                    wfun(&mut b, f);
+                }
+                Edge::Applications(f) => {
+                    b.push(4);
+                    wstr(&mut b, f);
+                }
+                Edge::AnyApplication(prefix) => {
+                    b.push(5);
+                    wstr(&mut b, prefix);
+                }
+                Edge::AnyFunction(m, arity) => {
+                    b.push(6);
+                    wstr(&mut b, m);
+                    b.push(arity.is_some() as u8);
+                    w32(&mut b, arity.unwrap_or(0) as u32);
+                }
             }
         }
         b.push(f.gc_base as u8);
         wdeps(&mut b, &f.gc_deps);
         b.push(f.raise_base as u8);
         wdeps(&mut b, &f.raise_deps);
+        wdeps(&mut b, &f.tail_calls);
     }
     b
 }
@@ -264,6 +280,15 @@ fn decode(b: &[u8]) -> Option<ModuleSummary> {
                 0 => Edge::Local(rfun(b, &mut p)?),
                 1 => Edge::Remote(rstr(b, &mut p)?, rfun(b, &mut p)?),
                 2 => Edge::RemoteAnyArity(rstr(b, &mut p)?, rstr(b, &mut p)?),
+                3 => Edge::Compiled(rstr(b, &mut p)?, rfun(b, &mut p)?),
+                4 => Edge::Applications(rstr(b, &mut p)?),
+                5 => Edge::AnyApplication(rstr(b, &mut p)?),
+                6 => {
+                    let module = rstr(b, &mut p)?;
+                    let known = rbool(b, &mut p)?;
+                    let arity = r32(b, &mut p)? as usize;
+                    Edge::AnyFunction(module, known.then_some(arity))
+                }
                 _ => return None,
             });
         }
@@ -271,6 +296,7 @@ fn decode(b: &[u8]) -> Option<ModuleSummary> {
         let gc_deps = rdeps(b, &mut p)?;
         let raise_base = rbool(b, &mut p)?;
         let raise_deps = rdeps(b, &mut p)?;
+        let tail_calls = rdeps(b, &mut p)?;
         funs.push(FunSummary {
             name: fname,
             atoms,
@@ -284,6 +310,7 @@ fn decode(b: &[u8]) -> Option<ModuleSummary> {
             gc_deps,
             raise_base,
             raise_deps,
+            tail_calls,
         });
     }
     if p != b.len() {

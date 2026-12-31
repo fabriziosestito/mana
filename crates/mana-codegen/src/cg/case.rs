@@ -5,9 +5,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         match l {
             Literal::Int(n) => Ok(self.small_int(*n)),
             Literal::Big(d) => {
-                // An inert interned big-literal term. It orders, compares, and
-                // prints correctly. Arithmetic on it is badarith at runtime
-                // (TODO(bignum)). The pow10 tables and the >= guards of Decimal work.
+                // TODO(bignum)
                 let ptr = self.static_bytes(d.as_bytes())?;
                 let callee = self.rt_fn("mana_rt_big_literal", || {
                     self.i64t.fn_type(
@@ -53,8 +51,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         arg: &Expr,
         scope: &mut Scope<'ctx>,
     ) -> CgResult<()> {
-        // Statement boundary. The temps that are rooted during the evaluation
-        // of `arg` are dead when the values sit in the let-bound var slots.
         let wm = self.next_slot.get();
         let r = self.bind_let_inner(f, vars, arg, scope);
         self.next_slot.set(wm);
@@ -143,14 +139,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.next_slot.set(wm);
                 self.bind_let(f, vars, b, scope)
             }
+            // erlc can reduce the argument to an error.
+            (_, Expr::PrimOp { name, .. }) if is_raise(name) => {
+                self.compile_value(f, arg, scope)?;
+                vars.iter()
+                    .try_for_each(|var| self.bind_var(scope, var, self.nil()))
+            }
             _ => Err("multi-value let from a non-values expression is not supported".into()),
         }
     }
 
-    /// Case scrutinees. If a guard or a pattern contains a GC point, each
-    /// clause must reload the values. Later clauses match again after the
-    /// guard ran. In that case all values go to slots. Otherwise, the values
-    /// are plain SSA siblings.
     pub(crate) fn compile_case_arg(
         &self,
         f: FunctionValue<'ctx>,
@@ -180,15 +178,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// Case pre-dispatch. It takes the longest prefix of clauses whose first
-    /// pattern has a static discriminant. A static discriminant is a small-int
-    /// literal, a nil literal, or a binary that starts with a constant byte.
-    /// An LLVM `switch` jumps to the FIRST clause that has the key of the
-    /// subject. From there the clauses run in order, as without the switch.
-    /// A subject with no matching key, or of another shape, goes to the first
-    /// clause without a key, or to nomatch. This turns the generated
-    /// 1400-clause byte tables of Elixir (String.Unicode) from O(n) prefix
-    /// compares per byte into one jump.
+    /// Jumps to the first clause that can match. Returns the block that each
+    /// clause goes to when it does not match, and whether the jump alone proves
+    /// the first pattern of the clauses that it can reach.
+    ///
+    /// A clause must not go to the next one if the jump already excludes it. Such
+    /// an edge per clause makes the passes of LLVM quadratic.
     pub(crate) fn emit_case_dispatch(
         &self,
         f: FunctionValue<'ctx>,
@@ -196,7 +191,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         clauses: &[Clause],
         blocks: &[BasicBlock<'ctx>],
         fail_bb: BasicBlock<'ctx>,
-    ) -> CgResult<()> {
+    ) -> CgResult<(Vec<BasicBlock<'ctx>>, usize)> {
+        let mut next: Vec<BasicBlock<'ctx>> = blocks[1..].to_vec();
+        next.push(fail_bb);
         let mut keys: Vec<DiscKey> = Vec::new();
         for c in clauses {
             match c.patterns.first().and_then(Self::clause_disc) {
@@ -204,14 +201,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 None => break,
             }
         }
-        // The switch needs one discriminant CLASS over the whole prefix.
         let all_word = keys.iter().all(|k| matches!(k, DiscKey::Word(_)));
         let all_byte = keys.iter().all(|k| matches!(k, DiscKey::Byte0(_)));
         if keys.len() < 4 || !(all_word || all_byte) {
             self.builder
                 .build_unconditional_branch(blocks[0])
                 .map_err(be)?;
-            return Ok(());
+            return Ok((next, 0));
         }
         let default_bb = if keys.len() < clauses.len() {
             blocks[keys.len()]
@@ -222,11 +218,13 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             CaseVals::Ssa(vs) => vs[0],
             CaseVals::Slots(slots) => self.reload(slots[0])?,
         };
-        // One arm per distinct key. The first clause with that key wins.
-        let mut seen: HashSet<DiscKey> = HashSet::new();
+        let mut first: HashMap<DiscKey, usize> = HashMap::new();
+        for (i, k) in keys.iter().enumerate().rev() {
+            next[i] = first.insert(*k, i).map_or(default_bb, |j| blocks[j]);
+        }
         let mut arms: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
-            if seen.insert(*k) {
+            if first[k] == i {
                 let c = match k {
                     DiscKey::Word(w) => self.i64t.const_int(*w, false),
                     DiscKey::Byte0(b) => self.i64t.const_int(*b as u64, false),
@@ -237,9 +235,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let disc = if all_word {
             subject
         } else {
-            // For a binary subject with len >= 1, the discriminant is its first
-            // byte. For any other subject, it is the impossible key 256, which
-            // goes to default.
             let miss_bb = self.ctx.append_basic_block(f, "disp.miss");
             let bin_bb = self.ctx.append_basic_block(f, "disp.bin");
             let merge = self.ctx.append_basic_block(f, "disp.merge");
@@ -250,11 +245,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .map_err(be)?;
                 let k2 = s
                     .builder
-                    .build_or(k, s.i64t.const_int(8, false), "dp.k2")
+                    .build_or(k, s.i64t.const_int(SUBBIN_BIT, false), "dp.k2")
                     .map_err(be)?;
                 let is_bin = s
                     .builder
-                    .build_int_compare(IntPredicate::EQ, k2, s.i64t.const_int(13, false), "dp.bin")
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        k2,
+                        s.i64t.const_int(KIND_SUBBIN, false),
+                        "dp.bin",
+                    )
                     .map_err(be)?;
                 let len = s
                     .builder
@@ -299,18 +299,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.builder
             .build_switch(disc, default_bb, &arms)
             .map_err(be)?;
-        Ok(())
+        Ok((next, if all_word { keys.len() } else { 0 }))
     }
 
-    /// The static discriminant of the FIRST pattern of a clause, for the case
-    /// pre-dispatch switch. For a small-int or nil literal, the key is the
-    /// whole term word. For a binary pattern that starts with a constant
-    /// byte-sized integer segment, the key is the first byte. None means that
-    /// this clause can match any subject (variable, atom, tuple, alias, and
-    /// more). Such a clause ends the switchable prefix. The switch skips only
-    /// `Some` clauses, and only when the key of the subject is known to
-    /// differ. As a result, the order, the guards, and the fallthrough
-    /// semantics do not change.
     pub(crate) fn clause_disc(p: &Pattern) -> Option<DiscKey> {
         match p {
             Pattern::Lit(Literal::Int(n)) if (-(1i64 << 60)..(1i64 << 60)).contains(n) => {
@@ -324,11 +315,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     (
                         Pattern::Lit(l @ (Literal::Int(_) | Literal::Big(_))),
                         SegKind::Int {
-                            size: SegSize::Bytes(n),
+                            size: SegSize::Bits(bits),
                         },
-                    ) if n >= 1 => {
-                        let bytes =
-                            seg_const_bytes(&Expr::Lit(l.clone()), n, spec.little).ok()??;
+                    ) if bits >= 8 && bits % 8 == 0 => {
+                        let bytes = seg_const_bytes(&Expr::Lit(l.clone()), bits / 8, spec.little)
+                            .ok()??;
                         Some(DiscKey::Byte0(bytes[0]))
                     }
                     _ => None,
@@ -354,19 +345,19 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         let blocks: Vec<BasicBlock<'ctx>> = (0..clauses.len())
             .map(|i| self.ctx.append_basic_block(f, &format!("clause{}", i)))
             .collect();
-        self.emit_case_dispatch(f, vals, clauses, &blocks, fail_bb)?;
+        let (next, proven) = self.emit_case_dispatch(f, vals, clauses, &blocks, fail_bb)?;
 
-        // Clauses are mutually exclusive at runtime. Each attempt can reuse
-        // the temp slots of the previous attempt. The subject slots sit below wm.
         let wm = self.next_slot.get();
+        let used = self.used_slot.get();
+        // What the clauses before this one have filled.
+        let mut tested = self.filled_slots.borrow().clone();
+        let mut ends = BTreeSet::new();
         for (i, clause) in clauses.iter().enumerate() {
+            ends.append(&mut self.filled_slots.replace(tested.clone()));
             self.next_slot.set(wm);
+            self.used_slot.set(used.max(self.used_slot.get()));
             self.builder.position_at_end(blocks[i]);
-            let next = if i + 1 < clauses.len() {
-                blocks[i + 1]
-            } else {
-                fail_bb
-            };
+            let next = next[i];
             let nvals = match vals {
                 CaseVals::Ssa(vs) => vs.len(),
                 CaseVals::Slots(slots) => slots.len(),
@@ -379,10 +370,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 ));
             }
             let mut cscope = scope.clone();
-            for (i, p) in clause.patterns.iter().enumerate() {
-                // Reload late. A binary pattern earlier in this clause can
-                // allocate. That allocation invalidates the SSA copies of
-                // later subjects.
+            let skip = usize::from(i < proven);
+            for (i, p) in clause.patterns.iter().enumerate().skip(skip) {
                 let v = match vals {
                     CaseVals::Ssa(vs) => vs[i],
                     CaseVals::Slots(slots) => self.reload(slots[i])?,
@@ -391,17 +380,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             if !is_true_atom(&clause.guard) {
                 let g = self.compile_value(f, &clause.guard, &mut cscope)?;
-                let t = self.atom_term("true")?;
-                let ok = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, g, t, "guard.ok")
-                    .map_err(be)?;
+                let (ok, _) = self.bool_operand(g)?;
                 let body_bb = self.ctx.append_basic_block(f, &format!("body{}", i));
                 self.builder
                     .build_conditional_branch(ok, body_bb, next)
                     .map_err(be)?;
                 self.builder.position_at_end(body_bb);
             }
+            tested.extend(self.filled_slots.borrow().iter());
             match merge {
                 None => self.compile_tail(f, &clause.body, &mut cscope)?,
                 Some((merge_bb, ref mut incoming, nvals)) => {
@@ -415,6 +401,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
         }
 
+        ends.append(&mut tested);
+        self.filled_slots.borrow_mut().append(&mut ends);
+
         self.builder.position_at_end(fail_bb);
         {
             let v0 = match vals {
@@ -424,7 +413,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     None => self.nil(),
                 },
             };
-            let reason = self.eternal_pair("case_clause", v0)?;
+            let reason = self.reason_pair("case_clause", v0)?;
             let class = self.atom_term("error")?;
             let ctx = self.ctx_val();
             self.mem_store(ctx, CTX_EXC_CLASS, class, MemKind::Ctx)?;
@@ -437,10 +426,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
-    /// A clause body that produces `nvals` values. These are the Core Erlang
-    /// `<a, b>` bodies under multi-value lets. For nvals == 1, the body can
-    /// be any expression. For more values, the body must be Values, or a Let,
-    /// Do, or Case wrapper around Values.
     pub(crate) fn compile_body_values(
         &self,
         f: FunctionValue<'ctx>,
@@ -453,7 +438,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
         match body {
             Expr::Values(es) if es.len() == nvals => {
-                es.iter().map(|e| self.compile_value(f, e, scope)).collect()
+                self.eval_siblings(f, &es.iter().collect::<Vec<_>>(), scope)
             }
             Expr::Let { vars, arg, body } => {
                 self.bind_let(f, vars, arg, scope)?;
@@ -468,7 +453,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             Expr::Case { arg, clauses } => {
                 Ok(self.compile_case_values(f, arg, clauses, scope, nvals)?)
             }
-            // A body that raises produces no values. The phi inputs are dead.
             Expr::PrimOp { name, args } if is_raise(name) => {
                 self.compile_raise(f, name, args, scope)?;
                 Ok(vec![self.i64t.get_undef(); nvals])
@@ -490,7 +474,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// A case in value position. It yields `nvals` values through N phis.
     pub(crate) fn compile_case_values(
         &self,
         f: FunctionValue<'ctx>,

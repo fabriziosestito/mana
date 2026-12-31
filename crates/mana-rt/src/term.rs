@@ -1,21 +1,13 @@
-//! Term representation and the shared runtime tables. This module holds the
-//! tag and kind constants, the heap and stack size constants, the raw memory
-//! primitives, the atom table, and the term helpers for order and numbers.
-//! The tag and kind bit patterns are the ABI contract with the compiler.
-//! They must match mana-codegen bit for bit.
-
 use super::*;
 
-// The tags, kinds, ProcCtx offsets, and opcodes are the compiler contract.
-// They live once, in the `mana-abi` crate.
 pub use mana_abi::*;
 
-pub(crate) const NURSERY_WORDS: usize = 16 * 1024; // 128 KiB
+pub(crate) const NURSERY_WORDS: usize = 16 * 1024;
 
-/// MANA_NURSERY_WORDS overrides the initial nursery size AND pins it.
-/// Adaptive growth is then disabled. This is a GC-stress knob that finds
-/// rooting bugs: a tiny nursery makes every allocation path meet constant
-/// minor collections.
+/// A nursery grows past this size only for an object that does not fit. Each
+/// scheduler has one.
+pub(crate) const MAX_NURSERY_WORDS: usize = 4 * 1024 * 1024;
+
 pub(crate) fn nursery_words_override() -> Option<usize> {
     std::env::var("MANA_NURSERY_WORDS").ok()?.parse().ok()
 }
@@ -38,8 +30,6 @@ pub(crate) const ROOT_STACK_BYTES: usize = 512 * 1024 * 1024;
 
 pub(crate) const REDUCTIONS_PER_SLICE: i64 = 4000;
 
-// Memory primitives
-
 pub(crate) struct Chunk {
     pub(crate) start: *mut u64,
     pub(crate) top: *mut u64,
@@ -49,17 +39,38 @@ pub(crate) struct Chunk {
 
 unsafe impl Send for Chunk {}
 
+/// The system gets a space of this size back at once. The allocator would keep it.
+const MAPPED_WORDS: usize = 128 * 1024;
+
 pub(crate) fn alloc_space(words: usize) -> *mut u64 {
+    if words >= MAPPED_WORDS {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), words * 8, access, flags, -1, 0) };
+        if p == libc::MAP_FAILED {
+            out_of_memory();
+        }
+        return p as *mut u64;
+    }
     let layout = std::alloc::Layout::from_size_align(words * 8, 8).expect("bad heap size");
     let p = unsafe { std::alloc::alloc(layout) } as *mut u64;
     if p.is_null() {
-        eprintln!("mana: out of memory");
-        std::process::exit(70);
+        out_of_memory();
     }
     p
 }
 
+fn out_of_memory() -> ! {
+    eprintln!("mana: out of memory");
+    std::process::exit(70);
+}
+
 pub(crate) unsafe fn free_space(p: *mut u64, words: usize) {
+    if words >= MAPPED_WORDS {
+        let status = unsafe { libc::munmap(p as *mut libc::c_void, words * 8) };
+        assert_eq!(status, 0, "munmap of a space");
+        return;
+    }
     let layout = std::alloc::Layout::from_size_align(words * 8, 8).unwrap();
     unsafe { std::alloc::dealloc(p as *mut u8, layout) };
 }
@@ -68,10 +79,10 @@ pub(crate) fn payload_words(header: u64) -> usize {
     match header & 0xff {
         KIND_TUPLE => (header >> 8) as usize,
         KIND_FLOAT => 1,
-        KIND_FUN => 1 + (header >> 16) as usize,
+        KIND_FUN => 1 + fun_captures(header),
         KIND_MAP => 2 * (header >> 8) as usize,
-        KIND_BIN => ((header >> 8) as usize + 7) / 8,
-        KIND_SUBBIN => 2, // parent term and byte offset. The length lives in the header.
+        KIND_BIN => (((header & !BIN_BUFFER) >> 8) as usize).div_ceil(8),
+        KIND_SUBBIN => 2,
         KIND_BIGNUM => (header >> 9) as usize,
         _ => 0,
     }
@@ -85,15 +96,13 @@ pub(crate) fn pid_id(t: u64) -> Option<usize> {
     (t & 0xF == PID_TAG4).then_some((t >> 4) as usize)
 }
 
-/// Well-known atom terms that the generated main registers at start. The
-/// runtime reads them here instead of a table lookup on every use.
 #[derive(Default)]
 pub(crate) struct KnownAtoms {
     pub(crate) normal: u64,
     pub(crate) killed: u64,
     pub(crate) kill: u64,
-    pub(crate) exit_up: u64, // 'EXIT'
-    pub(crate) down_up: u64, // 'DOWN'
+    pub(crate) exit_up: u64,
+    pub(crate) down_up: u64,
     pub(crate) process: u64,
     pub(crate) noproc: u64,
     pub(crate) true_a: u64,
@@ -109,6 +118,10 @@ pub(crate) struct KnownAtoms {
     pub(crate) value: u64,
     pub(crate) undefined: u64,
     pub(crate) badarith: u64,
+    pub(crate) erlang: u64,
+    pub(crate) apply: u64,
+    pub(crate) on_heap: u64,
+    pub(crate) infinity: u64,
 }
 
 pub(crate) static KNOWN: std::sync::OnceLock<KnownAtoms> = std::sync::OnceLock::new();
@@ -117,7 +130,6 @@ pub(crate) fn known() -> &'static KnownAtoms {
     KNOWN.get().expect("atom table not registered")
 }
 
-/// The generated main calls this function before mana_rt_run.
 #[no_mangle]
 pub extern "C" fn mana_rt_register_atoms(
     normal: u64,
@@ -162,6 +174,10 @@ pub extern "C" fn mana_rt_register_atoms(
         value,
         undefined,
         badarith,
+        erlang: atom_intern(b"erlang"),
+        apply: atom_intern(b"apply"),
+        on_heap: atom_intern(b"on_heap"),
+        infinity: atom_intern(b"infinity"),
     });
 }
 
@@ -174,11 +190,11 @@ pub(crate) fn in_my_nursery(ctx: &ProcCtx, addr: u64) -> bool {
     addr >= start && addr < start + (ctx.nursery_words as u64) * 8
 }
 
+pub(crate) const ATOM_MAX_CHARS: usize = 255;
+
 pub(crate) fn atom_exists(name: &[u8]) -> bool {
     atom_table_lock().read().unwrap().contains_key(name)
 }
-
-// Term order, equality, list and tuple helpers
 
 pub(crate) fn atom_bytes(t: u64) -> &'static [u8] {
     unsafe {
@@ -188,8 +204,6 @@ pub(crate) fn atom_bytes(t: u64) -> &'static [u8] {
     }
 }
 
-/// Erlang type rank: number < atom < ref < fun < pid < tuple < map < nil
-/// < list < bitstring.
 pub(crate) fn type_rank(t: u64) -> u8 {
     match t & TAG_MASK {
         TAG_SMALL => 0,
@@ -200,7 +214,7 @@ pub(crate) fn type_rank(t: u64) -> u8 {
             if t & 0xF == PID_TAG4 {
                 4
             } else {
-                2 // ref
+                2
             }
         }
         TAG_BOXED => {
@@ -210,8 +224,8 @@ pub(crate) fn type_rank(t: u64) -> u8 {
                 KIND_FUN => 3,
                 KIND_MAP => 6,
                 KIND_BIN | KIND_SUBBIN => 9,
-                KIND_BIGNUM => 0, // numbers
-                _ => 5,           // tuple
+                KIND_BIGNUM => 0,
+                _ => 5,
             }
         }
         _ => 10,
@@ -229,20 +243,18 @@ pub(crate) fn num_val(t: u64) -> f64 {
     f64::from_bits(unsafe { *(t as *const u64).add(1) })
 }
 
-/// Raise-site notifier (MANA_DEBUG_RAISE). It names the function that
-/// raised and prints the reason term. This is the debugging stand-in for
-/// stacktraces.
 #[no_mangle]
 pub extern "C" fn mana_rt_note_raise(msg: *const u8, len: u64, reason: u64) {
     if std::env::var_os("MANA_DEBUG_RAISE").is_some() {
         let m = unsafe { std::slice::from_raw_parts(msg, len as usize) };
-        let mut r = String::new();
-        write_term(reason, &mut r);
-        eprintln!("mana: raise in {}: {}", String::from_utf8_lossy(m), r);
+        eprintln!(
+            "mana: raise in {}: {}",
+            String::from_utf8_lossy(m),
+            term_text(reason)
+        );
     }
 }
 
-/// Inline badarg raise notifier (MANA_DEBUG_BADARG).
 #[no_mangle]
 pub extern "C" fn mana_rt_note_badarg(msg: *const u8, len: u64) {
     if std::env::var_os("MANA_DEBUG_BADARG").is_some() {
@@ -251,19 +263,74 @@ pub extern "C" fn mana_rt_note_badarg(msg: *const u8, len: u64) {
     }
 }
 
-/// The program called a stubbed function for an unsupported construct.
 #[no_mangle]
 pub extern "C" fn mana_rt_unsupported(msg: *const u8, len: u64) -> ! {
-    let m = unsafe { std::slice::from_raw_parts(msg, len as usize) };
-    eprintln!(
-        "mana: reached an unsupported construct: {}",
-        String::from_utf8_lossy(m)
-    );
+    report_unsupported(unsafe { std::slice::from_raw_parts(msg, len as usize) });
     std::process::exit(1)
 }
 
-/// Sets exc and returns the sentinel. This is the raising-BIF convention:
-/// codegen treats these helpers exactly like may-raise calls.
+/// `mana_rt_unsupported` for a function whose callers check for an exception.
+#[no_mangle]
+pub extern "C" fn mana_rt_raise_unsupported(ctx: *mut ProcCtx, msg: *const u8, len: u64) -> u64 {
+    let msg = unsafe { std::slice::from_raw_parts(msg, len as usize) };
+    raise_unsupported(unsafe { &mut *ctx }, msg)
+}
+
+pub(crate) fn raise_unsupported(ctx: &mut ProcCtx, msg: &[u8]) -> u64 {
+    report_unsupported(msg);
+    let tag = Promoted::immediate(atom_intern(b"unsupported"));
+    let msg = shared_bin(ctx, msg);
+    ctx.exc_class = atom_error();
+    ctx.exc_reason = shared_tuple(ctx, &[tag, msg]).term();
+    EXC_SENTINEL
+}
+
+/// A call of a function that is not in the program.
+#[no_mangle]
+pub extern "C" fn mana_rt_raise_missing(ctx: *mut ProcCtx, msg: *const u8, len: u64) -> u64 {
+    report_unsupported(unsafe { std::slice::from_raw_parts(msg, len as usize) });
+    raise_atom(unsafe { &mut *ctx }, b"undef")
+}
+
+fn report_unsupported(msg: &[u8]) {
+    eprintln!(
+        "mana: reached an unsupported construct: {}",
+        String::from_utf8_lossy(msg)
+    );
+}
+
+/// The number of bits of a segment that a program builds, as a small integer.
+/// `source` is the binary to copy, or 0 for an integer. The check of its length
+/// is here, because the allocation of a huge size would end the program. A part of
+/// a binary must be a whole number of bytes.
+#[no_mangle]
+pub extern "C" fn mana_rt_segment_bits(
+    ctx: *mut ProcCtx,
+    size: u64,
+    unit: u64,
+    source: u64,
+) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let bits = match small_int(size) {
+        Some(size) if size < 0 => return raise_badarg(ctx),
+        Some(size) if unit > 1 && size >= 1 << 52 => None,
+        Some(size) => (size as u64).checked_mul(unit),
+        None if matches!(bignum_parts(size), Some((false, _))) => None,
+        None => return raise_badarg(ctx),
+    };
+    let Some(bits) = bits.filter(|&bits| bits < 1 << 58) else {
+        return raise_atom(ctx, b"system_limit");
+    };
+    if source != 0 && bin_parts(source).is_none_or(|(_, len)| bits.div_ceil(8) > len as u64) {
+        return raise_badarg(ctx);
+    }
+    if source != 0 && bits % 8 != 0 {
+        // TODO(bitstring)
+        return raise_unsupported(ctx, format!("a binary segment of {bits} bits").as_bytes());
+    }
+    bits << 3 | TAG_SMALL
+}
+
 pub(crate) fn raise_badarg(ctx: &mut ProcCtx) -> u64 {
     if std::env::var_os("MANA_DEBUG_BADARG").is_some() {
         eprintln!(
@@ -271,8 +338,21 @@ pub(crate) fn raise_badarg(ctx: &mut ProcCtx) -> u64 {
             std::backtrace::Backtrace::force_capture()
         );
     }
+    ctx.error_site = None;
     ctx.exc_class = atom_error();
     ctx.exc_reason = known().badarg;
+    EXC_SENTINEL
+}
+
+/// Raises an error whose reason is the atom `reason`.
+pub(crate) fn raise_atom(ctx: &mut ProcCtx, reason: &[u8]) -> u64 {
+    if reason == b"badarg" {
+        return raise_badarg(ctx);
+    }
+    // An atom does not tell this error from an earlier one with a known function.
+    ctx.error_site = None;
+    ctx.exc_class = atom_error();
+    ctx.exc_reason = atom_intern(reason);
     EXC_SENTINEL
 }
 
@@ -280,8 +360,6 @@ pub(crate) fn atom_error() -> u64 {
     known().error_a
 }
 
-/// Allocates in the nursery of this scheduler. If the nursery is full, it
-/// takes the slow path.
 pub(crate) fn alloc_nursery(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
     unsafe {
         if ctx.heap_top.add(words) <= ctx.heap_end {
@@ -294,8 +372,112 @@ pub(crate) fn alloc_nursery(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
     }
 }
 
-/// Well-known atoms by name. The generated main registers them with the
-/// rest.
+pub(crate) fn tuple_term(ctx: &mut ProcCtx, elems: &[u64]) -> u64 {
+    let mut roots = Roots::new(ctx);
+    for &e in elems {
+        roots.push(e);
+    }
+    let t = alloc_nursery(roots.ctx, 1 + elems.len());
+    unsafe {
+        *t = ((elems.len() as u64) << 8) | KIND_TUPLE;
+        for i in 0..elems.len() {
+            *t.add(1 + i) = roots.get(i);
+        }
+    }
+    t as u64
+}
+
+pub(crate) fn small_int(t: u64) -> Option<i64> {
+    (t & TAG_MASK == TAG_SMALL).then_some(t as i64 >> 3)
+}
+
+/// A growable GC root frame. A term that is pushed stays valid across
+/// allocations when it is read back with `get`.
+pub(crate) struct Roots<'a> {
+    pub(crate) ctx: &'a mut ProcCtx,
+    words: Vec<u64>,
+}
+
+impl<'a> Roots<'a> {
+    pub(crate) fn new(ctx: &'a mut ProcCtx) -> Self {
+        let mut words = Vec::with_capacity(8);
+        words.extend([ctx.roots_head, 0]);
+        let mut r = Roots { ctx, words };
+        r.install();
+        r
+    }
+
+    fn install(&mut self) {
+        self.words[1] = self.words.len() as u64 - 2;
+        self.ctx.roots_head = self.words.as_ptr() as u64;
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.words.len() - 2
+    }
+
+    pub(crate) fn push(&mut self, t: u64) -> usize {
+        self.words.push(t);
+        self.install();
+        self.len() - 1
+    }
+
+    pub(crate) fn extend(&mut self, terms: impl Iterator<Item = u64>) {
+        self.words.extend(terms);
+        self.install();
+    }
+
+    pub(crate) fn get(&self, i: usize) -> u64 {
+        self.words[2 + i]
+    }
+
+    pub(crate) fn set(&mut self, i: usize, t: u64) {
+        self.words[2 + i] = t;
+    }
+
+    pub(crate) fn truncate(&mut self, n: usize) {
+        self.words.truncate(2 + n);
+        self.install();
+    }
+
+    /// A cons cell from two rooted terms. The result is not rooted.
+    pub(crate) fn cons(&mut self, head: usize, tail: usize) -> u64 {
+        let cell = alloc_nursery(self.ctx, 2);
+        unsafe {
+            *cell = self.get(head);
+            *cell.add(1) = self.get(tail);
+        }
+        cell as u64 | TAG_CONS
+    }
+
+    /// Takes the terms from `first` on out of the frame and returns their list.
+    /// The list is not rooted.
+    pub(crate) fn list_from(&mut self, first: usize) -> u64 {
+        let list = self.push(NIL);
+        for i in (first..list).rev() {
+            let cell = self.cons(i, list);
+            self.set(list, cell);
+        }
+        let out = self.get(list);
+        self.truncate(first);
+        out
+    }
+
+    /// Replaces the rooted list `list` with `[head | list]`.
+    pub(crate) fn prepend(&mut self, list: usize, head: u64) {
+        let h = self.push(head);
+        let cell = self.cons(h, list);
+        self.truncate(h);
+        self.set(list, cell);
+    }
+}
+
+impl Drop for Roots<'_> {
+    fn drop(&mut self) {
+        self.ctx.roots_head = self.words[0];
+    }
+}
+
 pub(crate) fn atom_by_name(name: &str) -> u64 {
     let k = known();
     match name {
@@ -307,11 +489,17 @@ pub(crate) fn atom_by_name(name: &str) -> u64 {
 }
 
 // Closed-world atom table. Codegen plants one pointer per atom static in
-// the `mana_atoms` ELF section. The linker deduplicates them (linkonce_odr)
-// and provides the __start/__stop bounds. Every program registers the
+// the `mana_atoms` section. The linker deduplicates them (linkonce_odr) and
+// provides the bounds: __start/__stop on ELF, section$start/section$end on
+// Mach-O. Every program registers the
 // well-known atoms, so the section is never empty.
 extern "C" {
+    #[cfg_attr(
+        target_os = "macos",
+        link_name = "\u{1}section$start$__DATA$mana_atoms"
+    )]
     static __start_mana_atoms: u64;
+    #[cfg_attr(target_os = "macos", link_name = "\u{1}section$end$__DATA$mana_atoms")]
     static __stop_mana_atoms: u64;
 }
 
@@ -326,7 +514,6 @@ pub(crate) fn atom_table_lock() -> &'static AtomTable {
             let stop = &raw const __stop_mana_atoms;
             let n = (stop as usize - start as usize) / 8;
             for i in 0..n {
-                // Each entry is a raw pointer to an atom struct.
                 let p = *start.add(i);
                 if p != 0 {
                     let atom = p | TAG_ATOM;
@@ -338,15 +525,10 @@ pub(crate) fn atom_table_lock() -> &'static AtomTable {
     })
 }
 
-/// Looks up an existing atom by its name bytes.
 pub(crate) fn atom_lookup(bytes: &[u8]) -> Option<u64> {
     atom_table_lock().read().unwrap().get(bytes).copied()
 }
 
-/// Gets an atom, or mints it. A minted atom is an eternal {len, bytes}
-/// struct in the SAME table, so pointer identity (raw =:=) holds for the
-/// whole program. This gives BEAM parity for list_to_atom/binary_to_atom.
-/// The table can grow at runtime but never shrinks. BEAM does the same.
 pub(crate) fn atom_intern(bytes: &[u8]) -> u64 {
     if let Some(a) = atom_lookup(bytes) {
         return a;
@@ -355,11 +537,11 @@ pub(crate) fn atom_intern(bytes: &[u8]) -> u64 {
     if let Some(&a) = map.get(bytes) {
         return a;
     }
-    let words = 1 + (bytes.len() + 7) / 8;
+    let words = 1 + bytes.len().div_ceil(8);
     let p = alloc_space(words);
     unsafe {
         *p = bytes.len() as u64;
-        if bytes.len() % 8 != 0 {
+        if !bytes.len().is_multiple_of(8) {
             *p.add(words - 1) = 0;
         }
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(1) as *mut u8, bytes.len());
@@ -370,9 +552,6 @@ pub(crate) fn atom_intern(bytes: &[u8]) -> u64 {
     atom
 }
 
-/// Finds any atom compiled into the program, by name. The closed-world
-/// table is complete. A miss means that the runtime tried to mint a new
-/// atom.
 pub(crate) fn find_atom(name: &str) -> Option<u64> {
     atom_lookup(name.as_bytes())
 }

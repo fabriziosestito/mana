@@ -9,6 +9,40 @@ defmodule Conf.Maps do
   maps display fine as they are.
   """
 
+  # The values and the elements stay in slots of the frame until the last one
+  # is there.
+  defp many_allocations(u) do
+    map = %{
+      id: String.upcase(u),
+      a: %{},
+      b: %{},
+      c: [u],
+      d: {u},
+      e: [%{f: String.upcase(u)}, %{g: [u | u]}, %{h: {[u], {u, %{}}}}],
+      i: "i" <> u,
+      j: String.duplicate(u, 2),
+      k: fn -> u end,
+      l: %{},
+      m: [[u], [u, String.upcase(u)]],
+      n: %{}
+    }
+
+    dump(Map.delete(map, :k))
+    :erlang.display(map.k.())
+    dump(%{map | id: [u], a: {u}, b: String.upcase(u), c: %{}, d: [u, u], k: {}, l: {u, [u]}})
+    dump(Map.delete(%{String.upcase(u) => {u}, [u] => [u], {u} => %{}, %{} => {u, u}}, :none))
+
+    :erlang.display(
+      {String.upcase(u), [u], {u}, String.duplicate(u, 2), [u, [u], {u}], {[u], [u]}, "x" <> u,
+       [{u}, {u}, {u, [String.upcase(u)]}], String.upcase(u), {u, {u, {u, [u]}}}}
+    )
+
+    :erlang.display(
+      <<String.upcase(u)::binary, String.duplicate(u, 2)::binary, String.upcase(u)::binary,
+        String.duplicate(u, 3)::binary, String.upcase(u)::binary>>
+    )
+  end
+
   def go do
     m = %{b: 2, a: 1, c: 3}
     dump(m)
@@ -19,11 +53,15 @@ defmodule Conf.Maps do
     # Duplicate keys in a literal: the last one wins.
     :erlang.display(%{k(:a) => 1, k(:a) => 2})
 
+    many_allocations("user")
+
     # BIF pack
     :erlang.display(:maps.get(:b, m))
     :erlang.display(:maps.get(:missing, m, :fallback))
     :erlang.display(:maps.find(:a, m))
     :erlang.display(:maps.find(:nope, m))
+    :erlang.display(catch_error(fn -> :maps.find(:a, k(:not_a_map)) end))
+    :erlang.display(catch_error(fn -> map_size(k(:not_a_map)) end))
     :erlang.display(:maps.is_key(:c, m))
     :erlang.display(:maps.is_key(:z, m))
     dump(:maps.put(:d, 4, m))
@@ -87,6 +125,9 @@ defmodule Conf.Maps do
     # GC pressure: build and tear down maps across collections, then cross-check the sum.
     :erlang.display(churn(500, %{}, 0))
 
+    # The funs of merge_with and foreach get fresh argument lists.
+    :erlang.display({:bad_calls, call_funs(200, 0)})
+
     # Maps that travel through messages. The promotion path scans the map kind.
     me = self()
     :erlang.spawn(fn -> send(me, %{from: :child, data: [1, 2, 3]}) end)
@@ -94,6 +135,19 @@ defmodule Conf.Maps do
     receive do
       %{from: who, data: l} -> :erlang.display({who, :erlang.length(l)})
     end
+  end
+
+  defp call_funs(0, bad), do: bad
+
+  defp call_funs(n, bad) do
+    m1 = :maps.from_list([{1, [n]}, {2, [n, n]}, {3, {n}}])
+    m2 = :maps.from_list([{1, {n}}, {2, [n]}, {3, [n]}])
+    merged = :maps.merge_with(fn k, a, b -> {k, a, b} end, m1, m2)
+    want = %{1 => {1, [n], {n}}, 2 => {2, [n, n], [n]}, 3 => {3, {n}, [n]}}
+    :maps.foreach(fn k, v -> :erlang.put({:seen, k}, v) end, m1)
+    seen = {:erlang.get({:seen, 1}), :erlang.get({:seen, 2}), :erlang.get({:seen, 3})}
+    ok = merged == want and seen == {[n], [n, n], {n}}
+    call_funs(n - 1, if(ok, do: bad, else: bad + 1))
   end
 
   # A deterministic view of a map: sorted key/value pairs.
@@ -137,5 +191,11 @@ defmodule Conf.Maps do
     v = :maps.get(key, m2)
     m3 = if rem(n, 5) == 0, do: :maps.remove(rem(n + 3, 16), m2), else: m2
     churn(n - 1, m3, acc + :erlang.hd(v))
+  end
+
+  defp catch_error(f) do
+    f.()
+  catch
+    :error, reason -> reason
   end
 end

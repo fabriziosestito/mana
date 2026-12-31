@@ -5,9 +5,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.i64t.const_int(EXC_SENTINEL, false)
     }
 
-    /// The block where an unwinding exception goes: the innermost try
-    /// handler, or the per-function propagate block. The propagate block
-    /// unlinks the frame and returns the sentinel.
     pub(crate) fn unwind_target(&self, f: FunctionValue<'ctx>) -> CgResult<BasicBlock<'ctx>> {
         if let Some(h) = self.handlers.borrow().last() {
             return Ok(*h);
@@ -29,15 +26,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(bb)
     }
 
-    /// Store the class and the reason into the ctx and jump to the unwind
-    /// target. This leaves the builder in a fresh dead block.
     pub(crate) fn emit_raise(
         &self,
         f: FunctionValue<'ctx>,
         class: IntValue<'ctx>,
         reason: IntValue<'ctx>,
     ) -> CgResult<()> {
-        // A minimal stacktrace substitute for raises (MANA_DEBUG_RAISE).
         let site = format!("{}:{}", self.module_name, f.get_name().to_string_lossy());
         let ptr = self.static_bytes(site.as_bytes())?;
         self.builder
@@ -72,8 +66,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
-    /// After a call to a function that can raise: branch to the unwind
-    /// target if the call returned the sentinel.
     pub(crate) fn check_exc(
         &self,
         f: FunctionValue<'ctx>,
@@ -92,16 +84,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(ret)
     }
 
-    /// Bind the try-catch variables: `<Class, Reason, Stk>` (3), `<Class,
-    /// Reason>` (2) or `<Reason>` (1). The stacktrace slot carries the class
-    /// atom, so `primop raise(Stk, Reason)` re-raises with the correct class.
-    /// TODO(stacktraces): the slot does not hold a real stacktrace.
+    /// The third variable holds what `raise` needs, the class. If `handler` uses
+    /// the stacktrace, it holds the list of the class and the stacktrace.
     pub(crate) fn bind_try_evars(
         &self,
         scope: &mut Scope<'ctx>,
         evars: &[String],
         class: IntValue<'ctx>,
         reason: IntValue<'ctx>,
+        handler: &Expr,
     ) -> CgResult<()> {
         match evars.len() {
             1 => self.bind_var(scope, &evars[0], reason),
@@ -110,15 +101,23 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bind_var(scope, &evars[1], reason)
             }
             3 => {
+                let mut caught = class;
+                if builds_stacktrace(handler) {
+                    let callee = self.rt_fn("mana_rt_catch", || self.c_fn_type(0));
+                    let call = self
+                        .builder
+                        .build_call(callee, &[self.ctx_val().into()], "caught")
+                        .map_err(be)?;
+                    caught = call_result(call)?.into_int_value();
+                }
                 self.bind_var(scope, &evars[0], class)?;
                 self.bind_var(scope, &evars[1], reason)?;
-                self.bind_var(scope, &evars[2], class)
+                self.bind_var(scope, &evars[2], caught)
             }
             n => Err(format!("try with {} catch variables is not supported", n)),
         }
     }
 
-    /// If `ok` is false, branch to a fresh block that raises `error:badarg`.
     pub(crate) fn guard_badarg(&self, f: FunctionValue<'ctx>, ok: IntValue<'ctx>) -> CgResult<()> {
         let bad = self.ctx.append_basic_block(f, "badarg");
         let cont = self.ctx.append_basic_block(f, "ok");
@@ -126,9 +125,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .build_conditional_branch(ok, cont, bad)
             .map_err(be)?;
         self.builder.position_at_end(bad);
-        // A minimal stacktrace substitute: MANA_DEBUG_BADARG names the
-        // function that raises. This is a cold path. The call costs nothing
-        // unless the function raises.
         let site = format!("{}:{}", self.module_name, f.get_name().to_string_lossy());
         let ptr = self.static_bytes(site.as_bytes())?;
         self.builder
@@ -162,6 +158,36 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
+    /// The first argument of `raise` is the third variable of the handler, and that
+    /// of `raw_raise` is the class. The class is an atom, so a collection in the
+    /// reason does not move it.
+    fn raise_args(
+        &self,
+        f: FunctionValue<'ctx>,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let caught = self.compile_value(f, &args[0], scope)?;
+        let class = self.call_runtime(f, "mana_rt_caught_class", &[caught])?;
+        let reason = self.compile_value(f, &args[1], scope)?;
+        Ok((class, reason))
+    }
+
+    /// erlc turns `erlang:raise/3` in a catch clause into 'raw_raise'. As in
+    /// the BIF, a class that is not valid makes the result the atom badarg.
+    pub(crate) fn compile_raw_raise(
+        &self,
+        f: FunctionValue<'ctx>,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        let was = self.reason_alloc.replace(true);
+        let values = self.raise_args(f, args, scope);
+        self.reason_alloc.set(was);
+        let (class, reason) = values?;
+        self.call_runtime(f, "mana_rt_raise", &[class, reason, self.nil()])
+    }
+
     pub(crate) fn compile_raise(
         &self,
         f: FunctionValue<'ctx>,
@@ -169,17 +195,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<()> {
-        let was = self.eternal_alloc.replace(true);
+        let was = self.reason_alloc.replace(true);
         let result: CgResult<(IntValue<'ctx>, IntValue<'ctx>)> = (|| {
             let (class, reason) = match name {
-                // primop raise(Stk, Reason) is a re-raise. The "stacktrace" slot
-                // carries the class atom. TODO(stacktraces): the slot does not
-                // hold a real stacktrace.
-                "raise" if args.len() == 2 => {
-                    let class = self.compile_value(f, &args[0], scope)?;
-                    let reason = self.compile_value(f, &args[1], scope)?;
-                    (class, reason)
-                }
+                "raise" | "raw_raise" if args.len() >= 2 => self.raise_args(f, args, scope)?,
                 "exit" => {
                     let reason = match args.first() {
                         Some(a) => self.compile_value(f, a, scope)?,
@@ -194,9 +213,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     };
                     (self.atom_term("throw")?, reason)
                 }
-                // match_fail, error, and anything else: class error. BEAM
-                // reports function_clause as a bare atom. The args go into the
-                // stacktrace, which is not built yet.
+                // BEAM reports function_clause as a bare atom.
                 _ => {
                     let reason = match args.first() {
                         Some(Expr::Tuple(items))
@@ -216,8 +233,50 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             };
             Ok((class, reason))
         })();
-        self.eternal_alloc.set(was);
+        let caller = self.cur_fun.borrow().clone();
+        let mut letrec = self.letrec_funs.borrow().clone();
+        // The reason is in no root, so the other arguments must not collect.
+        let mut collects =
+            |arg: &Expr| raise_arg_may_gc(arg, &self.module_name, self.gc_set, &mut letrec);
+        let args = match (name, args, caller) {
+            ("error", [_, args, options @ ..], Some(caller)) if !collects(args) => {
+                let options = options.first().filter(|options| !collects(options));
+                let args = self.compile_value(f, args, scope);
+                let options = options.map(|options| self.compile_value(f, options, scope));
+                Some((args, options, caller))
+            }
+            _ => None,
+        };
+        self.reason_alloc.set(was);
         let (class, reason) = result?;
+        if let Some((args, options, caller)) = args {
+            let callee = self.rt_fn("mana_rt_note_error_args", || {
+                let mut params = vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
+                params.resize(7, BasicMetadataTypeEnum::IntType(self.i64t));
+                self.ctx.void_type().fn_type(&params, false)
+            });
+            let module = self.atom_term(&self.module_name)?;
+            let function = self.atom_term(&caller.name)?;
+            let arity = self
+                .i64t
+                .const_int(((caller.arity as u64) << 3) | TAG_SMALL, false);
+            let options = options.unwrap_or_else(|| Ok(self.nil()))?;
+            let mut argv: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+            argv.extend(
+                [reason, module, function, args?, arity, options].map(BasicMetadataValueEnum::from),
+            );
+            self.builder.build_call(callee, &argv, "").map_err(be)?;
+        }
         self.emit_raise(f, class, reason)
     }
+}
+
+/// The variable of the stacktrace can have another name at its use.
+fn builds_stacktrace(e: &Expr) -> bool {
+    if matches!(e, Expr::PrimOp { name, .. } if name == "build_stacktrace") {
+        return true;
+    }
+    let mut found = false;
+    e.for_each_child(&mut |child| found = found || builds_stacktrace(child));
+    found
 }

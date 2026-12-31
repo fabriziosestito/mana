@@ -1,212 +1,239 @@
-//! Term comparison and the list BIFs that build on it. This module holds
-//! the Erlang term order, exact equality, and the native `lists` functions
-//! that `lists.erl` declares as `nif_error` stubs. Codegen overrides the
-//! `lists.erl` definitions with these natives, so local and remote callers
-//! agree.
-
 use super::*;
 
-/// Erlang term order with numeric coercion. Numbers compare with `==`
-/// semantics. List spines compare in a loop, because a list can be
-/// arbitrarily long.
+/// `==` and `<`. An integer and a float compare by value.
 #[no_mangle]
 pub extern "C" fn mana_rt_compare(a: u64, b: u64) -> i64 {
-    if a == b {
-        return 0;
+    compare_terms(a, b, false) as i64
+}
+
+/// `erts_internal:cmp_term/2`
+#[no_mangle]
+pub extern "C" fn mana_rt_cmp_term(_ctx: *mut ProcCtx, a: u64, b: u64) -> u64 {
+    ((compare_terms(a, b, true) as i64) << 3) as u64 | TAG_SMALL
+}
+
+/// Words of two terms that a comparison still has to visit, in this order.
+struct Pending {
+    a: *const u64,
+    b: *const u64,
+    len: usize,
+    exact: bool,
+}
+
+/// The depth of a comparison is the depth of the terms, so it must not be on the
+/// stack of the process.
+struct Walk {
+    now: Pending,
+    later: smallvec::SmallVec<[Pending; 8]>,
+}
+
+impl Walk {
+    fn new(a: &u64, b: &u64, exact: bool) -> Walk {
+        Walk {
+            now: Pending {
+                a,
+                b,
+                len: 1,
+                exact,
+            },
+            later: smallvec::SmallVec::new(),
+        }
     }
-    let (ra, rb) = (type_rank(a), type_rank(b));
-    if ra != rb {
-        return if ra < rb { -1 } else { 1 };
+
+    /// The next two words that are not the same.
+    #[inline]
+    fn next(&mut self) -> Option<(u64, u64)> {
+        loop {
+            while self.now.len > 0 {
+                let now = &mut self.now;
+                let (a, b) = unsafe { (*now.a, *now.b) };
+                (now.a, now.b) = unsafe { (now.a.add(1), now.b.add(1)) };
+                now.len -= 1;
+                if a != b {
+                    return Some((a, b));
+                }
+            }
+            self.now = self.later.pop()?;
+        }
     }
-    match ra {
-        0 => {
-            if bignum_parts(a).is_some() || bignum_parts(b).is_some() {
-                // Int against int is exact. Int against float compares as
-                // f64. `num_val` knows bignums.
-                if is_int_term(a) && is_int_term(b) {
-                    return int_cmp_exact(a, b);
-                }
-                let (x, y) = (num_val(a), num_val(b));
-                return (x > y) as i64 - (x < y) as i64;
-            }
-            // Numbers. The two can be a mix of int and float.
-            if a & TAG_MASK == TAG_SMALL && b & TAG_MASK == TAG_SMALL {
-                let (x, y) = ((a as i64) >> 3, (b as i64) >> 3);
-                return (x > y) as i64 - (x < y) as i64;
-            }
-            let (x, y) = (num_val(a), num_val(b));
-            (x > y) as i64 - (x < y) as i64
+
+    /// Visits `len` words at `a` and `b` before the rest.
+    #[inline]
+    fn enter(&mut self, a: *const u64, b: *const u64, len: usize, exact: bool) {
+        let next = Pending { a, b, len, exact };
+        if self.now.len > 0 {
+            self.later.push(std::mem::replace(&mut self.now, next));
+        } else {
+            self.now = next;
         }
-        1 => {
-            // Atoms compare by their text.
-            let (x, y) = (atom_bytes(a), atom_bytes(b));
-            match x.cmp(y) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            }
-        }
-        2 | 4 => {
-            let (x, y) = (a >> 4, b >> 4);
-            (x > y) as i64 - (x < y) as i64
-        }
-        3 => {
-            // Funs have no natural order. Address order is arbitrary but
-            // consistent.
-            (a > b) as i64 - (a < b) as i64
-        }
-        6 => unsafe {
-            // Maps compare by size, then by keys pairwise, then by values
-            // pairwise.
-            let (pa, pb) = (a as *const u64, b as *const u64);
-            let (na, nb) = ((*pa >> 8) as usize, (*pb >> 8) as usize);
-            if na != nb {
-                return if na < nb { -1 } else { 1 };
-            }
-            for i in 0..na {
-                let c = mana_rt_compare(*pa.add(1 + i), *pb.add(1 + i));
-                if c != 0 {
-                    return c;
-                }
-            }
-            for i in 0..na {
-                let c = mana_rt_compare(*pa.add(1 + na + i), *pb.add(1 + na + i));
-                if c != 0 {
-                    return c;
-                }
-            }
-            0
-        },
-        5 => unsafe {
-            // Tuples compare by size first, then by elements.
-            let (pa, pb) = (a as *const u64, b as *const u64);
-            let (na, nb) = ((*pa >> 8) as usize, (*pb >> 8) as usize);
-            if na != nb {
-                return if na < nb { -1 } else { 1 };
-            }
-            for i in 0..na {
-                let c = mana_rt_compare(*pa.add(1 + i), *pb.add(1 + i));
-                if c != 0 {
-                    return c;
-                }
-            }
-            0
-        },
-        9 => {
-            // Binaries compare byte by byte. A prefix is smaller.
-            let (xa, xb) = (bin_bytes(a), bin_bytes(b));
-            match xa.cmp(xb) {
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-                std::cmp::Ordering::Greater => 1,
-            }
-        }
-        8 => unsafe {
-            // Lists compare the heads with recursion and the tails in a loop.
-            let (mut x, mut y) = (a, b);
-            loop {
-                let (px, py) = ((x & !TAG_MASK) as *const u64, (y & !TAG_MASK) as *const u64);
-                let c = mana_rt_compare(*px, *py);
-                if c != 0 {
-                    return c;
-                }
-                x = *px.add(1);
-                y = *py.add(1);
-                if x == y {
-                    return 0;
-                }
-                let (tx, ty) = (x & TAG_MASK == TAG_CONS, y & TAG_MASK == TAG_CONS);
-                match (tx, ty) {
-                    (true, true) => continue,
-                    // An improper tail or an ended tail goes to the general
-                    // compare.
-                    _ => return mana_rt_compare(x, y),
-                }
-            }
-        },
-        _ => 0,
     }
 }
 
-/// Exact equality (`=:=`). This is like compare == 0, but 1 =:= 1.0 is
-/// false.
+/// The term order. With `exact`, it is the order of map keys: an integer sorts
+/// before every float, at any depth, so `Equal` means `=:=`.
+pub(crate) fn compare_terms(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
+    let mut walk = Walk::new(&a, &b, exact);
+    while let Some((a, b)) = walk.next() {
+        let c = compare_heads(a, b, &mut walk);
+        if c.is_ne() {
+            return c;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Compares what `a` and `b` hold themselves. `walk` gets the terms in them.
+#[inline]
+fn compare_heads(a: u64, b: u64, walk: &mut Walk) -> std::cmp::Ordering {
+    use std::cmp::Ordering::Equal;
+    if (a & TAG_MASK, b & TAG_MASK) == (TAG_CONS, TAG_CONS) {
+        let (pa, pb) = ((a & !TAG_MASK) as *const u64, (b & !TAG_MASK) as *const u64);
+        walk.enter(pa, pb, 2, walk.now.exact);
+        return Equal;
+    }
+    let (ra, rb) = (type_rank(a), type_rank(b));
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    let exact = walk.now.exact;
+    let mut enter = |a: *const u64, b: *const u64, len: usize, exact: bool| {
+        walk.enter(a, b, len, exact);
+        Equal
+    };
+    let (pa, pb) = ((a & !TAG_MASK) as *const u64, (b & !TAG_MASK) as *const u64);
+    match ra {
+        0 => compare_numbers(a, b, exact),
+        1 => atom_bytes(a).cmp(atom_bytes(b)),
+        2 | 4 => (a >> 4).cmp(&(b >> 4)),
+        // The code address and the captures identify a fun. The address of the
+        // closure does not: the GC moves it.
+        3 => unsafe {
+            match (*pa & FUN_EXTERNAL != 0, *pb & FUN_EXTERNAL != 0) {
+                (true, true) => {
+                    let names = |p: *const u64| (atom_bytes(*p.add(2)), atom_bytes(*p.add(3)));
+                    names(pa).cmp(&names(pb)).then((*pa).cmp(&*pb))
+                }
+                (false, false) => (*pa.add(1), *pa)
+                    .cmp(&(*pb.add(1), *pb))
+                    .then_with(|| enter(pa.add(2), pb.add(2), fun_captures(*pa), exact)),
+                (x, y) => x.cmp(&y),
+            }
+        },
+        5 => unsafe {
+            let (na, nb) = ((*pa >> 8) as usize, (*pb >> 8) as usize);
+            na.cmp(&nb)
+                .then_with(|| enter(pa.add(1), pb.add(1), na, exact))
+        },
+        6 => unsafe {
+            let (na, nb) = ((*pa >> 8) as usize, (*pb >> 8) as usize);
+            na.cmp(&nb).then_with(|| {
+                enter(pa.add(1 + na), pb.add(1 + na), na, exact);
+                enter(pa.add(1), pb.add(1), na, true)
+            })
+        },
+        9 => unsafe { bin_bytes_unguarded(a).cmp(bin_bytes_unguarded(b)) },
+        _ => Equal,
+    }
+}
+
+fn compare_numbers(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
+    match (is_int_term(a), is_int_term(b)) {
+        (true, true) => int_cmp_exact(a, b).cmp(&0),
+        (true, false) if exact => std::cmp::Ordering::Less,
+        (false, true) if exact => std::cmp::Ordering::Greater,
+        (true, false) => compare_int_float(a, num_val(b)),
+        (false, true) => compare_int_float(b, num_val(a)).reverse(),
+        (false, false) if exact => num_val(a).total_cmp(&num_val(b)),
+        (false, false) => num_val(a)
+            .partial_cmp(&num_val(b))
+            .unwrap_or(std::cmp::Ordering::Equal),
+    }
+}
+
+/// A float at or above 2^53 is an integer, and the conversion of an integer
+/// that large to a float loses digits. So the comparison is between integers.
+fn compare_int_float(i: u64, f: f64) -> std::cmp::Ordering {
+    if f.abs() < 9007199254740992.0 {
+        return num_val(i).partial_cmp(&f).unwrap();
+    }
+    let (neg, mag) = int_mag(i).unwrap();
+    if neg != (f < 0.0) {
+        return neg.cmp(&(f < 0.0)).reverse();
+    }
+    let c = bigint::mag_cmp(&mag, &bigint::f64_to_mag(f.abs()));
+    if neg {
+        c.reverse()
+    } else {
+        c
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_eq_exact(a: u64, b: u64) -> i64 {
     if a == b {
         return 1;
     }
-    let (ta, tb) = (a & TAG_MASK, b & TAG_MASK);
-    if ta != tb {
-        return 0; // An int never equals a float. The tags differ.
+    if !may_hold_same(a, b) {
+        return 0;
     }
-    match ta {
-        TAG_SMALL | TAG_ATOM | TAG_PID => 0, // Immediates: raw inequality is final.
-        _ if a == NIL || b == NIL => 0,
-        TAG_CONS => unsafe {
-            let (mut x, mut y) = (a, b);
-            loop {
-                let (px, py) = ((x & !TAG_MASK) as *const u64, (y & !TAG_MASK) as *const u64);
-                if mana_rt_eq_exact(*px, *py) == 0 {
-                    return 0;
-                }
-                x = *px.add(1);
-                y = *py.add(1);
-                if x == y {
-                    return 1;
-                }
-                if x & TAG_MASK != TAG_CONS || y & TAG_MASK != TAG_CONS {
-                    return mana_rt_eq_exact(x, y);
-                }
+    let mut walk = Walk::new(&a, &b, true);
+    while let Some((a, b)) = walk.next() {
+        if !equal_heads(a, b, &mut walk) {
+            return 0;
+        }
+    }
+    1
+}
+
+/// False for two different words if one is an immediate or the tags differ.
+#[inline]
+fn may_hold_same(a: u64, b: u64) -> bool {
+    let tag = a & TAG_MASK;
+    tag == b & TAG_MASK && matches!(tag, TAG_CONS | TAG_BOXED)
+}
+
+/// Whether `a` and `b` hold the same themselves. `walk` gets the terms in them.
+fn equal_heads(a: u64, b: u64, walk: &mut Walk) -> bool {
+    if !may_hold_same(a, b) {
+        return false;
+    }
+    let (pa, pb) = ((a & !TAG_MASK) as *const u64, (b & !TAG_MASK) as *const u64);
+    let mut enter = |first: usize, len: usize| {
+        walk.enter(
+            unsafe { pa.add(first) },
+            unsafe { pb.add(first) },
+            len,
+            true,
+        );
+        true
+    };
+    if a & TAG_MASK == TAG_CONS {
+        return enter(0, 2);
+    }
+    unsafe {
+        let (ha, hb) = (*pa, *pb);
+        let bin_kind = |h: u64| matches!(h & 0xff, KIND_BIN | KIND_SUBBIN);
+        if bin_kind(ha) || bin_kind(hb) {
+            return bin_kind(ha)
+                && bin_kind(hb)
+                && bin_bytes_unguarded(a) == bin_bytes_unguarded(b);
+        }
+        if ha != hb {
+            return false;
+        }
+        match ha & 0xff {
+            KIND_FLOAT => *pa.add(1) == *pb.add(1),
+            KIND_TUPLE => enter(1, (ha >> 8) as usize),
+            KIND_MAP => enter(1, 2 * (ha >> 8) as usize),
+            KIND_FUN => {
+                (ha & FUN_EXTERNAL != 0 || *pa.add(1) == *pb.add(1)) && enter(2, fun_captures(ha))
             }
-        },
-        TAG_BOXED => unsafe {
-            let (pa, pb) = (a as *const u64, b as *const u64);
-            let (ha, hb) = (*pa, *pb);
-            // Check the binary kinds first. A view and a plain binary with
-            // equal bytes are =:= even though their headers differ. The
-            // header fast-reject below must not see them.
-            let bin_kind = |h: u64| matches!(h & 0xff, KIND_BIN | KIND_SUBBIN);
-            if bin_kind(ha) || bin_kind(hb) {
-                return (bin_kind(ha) && bin_kind(hb) && bin_bytes(a) == bin_bytes(b)) as i64;
-            }
-            if ha != hb {
-                return 0;
-            }
-            match ha & 0xff {
-                KIND_FLOAT => (*pa.add(1) == *pb.add(1)) as i64,
-                KIND_TUPLE => {
-                    for i in 0..(ha >> 8) as usize {
-                        if mana_rt_eq_exact(*pa.add(1 + i), *pb.add(1 + i)) == 0 {
-                            return 0;
-                        }
-                    }
-                    1
-                }
-                KIND_MAP => {
-                    for i in 0..2 * (ha >> 8) as usize {
-                        if mana_rt_eq_exact(*pa.add(1 + i), *pb.add(1 + i)) == 0 {
-                            return 0;
-                        }
-                    }
-                    1
-                }
-                KIND_BIGNUM => {
-                    // Equal headers mean the same sign and the same limb count.
-                    for i in 0..(ha >> 9) as usize {
-                        if *pa.add(1 + i) != *pb.add(1 + i) {
-                            return 0;
-                        }
-                    }
-                    1
-                }
-                _ => 0, // Funs are equal by identity only. The raw-equal case returned above.
-            }
-        },
-        _ => 0,
+            KIND_BIGNUM => (1..=(ha >> 9) as usize).all(|i| *pa.add(i) == *pb.add(i)),
+            _ => false,
+        }
     }
 }
 
-/// erlang:setelement/3. The index is 1-based.
 #[no_mangle]
 pub extern "C" fn mana_rt_setelement(ctx: *mut ProcCtx, i: u64, tup: u64, v: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -224,7 +251,6 @@ pub extern "C" fn mana_rt_setelement(ctx: *mut ProcCtx, i: u64, tup: u64, v: u64
         if idx < 1 || idx > n {
             return raise_badarg(ctx);
         }
-        // Root the inputs. The allocation can collect.
         let frame = [0u64, 2, tup, v];
         let saved = ctx.roots_head;
         let mut fr = frame;
@@ -239,7 +265,6 @@ pub extern "C" fn mana_rt_setelement(ctx: *mut ProcCtx, i: u64, tup: u64, v: u64
     }
 }
 
-/// erlang:length/1.
 #[no_mangle]
 pub extern "C" fn mana_rt_length(ctx: *mut ProcCtx, list: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -257,14 +282,12 @@ pub extern "C" fn mana_rt_length(ctx: *mut ProcCtx, list: u64) -> u64 {
     }
 }
 
-/// erlang:'++'/2. Copies the left list onto the right.
 #[no_mangle]
 pub extern "C" fn mana_rt_append(ctx: *mut ProcCtx, left: u64, right: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     if left == NIL {
         return right;
     }
-    // Count the left list. This pass also checks that it is proper.
     let mut n = 0usize;
     let mut t = left;
     while t != NIL {
@@ -274,7 +297,6 @@ pub extern "C" fn mana_rt_append(ctx: *mut ProcCtx, left: u64, right: u64) -> u6
         n += 1;
         t = unsafe { *((t & !TAG_MASK) as *const u64).add(1) };
     }
-    // Root left and right. The allocation can collect.
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, left, right];
     fr[0] = saved;
@@ -301,7 +323,6 @@ pub extern "C" fn mana_rt_append(ctx: *mut ProcCtx, left: u64, right: u64) -> u6
     block as u64 | TAG_CONS
 }
 
-/// erlang:'--'/2. The algorithm is quadratic, like BEAM on small inputs.
 #[no_mangle]
 pub extern "C" fn mana_rt_subtract(ctx: *mut ProcCtx, left: u64, right: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -325,7 +346,7 @@ pub extern "C" fn mana_rt_subtract(ctx: *mut ProcCtx, left: u64, right: u64) -> 
         }
         let p = (t & !TAG_MASK) as *const u64;
         let h = unsafe { *p };
-        if let Some(pos) = rem.iter().position(|&r| mana_rt_compare(r, h) == 0) {
+        if let Some(pos) = rem.iter().position(|&r| mana_rt_eq_exact(r, h) == 1) {
             rem.remove(pos);
         } else {
             kept.push(h);
@@ -335,10 +356,6 @@ pub extern "C" fn mana_rt_subtract(ctx: *mut ProcCtx, left: u64, right: u64) -> 
     if kept.is_empty() {
         return NIL;
     }
-    // Scratch vecs are not GC roots. `kept` holds terms that can move if the
-    // allocation collects. A temporary root frame copies `kept` before the
-    // allocation. The loop below reads the elements back from that frame,
-    // not from `kept`.
     let saved = ctx.roots_head;
     let mut fr: Vec<u64> = Vec::with_capacity(2 + kept.len());
     fr.push(saved);
@@ -361,9 +378,6 @@ pub extern "C" fn mana_rt_subtract(ctx: *mut ProcCtx, left: u64, right: u64) -> 
     block as u64 | TAG_CONS
 }
 
-// lists BIFs
-
-/// lists:reverse/2.
 #[no_mangle]
 pub extern "C" fn mana_rt_lists_reverse(ctx: *mut ProcCtx, l: u64, acc0: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -389,7 +403,6 @@ pub extern "C" fn mana_rt_lists_reverse(ctx: *mut ProcCtx, l: u64, acc0: u64) ->
     fr[3]
 }
 
-/// lists:member/2. Uses =:= comparison. Does not allocate.
 #[no_mangle]
 pub extern "C" fn mana_rt_lists_member(ctx: *mut ProcCtx, x: u64, l: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -409,9 +422,6 @@ pub extern "C" fn mana_rt_lists_member(ctx: *mut ProcCtx, x: u64, l: u64) -> u64
     known().false_a
 }
 
-/// lists:keyfind/3. Uses == comparison, like BEAM's CMP. `mode` selects the
-/// result: 0 = keyfind (tuple | false), 1 = keymember (bool),
-/// 2 = keysearch ({value, T} | false).
 #[no_mangle]
 pub extern "C" fn mana_rt_lists_keyfind(
     ctx: *mut ProcCtx,
@@ -439,9 +449,8 @@ pub extern "C" fn mana_rt_lists_keyfind(
                 let el = unsafe { *hp.add(idx as usize) };
                 if mana_rt_compare(el, key) == 0 {
                     return match mode {
-                        1 => known().true_a,
-                        2 => {
-                            // Build {value, Tuple}. `h` can be young, so root it.
+                        KEYFIND_MEMBER => known().true_a,
+                        KEYFIND_SEARCH => {
                             let saved = ctx.roots_head;
                             let mut fr = [0u64, 1, h];
                             fr[0] = saved;
@@ -463,4 +472,158 @@ pub extern "C" fn mana_rt_lists_keyfind(
         cur = unsafe { *p.add(1) };
     }
     known().false_a
+}
+
+/// A tuple of the words that `fill` writes. It gets the new elements and the
+/// roots `terms`, in their order.
+fn build_tuple(
+    ctx: &mut ProcCtx,
+    len: usize,
+    terms: &[u64],
+    fill: impl FnOnce(&mut [u64], &dyn Fn(usize) -> u64),
+) -> u64 {
+    let mut roots = Roots::new(ctx);
+    for &t in terms {
+        roots.push(t);
+    }
+    let p = alloc_nursery(roots.ctx, 1 + len);
+    let elems = unsafe {
+        *p = ((len as u64) << 8) | KIND_TUPLE;
+        std::ptr::write_bytes(p.add(1), 0, len);
+        std::slice::from_raw_parts_mut(p.add(1), len)
+    };
+    fill(elems, &|i| roots.get(i));
+    p as u64
+}
+
+/// The most elements that BEAM allows.
+const MAX_TUPLE: i64 = (1 << 24) - 1;
+
+fn tuple_index(t: u64, max: usize) -> Option<usize> {
+    small_int(t)
+        .and_then(|i| usize::try_from(i).ok())
+        .filter(|&i| (1..=max).contains(&i))
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_insert_element(ctx: *mut ProcCtx, index: u64, tuple: u64, v: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(n) = tuple_elems(tuple).map(<[u64]>::len) else {
+        return raise_badarg(ctx);
+    };
+    let Some(at) = tuple_index(index, n + 1).map(|i| i - 1) else {
+        return raise_badarg(ctx);
+    };
+    build_tuple(ctx, n + 1, &[tuple, v], |out, root| {
+        let old = tuple_elems(root(0)).unwrap();
+        out[..at].copy_from_slice(&old[..at]);
+        out[at] = root(1);
+        out[at + 1..].copy_from_slice(&old[at..]);
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_append_element(ctx: *mut ProcCtx, tuple: u64, v: u64) -> u64 {
+    match tuple_elems(tuple) {
+        Some(elems) => {
+            let index = ((elems.len() as u64 + 1) << 3) | TAG_SMALL;
+            mana_rt_insert_element(ctx, index, tuple, v)
+        }
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_delete_element(ctx: *mut ProcCtx, index: u64, tuple: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let Some(n) = tuple_elems(tuple).map(<[u64]>::len) else {
+        return raise_badarg(ctx);
+    };
+    let Some(at) = tuple_index(index, n).map(|i| i - 1) else {
+        return raise_badarg(ctx);
+    };
+    build_tuple(ctx, n - 1, &[tuple], |out, root| {
+        let old = tuple_elems(root(0)).unwrap();
+        out[..at].copy_from_slice(&old[..at]);
+        out[at..].copy_from_slice(&old[at + 1..]);
+    })
+}
+
+/// `init` is a list of `{Position, Value}`.
+#[no_mangle]
+pub extern "C" fn mana_rt_make_tuple(ctx: *mut ProcCtx, arity: u64, v: u64, init: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let arity = small_int(arity).filter(|n| (0..=MAX_TUPLE).contains(n));
+    let (Some(n), Some(init)) = (arity, list_elems(init)) else {
+        return raise_badarg(ctx);
+    };
+    let n = n as usize;
+    let valid = init
+        .iter()
+        .all(|&t| matches!(tuple_elems(t), Some(&[at, _]) if tuple_index(at, n).is_some()));
+    if !valid {
+        return raise_badarg(ctx);
+    }
+    let terms: Vec<u64> = std::iter::once(v).chain(init).collect();
+    build_tuple(ctx, n, &terms, |out, root| {
+        out.fill(root(0));
+        for i in 1..terms.len() {
+            if let Some(&[at, v]) = tuple_elems(root(i)) {
+                out[(at >> 3) as usize - 1] = v;
+            }
+        }
+    })
+}
+
+/// `erlang:is_record/2`
+#[no_mangle]
+pub extern "C" fn mana_rt_is_record2(ctx: *mut ProcCtx, t: u64, tag: u64) -> u64 {
+    if tag & TAG_MASK != TAG_ATOM {
+        return raise_badarg(unsafe { &mut *ctx });
+    }
+    let k = known();
+    match tuple_elems(t) {
+        Some([first, ..]) if *first == tag => k.true_a,
+        _ => k.false_a,
+    }
+}
+
+/// `erlang:size/1` of a tuple or a binary.
+#[no_mangle]
+pub extern "C" fn mana_rt_size(ctx: *mut ProcCtx, t: u64) -> u64 {
+    match tuple_elems(t)
+        .map(<[u64]>::len)
+        .or(bin_parts(t).map(|p| p.1))
+    {
+        Some(n) => ((n as u64) << 3) | TAG_SMALL,
+        None => raise_badarg(unsafe { &mut *ctx }),
+    }
+}
+
+/// `erts_debug:same/2`
+#[no_mangle]
+pub extern "C" fn mana_rt_same(_: *mut ProcCtx, a: u64, b: u64) -> u64 {
+    bool_term(a == b)
+}
+
+/// `erts_debug:flat_size/1`: the words on the heap without sharing.
+#[no_mangle]
+pub extern "C" fn mana_rt_flat_size(_: *mut ProcCtx, t: u64) -> u64 {
+    let mut words = 0;
+    let mut todo = vec![t];
+    while let Some(t) = todo.pop() {
+        if is_immediate(t) {
+            continue;
+        }
+        if t & TAG_MASK == TAG_CONS {
+            let p = (t & !TAG_MASK) as *const u64;
+            words += 2;
+            todo.extend(unsafe { [*p, *p.add(1)] });
+            continue;
+        }
+        let p = t as *mut u64;
+        words += 1 + payload_words(unsafe { *p });
+        unsafe { scan_fields(p, false, &mut |slot| todo.push(*slot)) };
+    }
+    ((words as u64) << 3) | TAG_SMALL
 }

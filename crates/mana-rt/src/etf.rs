@@ -1,24 +1,100 @@
-//! The External Term Format for term_to_binary/binary_to_term.
-//!
-//! This module covers the data subset: smalls, atoms, nil, lists, tuples,
-//! maps, floats, and binaries. Byte lists encode as STRING_EXT, as on the
-//! BEAM. Pids, refs, and funs raise badarg (TODO(etf)). This encoder is
-//! also the planned wire format for mana_dist.
+//! The external term format. A pid is valid only in the program that encoded it.
+//! A reference of another program keeps its identity. A fun with an environment
+//! has no encoding: the program cannot find its code by name.
+
+use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use super::*;
 
-pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
+// Names from the "External Term Format" chapter of the ERTS manual.
+const VERSION_MAGIC: u8 = 131;
+const NEW_FLOAT_EXT: u8 = 70;
+const NEW_PID_EXT: u8 = 88;
+const NEWER_REFERENCE_EXT: u8 = 90;
+const SMALL_INTEGER_EXT: u8 = 97;
+const INTEGER_EXT: u8 = 98;
+const ATOM_EXT: u8 = 100;
+const SMALL_TUPLE_EXT: u8 = 104;
+const LARGE_TUPLE_EXT: u8 = 105;
+const NIL_EXT: u8 = 106;
+const STRING_EXT: u8 = 107;
+const LIST_EXT: u8 = 108;
+const BINARY_EXT: u8 = 109;
+const SMALL_BIG_EXT: u8 = 110;
+const LARGE_BIG_EXT: u8 = 111;
+const EXPORT_EXT: u8 = 113;
+const SMALL_ATOM_EXT: u8 = 115;
+const MAP_EXT: u8 = 116;
+const ATOM_UTF8_EXT: u8 = 118;
+const SMALL_ATOM_UTF8_EXT: u8 = 119;
+
+/// The creation of a node without distribution.
+const CREATION: u32 = 0;
+
+/// The terms that the encoder still has to write.
+enum Rest {
+    Term(u64),
+    /// The rest of a list. The tail that ends it is a term.
+    List(u64),
+    Words(*const u64, usize),
+    /// The words of the keys, the number of pairs, and the next pair.
+    Pairs(*const u64, usize, usize),
+}
+
+fn encode_atom(t: u64, out: &mut Vec<u8>) {
+    let b = atom_bytes(t);
+    if b.len() <= 255 {
+        out.push(SMALL_ATOM_UTF8_EXT);
+        out.push(b.len() as u8);
+    } else {
+        out.push(ATOM_UTF8_EXT);
+        out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(b);
+}
+
+/// The error is the local fun that has no encoding.
+pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(), u64> {
+    let mut rest = vec![Rest::Term(t)];
+    while let Some(next) = rest.pop() {
+        let t = match next {
+            Rest::Term(t) => t,
+            Rest::List(cell) if cell & TAG_MASK == TAG_CONS => {
+                let p = (cell & !TAG_MASK) as *const u64;
+                rest.push(Rest::List(unsafe { *p.add(1) }));
+                unsafe { *p }
+            }
+            Rest::List(tail) => tail,
+            Rest::Words(_, 0) => continue,
+            Rest::Words(p, n) => {
+                rest.push(Rest::Words(unsafe { p.add(1) }, n - 1));
+                unsafe { *p }
+            }
+            Rest::Pairs(_, n, i) if i == n => continue,
+            Rest::Pairs(p, n, i) => {
+                rest.push(Rest::Pairs(p, n, i + 1));
+                rest.push(Rest::Term(unsafe { *p.add(n + i) }));
+                unsafe { *p.add(i) }
+            }
+        };
+        encode_one(ctx, t, out, &mut rest)?;
+    }
+    Ok(())
+}
+
+/// Writes `t` without the terms in it, which go to `rest`.
+fn encode_one(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>, rest: &mut Vec<Rest>) -> Result<(), u64> {
     match t & TAG_MASK {
         TAG_SMALL => {
             let v = t as i64 >> 3;
             if (0..=255).contains(&v) {
-                out.push(97);
+                out.push(SMALL_INTEGER_EXT);
                 out.push(v as u8);
             } else if (i32::MIN as i64..=i32::MAX as i64).contains(&v) {
-                out.push(98);
+                out.push(INTEGER_EXT);
                 out.extend_from_slice(&(v as i32).to_be_bytes());
             } else {
-                // SMALL_BIG_EXT for the 61-bit smalls outside the i32 range
                 let (sign, mag) = if v < 0 {
                     (1u8, (-(v as i128)) as u64)
                 } else {
@@ -26,24 +102,14 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                 };
                 let bytes = mag.to_le_bytes();
                 let n = bytes.iter().rposition(|&b| b != 0).map_or(1, |i| i + 1);
-                out.push(110);
+                out.push(SMALL_BIG_EXT);
                 out.push(n as u8);
                 out.push(sign);
                 out.extend_from_slice(&bytes[..n]);
             }
         }
-        TAG_ATOM => {
-            let b = atom_bytes(t);
-            if b.len() <= 255 {
-                out.push(119); // SMALL_ATOM_UTF8_EXT
-                out.push(b.len() as u8);
-            } else {
-                out.push(118);
-                out.extend_from_slice(&(b.len() as u16).to_be_bytes());
-            }
-            out.extend_from_slice(b);
-        }
-        _ if t == NIL => out.push(106),
+        TAG_ATOM => encode_atom(t, out),
+        _ if t == NIL => out.push(NIL_EXT),
         TAG_CONS => {
             // A proper byte list of length ≤ 65535 encodes as STRING_EXT, as on
             // the BEAM.
@@ -63,20 +129,14 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                 cur = unsafe { *p.add(1) };
             }
             if is_string && cur == NIL && len <= 65535 {
-                out.push(107);
+                out.push(STRING_EXT);
                 out.extend_from_slice(&(len as u16).to_be_bytes());
                 out.extend_from_slice(&bytes);
                 return Ok(());
             }
-            out.push(108); // LIST_EXT
+            out.push(LIST_EXT);
             out.extend_from_slice(&(len as u32).to_be_bytes());
-            let mut cur = t;
-            while cur & TAG_MASK == TAG_CONS {
-                let p = (cur & !TAG_MASK) as *const u64;
-                etf_encode(unsafe { *p }, out)?;
-                cur = unsafe { *p.add(1) };
-            }
-            etf_encode(cur, out)?; // the tail (NIL for a proper list)
+            rest.push(Rest::List(t));
         }
         TAG_BOXED if t != 0 => unsafe {
             let p = t as *const u64;
@@ -84,27 +144,22 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                 KIND_TUPLE => {
                     let n = (*p >> 8) as usize;
                     if n <= 255 {
-                        out.push(104);
+                        out.push(SMALL_TUPLE_EXT);
                         out.push(n as u8);
                     } else {
-                        out.push(105);
+                        out.push(LARGE_TUPLE_EXT);
                         out.extend_from_slice(&(n as u32).to_be_bytes());
                     }
-                    for i in 1..=n {
-                        etf_encode(*p.add(i), out)?;
-                    }
+                    rest.push(Rest::Words(p.add(1), n));
                 }
                 KIND_MAP => {
                     let n = (*p >> 8) as usize;
-                    out.push(116);
+                    out.push(MAP_EXT);
                     out.extend_from_slice(&(n as u32).to_be_bytes());
-                    for i in 0..n {
-                        etf_encode(*p.add(1 + i), out)?;
-                        etf_encode(*p.add(1 + n + i), out)?;
-                    }
+                    rest.push(Rest::Pairs(p.add(1), n, 0));
                 }
                 KIND_FLOAT => {
-                    out.push(70);
+                    out.push(NEW_FLOAT_EXT);
                     let bits = *p.add(1);
                     out.extend_from_slice(&bits.to_be_bytes());
                 }
@@ -112,25 +167,50 @@ pub(crate) fn etf_encode(t: u64, out: &mut Vec<u8>) -> Result<(), ()> {
                     let (neg, mag) = bignum_parts(t).unwrap();
                     let bytes = bigint::mag_to_bytes_le(mag);
                     if bytes.len() <= 255 {
-                        out.push(110); // SMALL_BIG_EXT
+                        out.push(SMALL_BIG_EXT);
                         out.push(bytes.len() as u8);
                     } else {
-                        out.push(111); // LARGE_BIG_EXT
+                        out.push(LARGE_BIG_EXT);
                         out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                     }
                     out.push(neg as u8);
                     out.extend_from_slice(&bytes);
                 }
                 KIND_BIN | KIND_SUBBIN => {
-                    let bytes = bin_bytes(t);
-                    out.push(109);
+                    let bytes = bin_bytes(ctx, t);
+                    out.push(BINARY_EXT);
                     out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
                     out.extend_from_slice(bytes);
                 }
-                _ => return Err(()),
+                KIND_FUN => {
+                    let (module, name) = external_fun(t).ok_or(t)?;
+                    out.push(EXPORT_EXT);
+                    encode_atom(module, out);
+                    encode_atom(name, out);
+                    out.push(SMALL_INTEGER_EXT);
+                    out.push((*p >> 8) as u8);
+                }
+                kind => unreachable!("heap object of kind {kind}"),
             }
         },
-        _ => return Err(()), // TODO(etf): pids and refs
+        _ => {
+            let (id, high) = ((t >> 4) as u32, (t >> 36) as u32);
+            if t & 0xF == PID_TAG4 {
+                out.push(NEW_PID_EXT);
+                encode_atom(node_name(), out);
+                for word in [id, high, CREATION] {
+                    out.extend_from_slice(&word.to_be_bytes());
+                }
+            } else {
+                let (creation, words) = reference_words(t);
+                out.push(NEWER_REFERENCE_EXT);
+                out.extend_from_slice(&(words.len() as u16).to_be_bytes());
+                encode_atom(node_name(), out);
+                for word in [creation].iter().chain(&words) {
+                    out.extend_from_slice(&word.to_be_bytes());
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -160,24 +240,120 @@ impl<'a> EtfDec<'a> {
     }
 }
 
-/// Decodes one term. With `safe`, an atom that is not already interned is
-/// an error.
-///
-/// Allocation is bottom-up in the nursery. This function decodes the
-/// children of a container first. Then it allocates the parent and stores
-/// each child result into the parent allocation. The children must stay
-/// rooted across the parent allocation. A per-call root frame holds the
-/// child list.
+/// A term whose items are not complete. They are the last terms of the roots.
+struct Open {
+    kind: u8,
+    first: usize,
+    items: usize,
+}
+
+impl Open {
+    /// `None` for a term without other terms in it. An empty list has a tail.
+    fn read(d: &mut EtfDec, first: usize) -> Result<Option<Open>, ()> {
+        let kind = d.u8()?;
+        let items = match kind {
+            LIST_EXT => d.u32()? as usize + 1,
+            SMALL_TUPLE_EXT => d.u8()? as usize,
+            LARGE_TUPLE_EXT => d.u32()? as usize,
+            MAP_EXT => d.u32()? as usize * 2,
+            _ => {
+                d.pos -= 1;
+                return Ok(None);
+            }
+        };
+        Ok(Some(Open { kind, first, items }))
+    }
+
+    /// Takes the items out of the roots.
+    fn close(&self, roots: &mut Roots) -> u64 {
+        let (first, n) = (self.first, self.items);
+        if self.kind == LIST_EXT {
+            let list = first + n - 1;
+            for i in (first..list).rev() {
+                let cell = roots.cons(i, list);
+                roots.set(list, cell);
+            }
+            let out = roots.get(list);
+            roots.truncate(first);
+            return out;
+        }
+        let p = alloc_nursery(roots.ctx, 1 + n);
+        let is_map = self.kind == MAP_EXT;
+        unsafe {
+            if is_map {
+                let pairs = n / 2;
+                *p = ((pairs as u64) << 8) | KIND_MAP;
+                for i in 0..pairs {
+                    *p.add(1 + i) = roots.get(first + 2 * i);
+                    *p.add(1 + pairs + i) = roots.get(first + 2 * i + 1);
+                }
+            } else {
+                *p = ((n as u64) << 8) | KIND_TUPLE;
+                for i in 0..n {
+                    *p.add(1 + i) = roots.get(first + i);
+                }
+            }
+        }
+        roots.truncate(first);
+        if is_map {
+            mana_rt_map_norm(p as u64)
+        } else {
+            p as u64
+        }
+    }
+}
+
+/// The input decides how deep the term is, so the stack of the process must not.
 pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()> {
+    let mut roots = Roots::new(ctx);
+    let mut open: Vec<Open> = Vec::new();
+    loop {
+        match Open::read(d, roots.len())? {
+            Some(term) => open.push(term),
+            None => {
+                let term = decode_flat(roots.ctx, d, safe)?;
+                roots.push(term);
+            }
+        }
+        while let Some(last) = open.pop_if(|o| roots.len() == o.first + o.items) {
+            let term = last.close(&mut roots);
+            roots.push(term);
+        }
+        if open.is_empty() {
+            return Ok(roots.get(0));
+        }
+    }
+}
+
+fn decode_atom(d: &mut EtfDec, tag: u8, safe: bool) -> Result<u64, ()> {
+    let n = match tag {
+        SMALL_ATOM_UTF8_EXT | SMALL_ATOM_EXT => d.u8()? as usize,
+        ATOM_UTF8_EXT | ATOM_EXT => d.u16()? as usize,
+        _ => return Err(()),
+    };
+    let name = d.take(n)?;
+    let name: String = if matches!(tag, ATOM_UTF8_EXT | SMALL_ATOM_UTF8_EXT) {
+        std::str::from_utf8(name).map_err(|_| ())?.to_owned()
+    } else {
+        name.iter().map(|&b| b as char).collect()
+    };
+    if name.chars().count() > ATOM_MAX_CHARS || safe && !atom_exists(name.as_bytes()) {
+        return Err(());
+    }
+    Ok(atom_intern(name.as_bytes()))
+}
+
+/// A term without other terms in it.
+fn decode_flat(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()> {
     let tag = d.u8()?;
     match tag {
-        97 => Ok(((d.u8()? as i64) << 3) as u64 | TAG_SMALL),
-        98 => {
+        SMALL_INTEGER_EXT => Ok(((d.u8()? as i64) << 3) as u64 | TAG_SMALL),
+        INTEGER_EXT => {
             let v = i32::from_be_bytes(d.take(4)?.try_into().unwrap()) as i64;
             Ok(((v << 3) as u64) | TAG_SMALL)
         }
-        110 | 111 => {
-            let n = if tag == 110 {
+        SMALL_BIG_EXT | LARGE_BIG_EXT => {
+            let n = if tag == SMALL_BIG_EXT {
                 d.u8()? as usize
             } else {
                 u32::from_be_bytes(d.take(4)?.try_into().unwrap()) as usize
@@ -185,153 +361,177 @@ pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Resul
             let sign = d.u8()?;
             let mag_bytes = d.take(n)?.to_vec();
             let mag = bigint::mag_from_bytes_le(&mag_bytes);
-            Ok(make_int_mag(ctx, sign == 1 && !mag.is_empty(), &mag))
+            Ok(make_int_mag(ctx, sign != 0 && !mag.is_empty(), &mag))
         }
-        118 | 119 | 100 | 115 => {
-            let n = if tag == 119 || tag == 115 {
-                d.u8()? as usize
-            } else {
-                d.u16()? as usize
-            };
-            let name = d.take(n)?;
-            if safe && !atom_exists(name) {
-                return Err(());
-            }
-            Ok(atom_intern(name))
+        ATOM_UTF8_EXT | SMALL_ATOM_UTF8_EXT | ATOM_EXT | SMALL_ATOM_EXT => {
+            decode_atom(d, tag, safe)
         }
-        106 => Ok(NIL),
-        107 => {
+        NIL_EXT => Ok(NIL),
+        STRING_EXT => {
             let n = d.u16()? as usize;
             let bytes = d.take(n)?.to_vec();
             Ok(bytes_to_byte_list(ctx, &bytes))
         }
-        108 => {
-            let n = d.u32()? as usize;
-            // The per-call root frame [prev, len, children...] lives in a Vec
-            // with its full capacity reserved up front. The buffer must never
-            // move.
-            let saved = ctx.roots_head;
-            let mut fr: Vec<u64> = Vec::with_capacity(3 + n);
-            fr.push(saved);
-            fr.push(0);
-            ctx.roots_head = fr.as_ptr() as u64;
-            for _ in 0..n {
-                let item = match etf_decode(ctx, d, safe) {
-                    Ok(v) => v,
-                    Err(()) => {
-                        ctx.roots_head = saved;
-                        return Err(());
-                    }
-                };
-                fr.push(item);
-                fr[1] += 1;
-            }
-            let tail = match etf_decode(ctx, d, safe) {
-                Ok(v) => v,
-                Err(()) => {
-                    ctx.roots_head = saved;
-                    return Err(());
-                }
-            };
-            fr.push(tail);
-            fr[1] += 1;
-            let mut list = fr[2 + n];
-            for i in (0..n).rev() {
-                let cell = alloc_nursery(ctx, 2);
-                unsafe {
-                    *cell = fr[2 + i];
-                    *cell.add(1) = list;
-                }
-                list = cell as u64 | TAG_CONS;
-                fr[2 + n] = list; // keep the partial list rooted
-            }
-            ctx.roots_head = saved;
-            Ok(list)
-        }
-        104 | 105 => {
-            let n = if tag == 104 {
-                d.u8()? as usize
-            } else {
-                d.u32()? as usize
-            };
-            let saved = ctx.roots_head;
-            let mut fr: Vec<u64> = Vec::with_capacity(2 + n);
-            fr.push(saved);
-            fr.push(0);
-            ctx.roots_head = fr.as_ptr() as u64;
-            for _ in 0..n {
-                let item = match etf_decode(ctx, d, safe) {
-                    Ok(v) => v,
-                    Err(()) => {
-                        ctx.roots_head = saved;
-                        return Err(());
-                    }
-                };
-                fr.push(item);
-                fr[1] += 1;
-            }
-            let t = alloc_nursery(ctx, 1 + n);
-            unsafe {
-                *t = ((n as u64) << 8) | KIND_TUPLE;
-                for i in 0..n {
-                    *t.add(1 + i) = fr[2 + i];
-                }
-            }
-            ctx.roots_head = saved;
-            Ok(t as u64)
-        }
-        116 => {
-            let n = d.u32()? as usize;
-            let saved = ctx.roots_head;
-            let mut fr: Vec<u64> = Vec::with_capacity(2 + 2 * n);
-            fr.push(saved);
-            fr.push(0);
-            ctx.roots_head = fr.as_ptr() as u64;
-            for _ in 0..(2 * n) {
-                let item = match etf_decode(ctx, d, safe) {
-                    Ok(v) => v,
-                    Err(()) => {
-                        ctx.roots_head = saved;
-                        return Err(());
-                    }
-                };
-                fr.push(item);
-                fr[1] += 1;
-            }
-            let m = alloc_nursery(ctx, 1 + 2 * n);
-            unsafe {
-                *m = ((n as u64) << 8) | KIND_MAP;
-                for i in 0..n {
-                    *m.add(1 + i) = fr[2 + 2 * i];
-                    *m.add(1 + n + i) = fr[2 + 2 * i + 1];
-                }
-            }
-            ctx.roots_head = saved;
-            Ok(mana_rt_map_norm(m as u64))
-        }
-        70 => {
+        NEW_FLOAT_EXT => {
             let bits = u64::from_be_bytes(d.take(8)?.try_into().unwrap());
             let f = f64::from_bits(bits);
-            let ctxp = ctx as *mut ProcCtx;
-            Ok(box_float(unsafe { &mut *ctxp }, f))
+            if !f.is_finite() {
+                return Err(());
+            }
+            Ok(box_float(ctx, f))
         }
-        109 => {
+        BINARY_EXT => {
             let n = d.u32()? as usize;
             let bytes = d.take(n)?.to_vec();
             Ok(bytes_to_new_bin(ctx, &bytes))
+        }
+        NEW_PID_EXT => {
+            local_node(d)?;
+            let (id, high) = (d.u32()?, d.u32()?);
+            if d.u32()? != CREATION || high >> 28 != 0 {
+                return Err(());
+            }
+            Ok(((high as u64) << 36) | ((id as u64) << 4) | PID_TAG4)
+        }
+        NEWER_REFERENCE_EXT => {
+            let words = d.u16()? as usize;
+            local_node(d)?;
+            let creation = d.u32()?;
+            if !(1..=5).contains(&words) {
+                return Err(());
+            }
+            let words = (0..words).map(|_| d.u32()).collect::<Result<_, _>>()?;
+            reference(creation, words)
+        }
+        EXPORT_EXT => {
+            let mut atom = || {
+                let tag = d.u8()?;
+                decode_atom(d, tag, safe)
+            };
+            let (module, name) = (atom()?, atom()?);
+            let arity = match d.u8()? {
+                SMALL_INTEGER_EXT => d.u8()? as u32,
+                INTEGER_EXT => d.u32()?,
+                _ => return Err(()),
+            };
+            let arity = ((arity as u64) << 3) | TAG_SMALL;
+            if arity >> 3 > MAX_ARITY as u64
+                || safe && !exports().contains_key(&(module, name, arity >> 3))
+            {
+                return Err(());
+            }
+            Ok(mana_rt_make_fun(ctx, module, name, arity))
         }
         _ => Err(()),
     }
 }
 
+/// There is no distribution, so a pid of another node has no meaning here.
+fn local_node(d: &mut EtfDec) -> Result<(), ()> {
+    let tag = d.u8()?;
+    if decode_atom(d, tag, false)? == node_name() {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+/// BEAM rejects a reference with more bits than this in the first word.
+const FIRST_WORD_BITS: u32 = 18;
+
+/// A reference with this bit is one that this program cannot hold in a word. The
+/// rest is its place in `FOREIGN_REFS`.
+const FOREIGN_REF: u64 = 1 << 62;
+
+type Reference = (u32, Vec<u32>);
+
+/// Like an atom, an entry stays for the life of the program.
+static FOREIGN_REFS: LazyLock<Mutex<(Vec<Reference>, HashMap<Reference, usize>)>> =
+    LazyLock::new(Default::default);
+
+/// The creation and the words of a reference in the external format.
+pub(crate) fn reference_words(t: u64) -> Reference {
+    let id = t >> 4;
+    if t & FOREIGN_REF != 0 && t & ARRAY_REF == 0 {
+        return FOREIGN_REFS.lock().0[(id & u32::MAX as u64) as usize].clone();
+    }
+    let first = id as u32 & ((1 << FIRST_WORD_BITS) - 1);
+    let rest = id >> FIRST_WORD_BITS;
+    let run = if t & ARRAY_REF != 0 { *RUN } else { 0 };
+    let third = (rest >> 32) as u32 | (run << THIRD_WORD_BITS);
+    (CREATION, vec![first, rest as u32, third])
+}
+
+/// The bits of the third word that a reference of this program uses.
+const THIRD_WORD_BITS: u32 = 60 - 32 - FIRST_WORD_BITS;
+
+/// The rest of the third word of an array of atomics. The arrays have the same
+/// numbers in each run, and a reference from an earlier run must not name one.
+static RUN: LazyLock<u32> = LazyLock::new(|| {
+    let mut bytes = [0; 4];
+    getrandom::getrandom(&mut bytes).expect("the system has random bytes");
+    (u32::from_ne_bytes(bytes) >> THIRD_WORD_BITS).max(1)
+});
+
+fn reference(creation: u32, words: Vec<u32>) -> Result<u64, ()> {
+    if words[0] >> FIRST_WORD_BITS != 0 {
+        return Err(());
+    }
+    if let (CREATION, &[first, second, third]) = (creation, &words[..]) {
+        let run = third >> THIRD_WORD_BITS;
+        let third = third & ((1 << THIRD_WORD_BITS) - 1);
+        let rest = ((third as u64) << 32) | second as u64;
+        let t = (rest << (FIRST_WORD_BITS + 4)) | ((first as u64) << 4) | REF_TAG4;
+        let ours = match t & ARRAY_REF {
+            0 => run == 0 && t & FOREIGN_REF == 0,
+            _ => run == *RUN,
+        };
+        if ours {
+            return Ok(t);
+        }
+    }
+    let mut refs = FOREIGN_REFS.lock();
+    let (list, places) = &mut *refs;
+    let key = (creation, words);
+    let place = *places.entry(key).or_insert_with_key(|key| {
+        list.push(key.clone());
+        list.len() - 1
+    });
+    let place = u32::try_from(place).map_err(|_| ())?;
+    Ok(FOREIGN_REF | ((place as u64) << 4) | REF_TAG4)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_term_to_binary(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let mut out = vec![131u8];
-    if etf_encode(t, &mut out).is_err() {
-        return raise_badarg(ctx);
+    let mut out = vec![VERSION_MAGIC];
+    if let Err(fun) = etf_encode(ctx, t, &mut out) {
+        return raise_pair(ctx, atom_intern(b"unsupported_local_fun"), fun);
     }
     bytes_to_new_bin(ctx, &out)
+}
+
+/// BEAM puts each large binary in an element of its own.
+#[no_mangle]
+pub extern "C" fn mana_rt_term_to_iovec(ctx: *mut ProcCtx, t: u64) -> u64 {
+    let bin = mana_rt_term_to_binary(ctx, t, NIL);
+    if bin == EXC_SENTINEL {
+        return bin;
+    }
+    let mut roots = Roots::new(unsafe { &mut *ctx });
+    let list = roots.push(NIL);
+    roots.prepend(list, bin);
+    roots.get(list)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_external_size(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut out = vec![VERSION_MAGIC];
+    if etf_encode(ctx, t, &mut out).is_err() {
+        return raise_badarg(ctx);
+    }
+    ((out.len() as u64) << 3) | TAG_SMALL
 }
 
 #[no_mangle]
@@ -356,7 +556,7 @@ pub extern "C" fn mana_rt_binary_to_term(ctx: *mut ProcCtx, bin: u64, opts: u64)
         }
         cur = unsafe { *p.add(1) };
     }
-    if bytes.first() != Some(&131) {
+    if bytes.first() != Some(&VERSION_MAGIC) {
         return raise_badarg(ctx);
     }
     let mut d = EtfDec {

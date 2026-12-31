@@ -1,42 +1,6 @@
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// The io_lib cut. The format engine runs in the runtime and returns
-    /// charlists.
-    pub(crate) fn compile_io_lib_bif(
-        &self,
-        f: FunctionValue<'ctx>,
-        name: &str,
-        args: &[Expr],
-        scope: &mut Scope<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let call = match (name, argv.len()) {
-            ("format", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_io_lib_format"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ilf",
-                )
-                .map_err(be)?,
-            ("write", 1) | ("write", 2) => self
-                .builder
-                .build_call(
-                    self.rt_pt_i64("mana_rt_io_lib_write"),
-                    &[self.ctx_val().into(), argv[0].into()],
-                    "ilw",
-                )
-                .map_err(be)?,
-            _ => return Err(format!("unsupported BIF io_lib:{}/{}", name, argv.len())),
-        };
-        let v = call_result(call)?.into_int_value();
-        self.check_exc(f, v)
-    }
-
-    /// The re cut runs on the Rust regex crate. version() returns "mana".
-    /// With that version, Elixir's Regex recompiles each regex from source.
-    /// It does not trust the PCRE blobs that sigils bake in.
     pub(crate) fn compile_re_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -102,6 +66,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     "rec",
                 )
                 .map_err(be)?,
+            ("import", 1) => self
+                .builder
+                .build_call(
+                    self.rt_pt_i64("mana_rt_re_import"),
+                    &[self.ctx_val().into(), argv[0].into()],
+                    "reimp",
+                )
+                .map_err(be)?,
             ("inspect", 2) => self
                 .builder
                 .build_call(
@@ -116,8 +88,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The math cut. The f64 operations run in the runtime. box_float is
-    /// never a GC point.
     pub(crate) fn compile_math_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -142,11 +112,20 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("atan2", 2) => M_ATAN2,
             ("fmod", 2) => M_FMOD,
             ("pi", 0) => M_PI,
+            ("tau", 0) => M_TAU,
             ("floor", 1) => M_FLOOR,
             ("ceil", 1) => M_CEIL,
+            ("sinh", 1) => M_SINH,
+            ("cosh", 1) => M_COSH,
+            ("tanh", 1) => M_TANH,
+            ("asinh", 1) => M_ASINH,
+            ("acosh", 1) => M_ACOSH,
+            ("atanh", 1) => M_ATANH,
+            ("erf", 1) => M_ERF,
+            ("erfc", 1) => M_ERFC,
             _ => return Err(format!("unsupported BIF math:{}/{}", name, argv.len())),
         };
-        let dummy = self.i64t.const_int(1, false); // the small integer 0
+        let dummy = self.i64t.const_int(1, false);
         let a = argv.first().copied().unwrap_or(dummy);
         let b = argv.get(1).copied().unwrap_or(dummy);
         let callee = self.rt_fn("mana_rt_math", || {
@@ -177,10 +156,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The zlib cut: streaming compression over miniz_oxide. A handled name
-    /// returns Some(result). An unknown zlib function returns None, and the
-    /// caller falls through to the runtime-raise arm. Handle terms are
-    /// opaque {mana_zlib, N} tuples.
     pub(crate) fn compile_zlib_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -189,33 +164,37 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         scope: &mut Scope<'ctx>,
     ) -> CgResult<Option<IntValue<'ctx>>> {
         let arity = args.len();
-        // The runtime function type for n terms: a ctx pointer, then n i64 terms.
         let ty = |n: usize| {
             let mut params: Vec<BasicMetadataTypeEnum> =
                 vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
             params.extend((0..n).map(|_| BasicMetadataTypeEnum::IntType(self.i64t)));
             self.i64t.fn_type(&params, false)
         };
-        let small = |v: i64| self.i64t.const_int(((v << 3) as u64) | 0b001, false);
+        let small = |v: i64| self.i64t.const_int(((v << 3) as u64) | TAG_SMALL, false);
 
-        // A plan is (runtime symbol, count of call args to pass, extra terms).
-        // The extra terms go after the evaluated call args.
         let plan: Option<(&str, usize, Vec<IntValue<'ctx>>)> = match (name, arity) {
             ("open", 0) => Some(("mana_rt_zlib_open", 0, vec![])),
             ("close", 1) => Some(("mana_rt_zlib_close", 1, vec![])),
             ("inflateInit", 1) => Some(("mana_rt_zlib_inflate_init", 1, vec![small(15)])),
             ("inflateInit", 2) => Some(("mana_rt_zlib_inflate_init", 2, vec![])),
+            ("deflateInit", 1) => Some((
+                "mana_rt_zlib_deflate_init",
+                1,
+                vec![
+                    self.atom_term("default")?,
+                    small(15),
+                    self.atom_term("default")?,
+                ],
+            )),
             ("deflateInit", 2) => Some((
                 "mana_rt_zlib_deflate_init",
                 2,
                 vec![small(15), self.atom_term("default")?],
             )),
-            // deflateInit/6 takes Z, Level, Method, WindowBits, MemLevel, Strategy.
-            // The lowering passes Level(1), WindowBits(3), and Strategy(5).
-            // It drops the rest.
-            ("deflateInit", 6) => None, // lowered below
+            ("deflateInit", 6) => None,
             ("deflate", 2) => Some(("mana_rt_zlib_deflate", 2, vec![self.atom_term("none")?])),
             ("deflate", 3) => Some(("mana_rt_zlib_deflate", 3, vec![])),
+            ("inflate", 2) => Some(("mana_rt_zlib_inflate", 2, vec![])),
             ("safeInflate", 2) => Some(("mana_rt_zlib_safe_inflate", 2, vec![])),
             ("inflateReset", 1) | ("deflateReset", 1) => Some(("mana_rt_zlib_reset", 1, vec![])),
             ("inflateEnd", 1) | ("deflateEnd", 1) => Some(("mana_rt_zlib_end", 1, vec![])),
@@ -237,10 +216,10 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     callee,
                     &[
                         self.ctx_val().into(),
-                        argv[0].into(), // Z
-                        argv[1].into(), // Level
-                        argv[3].into(), // WindowBits
-                        argv[5].into(), // Strategy
+                        argv[0].into(),
+                        argv[1].into(),
+                        argv[3].into(),
+                        argv[5].into(),
                     ],
                     "zlib",
                 )
@@ -269,8 +248,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(Some(self.check_exc(f, v)?))
     }
 
-    /// The ets cut: a global key-value store. Only keypos 1 is supported.
-    /// Match specs cover the shapes that Registry and Phoenix.PubSub use.
     pub(crate) fn compile_ets_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -279,285 +256,79 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let quad = |helper: &str| {
-            self.rt_fn(helper, || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            })
-        };
-        let quint = |helper: &str| {
-            self.rt_fn(helper, || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            })
-        };
-        let call = match (name, argv.len()) {
-            // A table is identified by its name term. The runtime parses the
-            // option list for the table kind (set, bag, or duplicate_bag).
-            ("new", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_new"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("info", 1) => self
-                .builder
-                .build_call(
-                    self.rt_pt_i64("mana_rt_ets_info"),
-                    &[self.ctx_val().into(), argv[0].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("select", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_select"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("match_delete", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_match_delete"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("insert", 2) | ("insert_new", 2) => self
-                .builder
-                .build_call(
-                    quad("mana_rt_ets_insert"),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        self.i64t
-                            .const_int((name == "insert_new") as u64, false)
-                            .into(),
-                    ],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("lookup", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_lookup"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("match", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_match"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("lookup_element", 3) => self
-                .builder
-                .build_call(
-                    quad("mana_rt_ets_lookup_element"),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        argv[2].into(),
-                    ],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("lookup_element", 4) => self
-                .builder
-                .build_call(
-                    quint("mana_rt_ets_lookup_element4"),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        argv[2].into(),
-                        argv[3].into(),
-                    ],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("delete", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_delete"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("take", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_take"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("member", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_member"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("delete_object", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_delete_object"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("select_count", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_select_count"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            ("select_delete", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_ets_select_delete"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ets",
-                )
-                .map_err(be)?,
-            // TODO(ets): whole-table delete returns true and does nothing.
-            // Tables die with the process in this closed world.
-            ("delete", 1) => return self.atom_term("true"),
+        // Some helpers take a last word that is not a term: a flag, or 0 for a
+        // default that is missing.
+        let (helper, flag) = match (name, argv.len()) {
+            ("new", 2) => ("mana_rt_ets_new", None),
+            ("give_away", 3) => ("mana_rt_ets_give_away", None),
+            ("info", 1) => ("mana_rt_ets_info", None),
+            ("info", 2) => ("mana_rt_ets_info2", None),
+            ("internal_request_all", 0) => ("mana_rt_ets_request_all", None),
+            ("rename", 2) => ("mana_rt_ets_rename", None),
+            ("setopts", 2) => ("mana_rt_ets_setopts", None),
+            ("safe_fixtable", 2) => ("mana_rt_ets_safe_fixtable", None),
+            ("whereis", 1) => ("mana_rt_ets_whereis", None),
+            ("first", 1) => ("mana_rt_ets_first", None),
+            ("last", 1) => ("mana_rt_ets_last", None),
+            ("next", 2) => ("mana_rt_ets_next", None),
+            ("prev", 2) => ("mana_rt_ets_prev", None),
+            ("first_lookup", 1) => ("mana_rt_ets_first_lookup", None),
+            ("last_lookup", 1) => ("mana_rt_ets_last_lookup", None),
+            ("next_lookup", 2) => ("mana_rt_ets_next_lookup", None),
+            ("prev_lookup", 2) => ("mana_rt_ets_prev_lookup", None),
+            ("slot", 2) => ("mana_rt_ets_slot", None),
+            ("insert", 2) => ("mana_rt_ets_insert", Some(0)),
+            ("insert_new", 2) => ("mana_rt_ets_insert", Some(1)),
+            ("lookup", 2) => ("mana_rt_ets_lookup", None),
+            ("lookup_element", 3) => ("mana_rt_ets_lookup_element", None),
+            ("lookup_element", 4) => ("mana_rt_ets_lookup_element4", None),
+            ("update_element", 3) => ("mana_rt_ets_update_element", Some(0)),
+            ("update_element", 4) => ("mana_rt_ets_update_element", None),
+            ("update_counter", 3) => ("mana_rt_ets_update_counter", Some(0)),
+            ("update_counter", 4) => ("mana_rt_ets_update_counter", None),
+            ("member", 2) => ("mana_rt_ets_member", None),
+            ("take", 2) => ("mana_rt_ets_take", None),
+            ("delete", 1) => ("mana_rt_ets_drop", None),
+            ("delete", 2) => ("mana_rt_ets_delete", None),
+            ("delete_object", 2) => ("mana_rt_ets_delete_object", None),
+            ("internal_delete_all", 2) => ("mana_rt_ets_delete_all", None),
+            ("match", 2) => ("mana_rt_ets_match", Some(0)),
+            ("match_object", 2) => ("mana_rt_ets_match", Some(1)),
+            ("match", 3) => ("mana_rt_ets_match_limit", Some(0)),
+            ("match_object", 3) => ("mana_rt_ets_match_limit", Some(1)),
+            ("select", 2) => ("mana_rt_ets_select", Some(0)),
+            ("select_reverse", 2) => ("mana_rt_ets_select", Some(1)),
+            ("select", 3) => ("mana_rt_ets_select_limit", Some(0)),
+            ("select_reverse", 3) => ("mana_rt_ets_select_limit", Some(1)),
+            ("match" | "match_object" | "select" | "select_reverse", 1) => {
+                ("mana_rt_ets_select_next", None)
+            }
+            ("select_count", 2) => ("mana_rt_ets_select_count", None),
+            ("select_replace", 2) => ("mana_rt_ets_select_replace", None),
+            ("internal_select_delete", 2) => ("mana_rt_ets_select_delete", None),
+            ("match_spec_compile", 1) => ("mana_rt_match_spec_compile", None),
+            ("match_spec_run_r", 3) => ("mana_rt_match_spec_run", None),
+            ("is_compiled_ms", 1) => ("mana_rt_is_compiled_ms", None),
             _ => return Err(format!("unsupported BIF ets:{}/{}", name, argv.len())),
         };
+        let mut call_args: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+        call_args.extend(argv.iter().map(|a| BasicMetadataValueEnum::from(*a)));
+        if let Some(v) = flag {
+            call_args.push(self.i64t.const_int(v, false).into());
+        }
+        let callee = self.rt_fn(helper, || {
+            let mut params = vec![BasicMetadataTypeEnum::IntType(self.i64t); call_args.len()];
+            params[0] = BasicMetadataTypeEnum::PointerType(self.ptrt);
+            self.i64t.fn_type(&params, false)
+        });
+        let call = self
+            .builder
+            .build_call(callee, &call_args, "ets")
+            .map_err(be)?;
         let v = call_result(call)?.into_int_value();
         self.check_exc(f, v)
     }
 
-    /// The application cut: an env store. No application starts.
-    pub(crate) fn compile_application_bif(
-        &self,
-        f: FunctionValue<'ctx>,
-        name: &str,
-        args: &[Expr],
-        scope: &mut Scope<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let get_env = || {
-            self.rt_fn("mana_rt_app_get_env", || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            })
-        };
-        match (name, argv.len()) {
-            ("get_env", 2) => {
-                let undef = self.atom_term("undefined")?;
-                let call = self
-                    .builder
-                    .build_call(
-                        get_env(),
-                        &[
-                            self.ctx_val().into(),
-                            argv[0].into(),
-                            argv[1].into(),
-                            undef.into(),
-                            self.i64t.const_int(1, false).into(),
-                        ],
-                        "appenv",
-                    )
-                    .map_err(be)?;
-                Ok(call_result(call)?.into_int_value())
-            }
-            ("get_env", 3) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        get_env(),
-                        &[
-                            self.ctx_val().into(),
-                            argv[0].into(),
-                            argv[1].into(),
-                            argv[2].into(),
-                            self.i64t.const_zero().into(),
-                        ],
-                        "appenv",
-                    )
-                    .map_err(be)?;
-                Ok(call_result(call)?.into_int_value())
-            }
-            // The opts of set_env/4 (timeout, persistent) have no effect here.
-            ("set_env", 3) | ("set_env", 4) => {
-                let callee = self.rt_fn("mana_rt_app_set_env", || {
-                    self.i64t.fn_type(
-                        &[
-                            BasicMetadataTypeEnum::PointerType(self.ptrt),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                            BasicMetadataTypeEnum::IntType(self.i64t),
-                        ],
-                        false,
-                    )
-                });
-                let call = self
-                    .builder
-                    .build_call(
-                        callee,
-                        &[
-                            self.ctx_val().into(),
-                            argv[0].into(),
-                            argv[1].into(),
-                            argv[2].into(),
-                        ],
-                        "appenv",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("get_key", 2)
-            | ("get_all_key", 1)
-            | ("get_application", 0)
-            | ("get_application", 1) => self.atom_term("undefined"),
-            _ => Err(format!(
-                "unsupported BIF application:{}/{}",
-                name,
-                argv.len()
-            )),
-        }
-    }
-
-    /// The code cut. A module is "loaded" when it is compiled into this
-    /// binary.
     pub(crate) fn compile_code_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -567,27 +338,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<IntValue<'ctx>> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
         match (name, argv.len()) {
-            ("root_dir", 0) | ("lib_dir", 0) => {
-                // A static binary has no OTP tree. A plausible path keeps the
-                // callers that print headers alive. They only display the path.
-                let s = b"/mana";
-                let bin = self.compile_binary_const_term(f, s, scope)?;
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_pt_i64("mana_rt_binary_to_list"),
-                        &[self.ctx_val().into(), bin.into()],
-                        "cl",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
+            ("root_dir", 0) | ("lib_dir", 0) => self.call_runtime(f, "mana_rt_root_dir", &[]),
             ("lib_dir", 1) | ("priv_dir", 1) => {
-                // The --app boot generator bakes the per-app dirs under the env
-                // key {:mana_app_dirs, App}. An app that is not baked gets
-                // {error, bad_name}. BEAM returns the same error for an unknown
-                // app.
                 let is_priv = self.i64t.const_int((name == "priv_dir") as u64, false);
                 let call = self
                     .builder
@@ -604,6 +356,20 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         }),
                         &[self.ctx_val().into(), argv[0].into(), is_priv.into()],
                         "appdir",
+                    )
+                    .map_err(be)?;
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
+            }
+            ("where_is_file", 1) => self.call_runtime(f, "mana_rt_code_where_is_file", &argv),
+            ("which", 1) => self.call_runtime(f, "mana_rt_code_which", &argv),
+            ("ensure_modules_loaded", 1) => {
+                let call = self
+                    .builder
+                    .build_call(
+                        self.rt_pt_i64("mana_rt_code_ensure_modules_loaded"),
+                        &[self.ctx_val().into(), argv[0].into()],
+                        "cemsl",
                     )
                     .map_err(be)?;
                 let v = call_result(call)?.into_int_value();
@@ -637,88 +403,20 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// The persistent_term cut: a global table of eternal deep copies.
-    pub(crate) fn compile_pt_bif(
+    /// `persistent_term:get/1,2`
+    pub(crate) fn compile_pt_get(
         &self,
         f: FunctionValue<'ctx>,
-        name: &str,
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let quad = || {
-            self.rt_fn("mana_rt_pt_get", || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            })
-        };
-        let call = match (name, argv.len()) {
-            ("put", 2) => self
-                .builder
-                .build_call(
-                    self.rt_ptt_i64("mana_rt_pt_put"),
-                    &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                    "ptput",
-                )
-                .map_err(be)?,
-            ("get", 1) => self
-                .builder
-                .build_call(
-                    quad(),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        self.i64t.const_zero().into(),
-                        self.i64t.const_zero().into(),
-                    ],
-                    "ptget",
-                )
-                .map_err(be)?,
-            ("get", 2) => self
-                .builder
-                .build_call(
-                    quad(),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        self.i64t.const_int(1, false).into(),
-                    ],
-                    "ptget",
-                )
-                .map_err(be)?,
-            ("info", 0) => self
-                .builder
-                .build_call(
-                    self.rt_fn("mana_rt_pt_info", || {
-                        self.i64t
-                            .fn_type(&[BasicMetadataTypeEnum::PointerType(self.ptrt)], false)
-                    }),
-                    &[self.ctx_val().into()],
-                    "ptinfo",
-                )
-                .map_err(be)?,
-            _ => {
-                return Err(format!(
-                    "unsupported BIF persistent_term:{}/{}",
-                    name,
-                    argv.len()
-                ))
-            }
-        };
-        let v = call_result(call)?.into_int_value();
-        self.check_exc(f, v)
+        let zero = self.i64t.const_zero();
+        let default = argv.get(1).copied().unwrap_or(zero);
+        let has_default = self.i64t.const_int((argv.len() == 2) as u64, false);
+        self.call_runtime(f, "mana_rt_pt_get", &[argv[0], default, has_default])
     }
 
-    /// The unicode cut. Chardata conversion runs in the runtime and supports
-    /// utf8 only. The encoding arguments are evaluated and ignored.
     pub(crate) fn compile_unicode_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -726,82 +424,30 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let helper = match (name, argv.len()) {
-            ("characters_to_binary", 1..=3) => "mana_rt_unicode_to_binary",
-            ("characters_to_list", 1 | 2) => "mana_rt_unicode_to_list",
-            ("characters_to_nfc_list", 1) => "mana_rt_unicode_to_nfc_list",
+        let mut argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+        let (helper, arity) = match (name, argv.len()) {
+            ("characters_to_binary", 1..=3) => ("mana_rt_unicode_to_binary", 3),
+            ("characters_to_list", 1 | 2) => ("mana_rt_unicode_to_list", 2),
             _ => return Err(format!("unsupported BIF unicode:{}/{}", name, argv.len())),
         };
-        let call = self
-            .builder
-            .build_call(
-                self.rt_pt_i64(helper),
-                &[self.ctx_val().into(), argv[0].into()],
-                "uconv",
-            )
-            .map_err(be)?;
-        let v = call_result(call)?.into_int_value();
-        self.check_exc(f, v)
-    }
-
-    /// The crypto cut: the Plug.Crypto subset over RustCrypto.
-    pub(crate) fn compile_crypto_bif(
-        &self,
-        f: FunctionValue<'ctx>,
-        name: &str,
-        args: &[Expr],
-        scope: &mut Scope<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
-        let op: u64 = match (name, args.len()) {
-            ("strong_rand_bytes", 1) => C_RAND,
-            ("hash", 2) => C_HASH,
-            ("mac", 4) => C_MAC,
-            ("exor", 2) => C_EXOR,
-            ("pbkdf2_hmac", 5) => C_PBKDF2,
-            ("hash_equals", 2) => C_HASH_EQUALS,
-            _ => return Err(format!("unsupported BIF crypto:{}/{}", name, args.len())),
-        };
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        let callee = self.rt_fn("mana_rt_crypto", || {
-            self.i64t.fn_type(
-                &[
-                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                ],
-                false,
-            )
+        while argv.len() < arity {
+            argv.push(self.atom_term("unicode")?);
+        }
+        let callee = self.rt_fn(helper, || {
+            let mut params = vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
+            params.resize(1 + arity, BasicMetadataTypeEnum::IntType(self.i64t));
+            self.i64t.fn_type(&params, false)
         });
-        let zero = self.i64t.const_zero();
-        let arg = |i: usize| -> IntValue<'ctx> { argv.get(i).copied().unwrap_or(zero) };
+        let mut call_args: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+        call_args.extend(argv.iter().map(|&v| BasicMetadataValueEnum::from(v)));
         let call = self
             .builder
-            .build_call(
-                callee,
-                &[
-                    self.ctx_val().into(),
-                    self.i64t.const_int(op, false).into(),
-                    arg(0).into(),
-                    arg(1).into(),
-                    arg(2).into(),
-                    arg(3).into(),
-                    arg(4).into(),
-                ],
-                "cryp",
-            )
+            .build_call(callee, &call_args, "uconv")
             .map_err(be)?;
         let v = call_result(call)?.into_int_value();
         self.check_exc(f, v)
     }
 
-    /// The gen_tcp/inet cut. Every call routes through mana_rt_tcp by opcode.
-    /// recv, accept, connect, and send suspend the caller. They are GC points
-    /// and raise points.
     pub(crate) fn compile_tcp_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -810,7 +456,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        // A spec is (opcode, append infinity as the missing timeout argument).
         let spec: Option<(u64, bool)> = match (module, name, args.len()) {
             ("gen_tcp", "connect", 3) => Some((T_CONNECT, true)),
             ("gen_tcp", "connect", 4) => Some((T_CONNECT, false)),
@@ -882,8 +527,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.check_exc(f, v)
     }
 
-    /// The native io cut: stdout only. It bypasses the group-leader io
-    /// protocol of OTP. io.erl is never compiled.
     pub(crate) fn compile_io_bif(
         &self,
         f: FunctionValue<'ctx>,
@@ -893,47 +536,35 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<IntValue<'ctx>> {
         let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
         match (name, argv.len()) {
-            // Only stdout is supported. The device arg (for example
-            // standard_io) is evaluated and ignored.
             ("put_chars", 1) | ("put_chars", 2) => {
-                let data = *argv.last().unwrap();
+                let (device, data) = match argv[..] {
+                    [device, data] => (device, data),
+                    _ => (self.atom_term("standard_io")?, argv[0]),
+                };
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_io_put_chars"),
-                        &[self.ctx_val().into(), data.into()],
+                        self.rt_ptt_i64("mana_rt_io_put_chars"),
+                        &[self.ctx_val().into(), device.into(), data.into()],
                         "ioput",
                     )
                     .map_err(be)?;
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("format", 2) | ("format", 3) => {
-                // The first arg of format/3 is the device. It is ignored, as in
-                // put_chars/2.
-                let (fmt, fargs) = if argv.len() == 3 {
-                    (argv[1], argv[2])
-                } else {
-                    (argv[0], argv[1])
+            // The BEAM default, without the +pc flag.
+            ("printable_range", 0) => self.atom_term("latin1"),
+            ("nl", 0 | 1) => {
+                let nl = self.compile_binary_const_term(f, b"\n", scope)?;
+                let device = match argv.first() {
+                    Some(&d) => d,
+                    None => self.atom_term("standard_io")?,
                 };
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_ptt_i64("mana_rt_io_format"),
-                        &[self.ctx_val().into(), fmt.into(), fargs.into()],
-                        "iofmt",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("nl", 0) => {
-                let nl = self.compile_binary_const_term(f, b"\n", scope)?;
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_pt_i64("mana_rt_io_put_chars"),
-                        &[self.ctx_val().into(), nl.into()],
+                        self.rt_ptt_i64("mana_rt_io_put_chars"),
+                        &[self.ctx_val().into(), device.into(), nl.into()],
                         "ionl",
                     )
                     .map_err(be)?;
@@ -944,64 +575,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// The `timer` module. A static binary has no timer server.
-    pub(crate) fn compile_timer_bif(
-        &self,
-        f: FunctionValue<'ctx>,
-        name: &str,
-        args: &[Expr],
-        scope: &mut Scope<'ctx>,
-    ) -> CgResult<IntValue<'ctx>> {
-        // A static binary has no timer server. start is a no-op and tc is
-        // native. send_after and apply_after wait for the timers milestone.
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        return match (name, argv.len()) {
-            ("start", 0) | ("start_link", 0) => self.atom_term("ok"),
-            // The unit helpers compute N * 1000^k with small-int arithmetic.
-            ("seconds", 1) | ("minutes", 1) | ("hours", 1) => {
-                let factor: u64 = match name {
-                    "seconds" => 1000,
-                    "minutes" => 60 * 1000,
-                    _ => 60 * 60 * 1000,
-                };
-                self.arith_fastslow(
-                    f,
-                    "*",
-                    AR_MUL,
-                    argv[0],
-                    Some(self.i64t.const_int((factor << 3) | 0b001, false)),
-                )
-            }
-            ("tc", 1) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_ptt_i64("mana_rt_timer_tc"),
-                        &[self.ctx_val().into(), argv[0].into(), self.nil().into()],
-                        "tc",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            ("tc", 2) => {
-                let call = self
-                    .builder
-                    .build_call(
-                        self.rt_ptt_i64("mana_rt_timer_tc"),
-                        &[self.ctx_val().into(), argv[0].into(), argv[1].into()],
-                        "tc",
-                    )
-                    .map_err(be)?;
-                let v = call_result(call)?.into_int_value();
-                self.check_exc(f, v)
-            }
-            _ => Err(format!("unsupported BIF timer:{}/{}", name, argv.len())),
-        };
-    }
-
-    /// The `file` and `prim_file` modules: the native file cut.
-    pub(crate) fn compile_file_bif(
+    /// The device is known at run time. The runtime writes to the standard ones.
+    /// Any other device takes the compiled function.
+    pub(crate) fn compile_io_device_bif(
         &self,
         f: FunctionValue<'ctx>,
         module: &str,
@@ -1009,108 +585,96 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         args: &[Expr],
         scope: &mut Scope<'ctx>,
     ) -> CgResult<IntValue<'ctx>> {
-        if module == "file" && name == "sendfile" && args.len() == 5 {
-            // The runtime runs a read-at and parking send loop. Plug.Static
-            // uses this.
-            let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-            let call = self
-                .builder
-                .build_call(
-                    self.rt_fn("mana_rt_sendfile", || {
-                        self.i64t.fn_type(
-                            &[
-                                BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                                BasicMetadataTypeEnum::IntType(self.i64t),
-                            ],
-                            false,
-                        )
-                    }),
-                    &[
-                        self.ctx_val().into(),
-                        argv[0].into(),
-                        argv[1].into(),
-                        argv[2].into(),
-                        argv[3].into(),
-                        argv[4].into(),
-                    ],
-                    "sf",
-                )
-                .map_err(be)?;
-            let v = call_result(call)?.into_int_value();
-            return self.check_exc(f, v);
-        }
-        // The native file cut. OTP's file.erl and prim_file are never
-        // compiled. An implemented name dispatches to mana_rt_file by
-        // opcode. Every other name returns {error, enotsup}. prim_file
-        // shares the table because Plug.Static stats files through it
-        // directly.
-        let op: Option<u64> = match (name, args.len()) {
-            ("read_file", 1) => Some(F_READ_FILE),
-            ("write_file", 2) => Some(F_WRITE_FILE),
-            ("write_file", 3) => Some(F_WRITE_FILE3),
-            ("open", 2) => Some(F_OPEN),
-            ("close", 1) => Some(F_CLOSE),
-            ("read", 2) => Some(F_READ),
-            ("write", 2) => Some(F_WRITE),
-            ("position", 2) => Some(F_POSITION),
-            ("delete", 1) => Some(F_DELETE),
-            ("rename", 2) => Some(F_RENAME),
-            ("make_dir", 1) => Some(F_MAKE_DIR),
-            ("del_dir", 1) => Some(F_DEL_DIR),
-            ("list_dir", 1) | ("list_dir_all", 1) => Some(F_LIST_DIR),
-            ("read_file_info", 1) | ("read_link_info", 1) => Some(F_FILE_INFO),
-            ("read_file_info", 2) | ("read_link_info", 2) => Some(F_FILE_INFO2),
-            ("copy", 2) => Some(F_COPY),
-            ("get_cwd", 0) => Some(F_GET_CWD),
-            _ => None,
+        let slots = self.eval_all_rooted(f, &args.iter().collect::<Vec<_>>(), scope)?;
+        let vals = || -> CgResult<Vec<IntValue<'ctx>>> {
+            slots.iter().map(|s| self.rooted_get(s)).collect()
         };
-        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
-        if let Some(op) = op {
-            let callee = self.rt_fn("mana_rt_file", || {
-                self.i64t.fn_type(
-                    &[
-                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                        BasicMetadataTypeEnum::IntType(self.i64t),
-                    ],
-                    false,
-                )
-            });
-            let zero = self.i64t.const_zero();
-            let arg = |i: usize| -> IntValue<'ctx> { argv.get(i).copied().unwrap_or(zero) };
-            let call = self
-                .builder
-                .build_call(
-                    callee,
-                    &[
-                        self.ctx_val().into(),
-                        self.i64t.const_int(op, false).into(),
-                        arg(0).into(),
-                        arg(1).into(),
-                        arg(2).into(),
-                    ],
-                    "fileop",
-                )
-                .map_err(be)?;
-            let v = call_result(call)?.into_int_value();
-            return self.check_exc(f, v);
-        }
-        let p = self.alloc_words(3)?;
-        let header = self.i64t.const_int((2 << 8) | KIND_TUPLE, false);
-        self.store_word(p, 0, header)?;
-        let e = self.atom_term("error")?;
-        self.store_word(p, 1, e)?;
-        let reason = self.atom_term("enotsup")?;
-        self.store_word(p, 2, reason)?;
-        return self
+        let ask = self.rt_fn("mana_rt_io_is_standard", || {
+            self.i64t
+                .fn_type(&[BasicMetadataTypeEnum::IntType(self.i64t)], false)
+        });
+        let call = self
             .builder
-            .build_ptr_to_int(p, self.i64t, "fileerr")
-            .map_err(be);
+            .build_call(ask, &[vals()?[0].into()], "io.std")
+            .map_err(be)?;
+        let standard = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                call_result(call)?.into_int_value(),
+                self.i64t.const_zero(),
+                "io.is.std",
+            )
+            .map_err(be)?;
+        let native_bb = self.ctx.append_basic_block(f, "io.native");
+        let device_bb = self.ctx.append_basic_block(f, "io.device");
+        let done = self.ctx.append_basic_block(f, "io.done");
+        self.builder
+            .build_conditional_branch(standard, native_bb, device_bb)
+            .map_err(be)?;
+
+        self.builder.position_at_end(native_bb);
+        let data = match name {
+            "nl" => self.compile_binary_const_term(f, b"\n", scope)?,
+            "put_chars" | "write" => vals()?[1],
+            _ => {
+                let fun = io_lib_format();
+                self.call_module_fn(f, "io_lib", &fun.name, &vals()?[1..])?
+            }
+        };
+        let put = if name == "write" {
+            "mana_rt_write_device"
+        } else {
+            "mana_rt_io_put_chars"
+        };
+        let native = self.call_runtime(f, put, &[vals()?[0], data])?;
+        let native_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(done).map_err(be)?;
+
+        self.builder.position_at_end(device_bb);
+        let device = self.call_module_fn(f, module, name, &vals()?)?;
+        let device_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(done).map_err(be)?;
+
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(self.i64t, "io").map_err(be)?;
+        phi.add_incoming(&[(&native, native_end), (&device, device_end)]);
+        Ok(phi.as_basic_value().into_int_value())
+    }
+
+    /// Calls the compiled function, also when a native one has its name.
+    fn call_module_fn(
+        &self,
+        f: FunctionValue<'ctx>,
+        module: &str,
+        name: &str,
+        args: &[IntValue<'ctx>],
+    ) -> CgResult<IntValue<'ctx>> {
+        if self.is_missing(module, name, args.len()) {
+            return self.emit_missing_call_abort(f, module, name, args.len());
+        }
+        let callee = self.remote_fn(module, name, args.len());
+        let mut argv: Vec<BasicMetadataValueEnum> = vec![self.ctx_val().into()];
+        argv.extend(args.iter().map(|v| BasicMetadataValueEnum::from(*v)));
+        let call = self.call_compiled(callee, &argv, "call", false)?;
+        let v = call_result(call)?.into_int_value();
+        self.check_exc(f, v)
+    }
+
+    pub(crate) fn compile_file_bif(
+        &self,
+        f: FunctionValue<'ctx>,
+        name: &str,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        let argv = self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+        match (name, args.len()) {
+            ("read_file", 1 | 2) => self.call_runtime(f, "mana_rt_read_file", &argv[..1]),
+            ("write_file", 2) => self.call_runtime(f, "mana_rt_write_file", &argv),
+            ("write", 2) => self.call_runtime(f, "mana_rt_write_device", &argv),
+            ("sendfile", 5) => self.call_runtime(f, "mana_rt_sendfile", &argv),
+            _ => Err(format!("unsupported BIF file:{name}/{}", args.len())),
+        }
     }
 }

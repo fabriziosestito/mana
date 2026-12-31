@@ -1,10 +1,3 @@
-//! Effect analysis for reachable functions: which functions can raise an
-//! exception, and which functions contain a GC point. The module holds two
-//! reference walkers (`expr_may_raise`, `expr_may_gc`) and their
-//! condensers (`cond_may_raise`, `cond_may_gc`). The condensers must stay
-//! arm-for-arm mirrors of the walkers. `MANA_CHECK_ANALYSIS=1` checks that
-//! the condensed fixpoint equals the reference result.
-
 use crate::*;
 
 pub(crate) fn is_raise(primop: &str) -> bool {
@@ -14,11 +7,33 @@ pub(crate) fn is_raise(primop: &str) -> bool {
     )
 }
 
-/// The `erlang` BIFs that can raise. The boolean walker and the condenser
-/// share this one list, so they cannot diverge.
-pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
+/// The timeout of `recv_wait_timeout` is a literal that BEAM accepts.
+pub(crate) fn valid_timeout(args: &[Expr]) -> bool {
+    match args {
+        [Expr::Lit(Literal::Int(ms))] => (0..=MAX_TIMEOUT_MS as i64).contains(ms),
+        [Expr::Lit(Literal::Atom(a))] => a == "infinity",
+        _ => false,
+    }
+}
+
+pub(crate) fn erlang_may_raise(name: &str, args: &[Expr]) -> bool {
+    if !native_arities("erlang", name).contains(&args.len()) {
+        return true;
+    }
+    match (name, args) {
+        ("is_function", [_, arity]) => {
+            return !matches!(arity, Expr::Lit(Literal::Int(n)) if *n >= 0);
+        }
+        ("is_record", [_, tag, size]) => {
+            return !matches!(
+                (tag, size),
+                (Expr::Lit(Literal::Atom(_)), Expr::Lit(Literal::Int(_)))
+            );
+        }
+        _ => {}
+    }
     matches!(
-        (name, arity),
+        (name, args.len()),
         ("error", 1)
             | ("error", 2)
             | ("error", 3)
@@ -36,9 +51,12 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("bsl", 2)
             | ("bsr", 2)
             | ("bnot", 1)
+            | ("get_module_info", 1)
             | ("get_module_info", 2)
             | ("decode_packet", 3)
-            | ("process_flag", 2)
+            | ("process_flag", 2 | 3)
+            | ("bump_reductions" | "list_to_pid" | "term_to_iovec", 1)
+            | ("is_builtin", 3)
             | ("system_flag", 2)
             | ("hibernate", 3)
             | ("iolist_size", 1)
@@ -65,18 +83,36 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("spawn_link", 3)
             | ("spawn_opt", 2)
             | ("spawn_opt", 4)
-            | ("spawn_monitor", 1)
+            | ("spawn_monitor", 1 | 3)
             | ("make_fun", 3)
+            | ("link", 1)
+            | ("unlink", 1)
+            | ("exit", 2)
+            | ("!", 2)
+            | ("send", 2)
+            | ("send", 3)
+            | ("node", 1)
+            | ("function_exported", 3)
+            | ("monitor", 2)
             | ("monitor", 3)
+            | ("not", 1)
+            | ("and", 2)
+            | ("or", 2)
+            | ("xor", 2)
+            | ("demonitor", 1)
+            | ("demonitor", 2)
             | ("system_info", 1)
             | ("statistics", 1)
             | ("is_process_alive", 1)
+            | ("fun_info", 1)
             | ("fun_info", 2)
             | ("fun_info_mfa", 1)
             | ("send_after", 3)
+            | ("send_after", 4)
             | ("start_timer", 3)
-            | ("cancel_timer", 1)
-            | ("cancel_timer", 2)
+            | ("start_timer", 4)
+            | ("cancel_timer" | "read_timer", 1 | 2)
+            | ("match_spec_test", 3)
             | ("monotonic_time", 0)
             | ("monotonic_time", 1)
             | ("system_time", 0)
@@ -85,7 +121,9 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("register", 2)
             | ("whereis", 1)
             | ("unregister", 1)
-            | ("process_info", 2)
+            | ("process_info", 1 | 2)
+            | ("group_leader", 2)
+            | ("alias" | "unalias", 1)
             | ("element", 2)
             | ("setelement", 3)
             | ("tuple_size", 1)
@@ -100,18 +138,26 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("is_map_key", 2)
             | ("byte_size", 1)
             | ("bit_size", 1)
-            | ("binary_part", 3)
+            | ("binary_part", 2 | 3)
             | ("split_binary", 2)
             | ("list_to_tuple", 1)
             | ("tuple_to_list", 1)
             | ("binary_to_list", 1)
+            | ("binary_to_list", 3)
             | ("list_to_binary", 1)
+            | ("list_to_bitstring", 1)
             | ("iolist_to_binary", 1)
             | ("integer_to_binary", 1)
             | ("integer_to_binary", 2)
             | ("integer_to_list", 1)
             | ("integer_to_list", 2)
             | ("pid_to_list", 1)
+            | ("phash2", 1)
+            | ("phash2", 2)
+            | ("module_loaded", 1)
+            | ("ref_to_list", 1)
+            | ("fun_to_list", 1)
+            | ("port_to_list", 1)
             | ("binary_to_integer", 1)
             | ("binary_to_integer", 2)
             | ("list_to_integer", 1)
@@ -128,60 +174,129 @@ pub(crate) fn erlang_may_raise(name: &str, arity: usize) -> bool {
             | ("apply", 2)
             | ("apply", 3)
             | ("raise", 3)
+            | ("halt", 1 | 2)
+            | ("iolist_to_iovec", 1)
+            | ("md5" | "md5_final", 1)
+            | ("md5_update", 2)
+            | ("crc32" | "adler32", 1 | 2)
+            | ("crc32_combine" | "adler32_combine", 3)
+            | ("phash", 2)
+            | ("external_size", 1 | 2)
+            | (
+                "append" | "subtract" | "append_element" | "delete_element",
+                2
+            )
+            | ("insert_element", 3)
+            | ("make_tuple", 2 | 3)
+            | ("is_record", 2)
+            | ("size" | "bitstring_to_list", 1)
+            | ("time_offset", 1)
+            | ("open_port", 2)
+            | ("port_close", 1)
+            | ("port_command", 2 | 3)
+            | ("port_connect", 2)
+            | ("port_info", 1 | 2)
+            | ("posixtime_to_universaltime", 1)
+            | ("universaltime_to_posixtime", 1)
+            | ("universaltime_to_localtime", 1)
+            | ("localtime_to_universaltime", 1 | 2)
             | ("nif_error", 1)
             | ("nif_error", 2)
     )
 }
 
-/// The `erlang` BIFs that allocate. Each one is a GC point. The walker and
-/// the condenser share this list, like `erlang_may_raise`.
-pub(crate) fn erlang_may_gc(name: &str, arity: usize) -> bool {
+/// A BIF may collect unless this list names it, so a missing entry costs a
+/// frame and not a dangling term. An entry must not reach `alloc_nursery`
+/// or a yield in the runtime. Floats and bignums do not collect: they fall back
+/// to old space.
+pub(crate) fn bif_may_gc(module: &str, name: &str, arity: usize) -> bool {
+    if !is_bif(module, name, arity) {
+        return false;
+    }
+    match module {
+        "erlang" => !erlang_never_gc(name, arity),
+        "math" => false,
+        "maps" => !matches!((name, arity), ("get" | "is_key", 2)),
+        "ets" => !matches!(
+            (name, arity),
+            ("new", 2)
+                | ("insert", 2)
+                | ("insert_new", 2)
+                | ("delete", 1 | 2)
+                | ("delete_object", 2)
+                | (
+                    "internal_delete_all" | "safe_fixtable" | "rename" | "setopts",
+                    2
+                )
+                | ("update_element", 3 | 4)
+                | ("member", 2)
+                | ("whereis" | "first" | "last", 1)
+                | ("next" | "prev", 2)
+        ),
+        "persistent_term" => !matches!((name, arity), ("get", 1 | 2) | ("put", 2)),
+        "erts_internal" => (name, arity) != ("cmp_term", 2),
+        _ => true,
+    }
+}
+
+fn erlang_never_gc(name: &str, arity: usize) -> bool {
     matches!(
         (name, arity),
-        ("setelement", 3)
-            | ("memory", 0)
-            | ("decode_packet", 3)
-            | ("hibernate", 3)
-            | ("get_keys", 0)
-            | ("term_to_binary", 1)
-            | ("term_to_binary", 2)
-            | ("binary_to_term", 1)
-            | ("binary_to_term", 2)
-            | ("++", 2)
-            | ("--", 2)
-            | ("binary_part", 3)
-            | ("split_binary", 2)
-            | ("list_to_tuple", 1)
-            | ("tuple_to_list", 1)
-            | ("binary_to_list", 1)
-            | ("list_to_binary", 1)
-            | ("iolist_to_binary", 1)
-            | ("integer_to_binary", 1)
-            | ("atom_to_binary", 1)
-            | ("atom_to_binary", 2)
-            | ("atom_to_list", 1)
-            | ("float_to_binary", 1)
-            | ("float_to_binary", 2)
-            | ("float_to_list", 1)
-            | ("float_to_list", 2)
-            | ("apply", 2)
-            | ("apply", 3)
-            | ("raise", 3)
-            | ("nif_error", 1)
-            | ("nif_error", 2)
+        ("+" | "-" | "*" | "/" | "div" | "rem", 2)
+            | ("+" | "-", 1)
+            | ("band" | "bor" | "bxor" | "bsl" | "bsr", 2)
+            | (
+                "bnot" | "abs" | "float" | "trunc" | "round" | "floor" | "ceil",
+                1
+            )
+            | ("min" | "max" | "and" | "or" | "xor", 2)
+            | ("not", 1)
+            | ("<" | "=<" | ">" | ">=" | "==" | "/=" | "=:=" | "=/=", 2)
+            | (
+                "is_integer"
+                    | "is_atom"
+                    | "is_pid"
+                    | "is_port"
+                    | "is_reference"
+                    | "is_list"
+                    | "is_boolean"
+                    | "is_tuple"
+                    | "is_float"
+                    | "is_number"
+                    | "is_binary"
+                    | "is_bitstring"
+                    | "is_map",
+                1
+            )
+            | ("is_function", 1 | 2)
+            | ("is_record", 2 | 3)
+            | ("is_map_key" | "map_get" | "element", 2)
+            | (
+                "map_size" | "tuple_size" | "byte_size" | "bit_size" | "length" | "hd" | "tl",
+                1
+            )
+            | ("binary_to_float" | "list_to_float" | "iolist_size", 1)
+            | ("binary_to_integer" | "list_to_integer" | "phash2", 1 | 2)
+            | ("list_to_atom" | "list_to_existing_atom", 1)
+            | ("binary_to_atom" | "binary_to_existing_atom", 1 | 2)
+            | ("self" | "make_ref" | "node", 0)
+            | ("!", 2)
+            | ("send", 2 | 3)
+            | ("node", 1)
+            | ("link" | "unlink", 1)
+            | ("monitor" | "exit" | "process_flag" | "register", 2)
+            | ("demonitor", 1 | 2)
+            | ("whereis" | "unregister", 1)
+            | ("put", 2)
+            | ("get" | "erase", 1)
+            | ("send_after", 3 | 4)
+            | ("cancel_timer", 1 | 2)
+            | ("monotonic_time" | "system_time" | "unique_integer", 0 | 1)
+            | ("convert_time_unit" | "function_exported", 3)
+            | ("module_loaded", 1)
     )
 }
 
-// GC-effect analysis
-
-/// Fixpoint: the reachable functions that can trigger a collection.
-/// The per-function (base, deps) condensations come from the module
-/// summaries. Both effect traversals are monotone ORs over set-membership
-/// lookups. Therefore `base || deps ∩ set != ∅` is exact. A worklist
-/// fixpoint runs over the condensed graph. `MANA_CHECK_ANALYSIS=1` compares
-/// the result with the original per-iteration AST walkers. This check needs
-/// the AST of every unit. The driver disables the summary cache under the
-/// flag.
 pub(crate) fn compute_may_gc(
     units: &[ModuleUnit],
     reachable: &HashSet<(String, FunName)>,
@@ -195,32 +310,34 @@ pub(crate) fn compute_may_gc(
                 .map(move |f| ((u.summary.name.as_str(), &f.name), f))
         })
         .collect();
+    let mut loops = tail_loops(units, reachable);
+    // The body tells nothing about the runtime function.
+    let replaced = |(m, f): &&(String, FunName)| replacement(m, &f.name, f.arity).is_some();
+    loops.extend(reachable.iter().filter(replaced).cloned());
     let conds: HashMap<(String, FunName), (bool, Vec<(String, FunName)>)> = reachable
         .iter()
         .filter_map(|(m, f)| {
             let fs = defs.get(&(m.as_str(), f))?;
-            Some(((m.clone(), f.clone()), (fs.gc_base, fs.gc_deps.clone())))
+            let key = (m.clone(), f.clone());
+            let base = fs.gc_base || loops.contains(&key);
+            Some((key, (base, fs.gc_deps.clone())))
         })
         .collect();
     let conds = inject_native_conds(conds, true);
     let set = effect_fixpoint(conds);
-    // Native fns were injected only to resolve their callers. They are not
-    // compiled functions, so the result drops them. The reference walker
-    // never has them as keys either.
     let set: GcSet = set
         .into_iter()
         .filter(|(m, _)| !is_native_module(m))
         .collect();
     if std::env::var_os("MANA_CHECK_ANALYSIS").is_some() {
         if let Some(mods) = all_asts(units) {
-            let slow = compute_may_gc_slow(&mods, reachable);
+            let slow = compute_may_gc_slow(&mods, reachable, &loops);
             check_analysis_equal("may_gc", &set, &slow);
         }
     }
     set
 }
 
-/// Fixpoint: the reachable functions that can raise an exception.
 pub(crate) fn compute_may_raise(
     units: &[ModuleUnit],
     reachable: &HashSet<(String, FunName)>,
@@ -244,7 +361,9 @@ pub(crate) fn compute_may_raise(
             ))
         })
         .collect();
-    let conds = inject_native_conds(conds, false);
+    let mut conds = inject_native_conds(conds, false);
+    let missing = missing_callees(&conds);
+    conds.extend(missing.iter().map(|f| (f.clone(), (true, Vec::new()))));
     let set = effect_fixpoint(conds);
     let set: GcSet = set
         .into_iter()
@@ -252,18 +371,23 @@ pub(crate) fn compute_may_raise(
         .collect();
     if std::env::var_os("MANA_CHECK_ANALYSIS").is_some() {
         if let Some(mods) = all_asts(units) {
-            let slow = compute_may_raise_slow(&mods, reachable);
+            let slow = compute_may_raise_slow(&mods, reachable, missing);
             check_analysis_equal("may_raise", &set, &slow);
         }
     }
     set
 }
 
-/// Native-module callees appear in summary deps but never in `defs`, because
-/// they are not compiled. This function injects them into the fixpoint with
-/// the per-fn verdict of the manifest as their base and no further deps.
-/// Then a dep of a compiled caller on a native fn resolves. `gc` selects the
-/// may_gc flag or the may_raise flag.
+/// The callees that are not in the program. A call of one raises `undef`.
+fn missing_callees(conds: &HashMap<(String, FunName), (bool, Vec<(String, FunName)>)>) -> GcSet {
+    conds
+        .values()
+        .flat_map(|(_, deps)| deps)
+        .filter(|f| !conds.contains_key(f))
+        .cloned()
+        .collect()
+}
+
 pub(crate) fn inject_native_conds(
     mut conds: HashMap<(String, FunName), (bool, Vec<(String, FunName)>)>,
     gc: bool,
@@ -275,7 +399,7 @@ pub(crate) fn inject_native_conds(
     for (_, deps) in conds.values() {
         for (m, f) in deps {
             if is_native_module(m) {
-                let v = native_fn(m, &f.name, f.arity).map_or(true, |nf| {
+                let v = native_fn(m, &f.name, f.arity).is_none_or(|nf| {
                     if gc {
                         nf.may_gc
                     } else {
@@ -292,14 +416,10 @@ pub(crate) fn inject_native_conds(
     conds
 }
 
-/// The parsed ASTs of every unit. Returns None if any unit came from a
-/// summary hit. Check mode needs the reference walkers, so it needs the ASTs.
 pub(crate) fn all_asts(units: &[ModuleUnit]) -> Option<Vec<&Module>> {
     units.iter().map(|u| u.ast.as_ref()).collect()
 }
 
-/// Least fixpoint of `f ∈ set ⇔ base(f) || deps(f) ∩ set ≠ ∅` over reverse
-/// edges. When a function turns true, only its dependents get a new visit.
 pub(crate) fn effect_fixpoint(
     conds: HashMap<(String, FunName), (bool, Vec<(String, FunName)>)>,
 ) -> GcSet {
@@ -347,9 +467,93 @@ pub(crate) fn check_analysis_equal(what: &str, fast: &GcSet, slow: &GcSet) {
     }
 }
 
+/// Calls `f` on every tail call to a known function. A summary holds the
+/// result, so it must not depend on the native manifest.
+pub(crate) fn for_each_tail_call<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
+    match e {
+        Expr::Let { body, .. } | Expr::LetRec { body, .. } => for_each_tail_call(body, f),
+        Expr::Do(_, then) => for_each_tail_call(then, f),
+        Expr::Case { clauses, .. } => clauses.iter().for_each(|c| for_each_tail_call(&c.body, f)),
+        Expr::Try { body, handler, .. } => {
+            for_each_tail_call(body, f);
+            for_each_tail_call(handler, f);
+        }
+        Expr::Apply {
+            target: ApplyTarget::LocalFun(_),
+            ..
+        } => f(e),
+        Expr::Call { module, name, args }
+            if !is_bif(module, name, args.len()) && !is_native_module(module) =>
+        {
+            f(e)
+        }
+        _ => {}
+    }
+}
+
+/// `body` with each tail call replaced by its arguments. A tail call runs after
+/// the frame is gone, so it alone does not call for one.
+pub(crate) fn without_tail_calls(body: &Expr) -> Expr {
+    let mut out = body.clone();
+    fn strip(e: &mut Expr) {
+        match e {
+            Expr::Let { body, .. } => strip(body),
+            Expr::Do(_, then) => strip(then),
+            Expr::Case { clauses, .. } => clauses.iter_mut().for_each(|c| strip(&mut c.body)),
+            Expr::Try { body, handler, .. } => {
+                strip(body);
+                strip(handler);
+            }
+            Expr::Apply {
+                target: ApplyTarget::LocalFun(_),
+                args,
+            } => *e = Expr::Values(std::mem::take(args)),
+            Expr::Call { module, name, args }
+                if !is_bif(module, name, args.len()) && !is_native_module(module) =>
+            {
+                *e = Expr::Values(std::mem::take(args))
+            }
+            _ => {}
+        }
+    }
+    strip(&mut out);
+    out
+}
+
+/// The functions on a cycle of tail calls, plus those on a path between two
+/// cycles. Such a loop can run forever, so it must reach `mana_rt_yield`, and
+/// a yield can collect.
+///
+/// TODO(preempt): recursion outside tail position runs to its end unpreempted.
+fn tail_loops(
+    units: &[ModuleUnit],
+    reachable: &HashSet<(String, FunName)>,
+) -> HashSet<(String, FunName)> {
+    let mut next: HashMap<(String, FunName), Vec<(String, FunName)>> = HashMap::new();
+    for u in units {
+        for f in &u.summary.funs {
+            let key = (u.summary.name.clone(), f.name.clone());
+            if !f.tail_calls.is_empty() && reachable.contains(&key) {
+                next.insert(key, f.tail_calls.clone());
+            }
+        }
+    }
+    loop {
+        let before = next.len();
+        let live: HashSet<(String, FunName)> = next.keys().cloned().collect();
+        next.retain(|_, to| to.iter().any(|t| live.contains(t)));
+        let called: HashSet<(String, FunName)> = next.values().flatten().cloned().collect();
+        next.retain(|k, _| called.contains(k));
+        if next.len() == before {
+            return next.into_keys().collect();
+        }
+    }
+}
+
 pub(crate) fn compute_may_gc_slow(
     mods: &[&Module],
     reachable: &HashSet<(String, FunName)>,
+    loops: &HashSet<(String, FunName)>,
 ) -> GcSet {
     let defs: HashMap<(&str, &FunName), &Fun> = mods
         .iter()
@@ -370,7 +574,9 @@ pub(crate) fn compute_may_gc_slow(
                 continue;
             };
             let mut letrec = HashSet::new();
-            if expr_may_gc(&fun.body, m, &set, &mut letrec) {
+            if loops.contains(&(m.clone(), f.clone()))
+                || expr_may_gc(&fun.body, m, &set, &mut letrec)
+            {
                 set.insert((m.clone(), f.clone()));
                 changed = true;
             }
@@ -384,6 +590,7 @@ pub(crate) fn compute_may_gc_slow(
 pub(crate) fn compute_may_raise_slow(
     mods: &[&Module],
     reachable: &HashSet<(String, FunName)>,
+    missing: GcSet,
 ) -> GcSet {
     let defs: HashMap<(&str, &FunName), &Fun> = mods
         .iter()
@@ -393,7 +600,7 @@ pub(crate) fn compute_may_raise_slow(
                 .map(move |(f, b)| ((m.name.as_str(), f), b))
         })
         .collect();
-    let mut set: GcSet = GcSet::new();
+    let mut set = missing;
     loop {
         let mut changed = false;
         for (m, f) in reachable {
@@ -419,10 +626,6 @@ pub(crate) fn clause_irrefutable(c: &Clause) -> bool {
     is_true_atom(&c.guard) && c.patterns.iter().all(|p| matches!(p, Pattern::Var(_)))
 }
 
-/// Can the evaluation of `e` raise? The sources are: primops and BIFs that
-/// raise, fun-value applies (badfun), refutable cases (case_clause,
-/// function_clause), and calls to functions that can raise. A `try` catches
-/// the raises inside its argument.
 pub(crate) fn expr_may_raise(
     e: &Expr,
     cur_mod: &str,
@@ -460,7 +663,7 @@ pub(crate) fn expr_may_raise(
         }
         Expr::Apply { target, args } => {
             let target_raises = match target {
-                ApplyTarget::Var(_) => true, // badfun/badarity
+                ApplyTarget::Var(_) => true,
                 ApplyTarget::LocalFun(f) => {
                     letrec_bound.contains(f)
                         || raise_set.contains(&(cur_mod.to_string(), f.clone()))
@@ -473,44 +676,17 @@ pub(crate) fn expr_may_raise(
         }
         Expr::Call { module, name, args } => {
             if is_native_module(module) {
-                let nr = native_fn(module, name, args.len()).map_or(true, |nf| nf.may_raise);
+                let nr = native_fn(module, name, args.len()).is_none_or(|nf| nf.may_raise);
                 return nr
                     || args
                         .iter()
                         .any(|a| expr_may_raise(a, cur_mod, raise_set, letrec_bound));
             }
-            if matches!(
-                module.as_str(),
-                "maps"
-                    | "io"
-                    | "unicode"
-                    | "persistent_term"
-                    | "code"
-                    | "io_lib"
-                    | "logger"
-                    | "ets"
-                    | "application"
-                    | "file"
-                    | "prim_file"
-                    | "erts_internal"
-                    | "elixir_erl"
-                    | "erl_eval"
-                    | "beam_lib"
-                    | "global"
-                    | "global_group"
-                    | "net_kernel"
-                    | "math"
-                    | "re"
-                    | "timer"
-                    | "gen_tcp"
-                    | "inet"
-                    | "zlib"
-                    | "crypto"
-            ) {
+            if module != "erlang" && is_bif(module, name, args.len()) {
                 return true;
             }
             let callee = if module == "erlang" {
-                erlang_may_raise(name, args.len())
+                erlang_may_raise(name, args)
             } else {
                 raise_set.contains(&(
                     module.clone(),
@@ -527,11 +703,12 @@ pub(crate) fn expr_may_raise(
         }
         Expr::CallDyn { .. } => true,
         Expr::PrimOp { name, .. } if is_raise(name) => true,
+        Expr::PrimOp { name, args } if name == "recv_wait_timeout" => !valid_timeout(args),
         Expr::PrimOp { args, .. } => args
             .iter()
             .any(|a| expr_may_raise(a, cur_mod, raise_set, letrec_bound)),
         Expr::Case { arg, clauses } => {
-            let refutable = clauses.last().map_or(true, |c| !clause_irrefutable(c));
+            let refutable = clauses.last().is_none_or(|c| !clause_irrefutable(c));
             refutable
                 || expr_may_raise(arg, cur_mod, raise_set, letrec_bound)
                 || clauses.iter().any(|c| {
@@ -539,17 +716,11 @@ pub(crate) fn expr_may_raise(
                         || expr_may_raise(&c.body, cur_mod, raise_set, letrec_bound)
                 })
         }
-        // This try catches the raises inside the protected argument.
         Expr::Try { body, handler, .. } => {
             expr_may_raise(body, cur_mod, raise_set, letrec_bound)
                 || expr_may_raise(handler, cur_mod, raise_set, letrec_bound)
         }
-        // Construction raises badarg on non-integer values and on non-binary
-        // splices. Fully-constant literals compile to static terms, so they
-        // do not raise.
         Expr::Binary(segs) => !binary_all_const(segs),
-        // Updates raise badmap or badkey. Construction raises only through
-        // the children.
         Expr::Map { pairs, update } => {
             update.is_some()
                 || pairs.iter().any(|(k, _, v)| {
@@ -560,9 +731,6 @@ pub(crate) fn expr_may_raise(
     }
 }
 
-/// Does the evaluation of `e` contain a GC point? Allocation sites are GC
-/// points. Calls consult the fixpoint set, which can still grow. Letrec-bound
-/// applies and fun-value applies count as GC points. This is conservative.
 pub(crate) fn expr_may_gc(
     e: &Expr,
     cur_mod: &str,
@@ -571,24 +739,15 @@ pub(crate) fn expr_may_gc(
 ) -> bool {
     match e {
         Expr::Var(_) => false,
-        Expr::Lit(Literal::Float(_)) => true, // boxed
+        Expr::Lit(Literal::Float(_)) => true,
         Expr::Lit(_) => false,
-        // Allocation sites. CallDyn builds its args list, and its callee is
-        // unknown.
         Expr::Tuple(_)
         | Expr::Cons(..)
         | Expr::LetRec { .. }
         | Expr::Map { .. }
         | Expr::CallDyn { .. } => true,
-        // Funs without captures are static constants. They do not allocate.
-        Expr::FunRef { .. } => false,
-        Expr::Fun(fun) => {
-            let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
-            let mut out = BTreeSet::new();
-            free_vars(&fun.body, &mut bound, &mut out);
-            !out.is_empty()
-        }
-        // Fully-constant binaries are static terms. They do not allocate.
+        Expr::FunRef { module, fun } => module.is_none() && letrec_bound.contains(fun),
+        Expr::Fun(fun) => has_captures(fun, letrec_bound),
         Expr::Binary(segs) => !binary_all_const(segs),
         Expr::Apply { target, args } => {
             let target_gc = match target {
@@ -614,55 +773,13 @@ pub(crate) fn expr_may_gc(
                     .any(|a| raise_arg_may_gc(a, cur_mod, gc_set, letrec_bound));
             }
             if is_native_module(module) {
-                let ng = native_fn(module, name, args.len()).map_or(true, |nf| nf.may_gc);
+                let ng = native_fn(module, name, args.len()).is_none_or(|nf| nf.may_gc);
                 return ng
                     || args
                         .iter()
                         .any(|a| expr_may_gc(a, cur_mod, gc_set, letrec_bound));
             }
-            if module == "erlang" && erlang_may_gc(name, args.len()) {
-                return true;
-            }
-            if module == "maps"
-                && matches!(
-                    name.as_str(),
-                    "put"
-                        | "remove"
-                        | "merge"
-                        | "from_list"
-                        | "to_list"
-                        | "find"
-                        | "fold"
-                        | "keys"
-                        | "values"
-                        | "iterator"
-                        | "next"
-                        | "merge_with"
-                        | "take"
-                        | "update"
-                        | "update_with"
-                        | "foreach"
-                        | "with"
-                        | "without"
-                )
-            {
-                return true;
-            }
-            // io:nl allocates its newline binary. unicode and re allocate
-            // their results. file, gen_tcp, and inet allocate result tuples
-            // and can suspend.
-            if matches!(
-                module.as_str(),
-                "io" | "unicode"
-                    | "re"
-                    | "timer"
-                    | "file"
-                    | "prim_file"
-                    | "gen_tcp"
-                    | "inet"
-                    | "crypto"
-                    | "zlib"
-            ) {
+            if bif_may_gc(module, name, args.len()) {
                 return true;
             }
             let callee_gc = module != "erlang"
@@ -681,8 +798,6 @@ pub(crate) fn expr_may_gc(
         Expr::PrimOp { name, args } if is_raise(name) => args
             .iter()
             .any(|a| raise_arg_may_gc(a, cur_mod, gc_set, letrec_bound)),
-        // recv_wait_timeout suspends the process. Other processes run and
-        // can collect the shared heap, so it is a GC point.
         Expr::PrimOp { name, .. } if name == "recv_wait_timeout" => true,
         Expr::PrimOp { args, .. } => args
             .iter()
@@ -718,9 +833,6 @@ pub(crate) fn expr_may_gc(
     }
 }
 
-/// GC-point analysis for raise arguments. The eternal allocator builds the
-/// reason term, and it has no GC. Allocation nodes therefore do not count.
-/// Only calls into compiled code count.
 pub(crate) fn raise_arg_may_gc(
     e: &Expr,
     cur_mod: &str,
@@ -736,23 +848,10 @@ pub(crate) fn raise_arg_may_gc(
             raise_arg_may_gc(h, cur_mod, gc_set, letrec_bound)
                 || raise_arg_may_gc(t, cur_mod, gc_set, letrec_bound)
         }
-        // Every node with control flow or calls goes to the full analysis.
         other => expr_may_gc(other, cur_mod, gc_set, letrec_bound),
     }
 }
 
-// Effect condensers
-//
-// These are arm-for-arm mirrors of expr_may_raise, expr_may_gc, and
-// raise_arg_may_gc. Keep them in sync. The mapping is:
-// - Every `set.contains(k)` becomes `deps.insert(k)`. A Local target
-//   resolves against cur_mod.
-// - Every unconditional `true` sets `base`.
-// - Every early return that skips the child scan stays an early return.
-// The short-circuit evaluation of the walkers does not change the value of
-// the OR, so `base || deps ∩ set` is exact.
-
-/// Mirror of expr_may_raise. Keep it in sync.
 pub(crate) fn cond_may_raise(
     e: &Expr,
     cur_mod: &str,
@@ -790,7 +889,7 @@ pub(crate) fn cond_may_raise(
         }
         Expr::Apply { target, args } => {
             match target {
-                ApplyTarget::Var(_) => *base = true, // badfun/badarity
+                ApplyTarget::Var(_) => *base = true,
                 ApplyTarget::LocalFun(f) => {
                     if letrec_bound.contains(f) {
                         *base = true;
@@ -803,39 +902,12 @@ pub(crate) fn cond_may_raise(
                 .for_each(|a| cond_may_raise(a, cur_mod, letrec_bound, base, deps));
         }
         Expr::Call { module, name, args } => {
-            if matches!(
-                module.as_str(),
-                "maps"
-                    | "io"
-                    | "unicode"
-                    | "persistent_term"
-                    | "code"
-                    | "io_lib"
-                    | "logger"
-                    | "ets"
-                    | "application"
-                    | "file"
-                    | "prim_file"
-                    | "erts_internal"
-                    | "elixir_erl"
-                    | "erl_eval"
-                    | "beam_lib"
-                    | "global"
-                    | "global_group"
-                    | "net_kernel"
-                    | "math"
-                    | "re"
-                    | "timer"
-                    | "gen_tcp"
-                    | "inet"
-                    | "zlib"
-                    | "crypto"
-            ) {
+            if module != "erlang" && is_bif(module, name, args.len()) {
                 *base = true;
                 return;
             }
             if module == "erlang" {
-                if erlang_may_raise(name, args.len()) {
+                if erlang_may_raise(name, args) {
                     *base = true;
                 }
             } else {
@@ -852,11 +924,16 @@ pub(crate) fn cond_may_raise(
         }
         Expr::CallDyn { .. } => *base = true,
         Expr::PrimOp { name, .. } if is_raise(name) => *base = true,
+        Expr::PrimOp { name, args } if name == "recv_wait_timeout" => {
+            if !valid_timeout(args) {
+                *base = true;
+            }
+        }
         Expr::PrimOp { args, .. } => args
             .iter()
             .for_each(|a| cond_may_raise(a, cur_mod, letrec_bound, base, deps)),
         Expr::Case { arg, clauses } => {
-            if clauses.last().map_or(true, |c| !clause_irrefutable(c)) {
+            if clauses.last().is_none_or(|c| !clause_irrefutable(c)) {
                 *base = true;
             }
             cond_may_raise(arg, cur_mod, letrec_bound, base, deps);
@@ -865,7 +942,6 @@ pub(crate) fn cond_may_raise(
                 cond_may_raise(&c.body, cur_mod, letrec_bound, base, deps);
             }
         }
-        // This try catches the raises inside the protected argument.
         Expr::Try { body, handler, .. } => {
             cond_may_raise(body, cur_mod, letrec_bound, base, deps);
             cond_may_raise(handler, cur_mod, letrec_bound, base, deps);
@@ -887,7 +963,6 @@ pub(crate) fn cond_may_raise(
     }
 }
 
-/// Mirror of expr_may_gc. Keep it in sync.
 pub(crate) fn cond_may_gc(
     e: &Expr,
     cur_mod: &str,
@@ -897,26 +972,23 @@ pub(crate) fn cond_may_gc(
 ) {
     match e {
         Expr::Var(_) => {}
-        Expr::Lit(Literal::Float(_)) => *base = true, // boxed
+        Expr::Lit(Literal::Float(_)) => *base = true,
         Expr::Lit(_) => {}
-        // Allocation sites. CallDyn builds its args list, and its callee is
-        // unknown.
         Expr::Tuple(_)
         | Expr::Cons(..)
         | Expr::LetRec { .. }
         | Expr::Map { .. }
         | Expr::CallDyn { .. } => *base = true,
-        // Funs without captures are static constants. They do not allocate.
-        Expr::FunRef { .. } => {}
-        Expr::Fun(fun) => {
-            let mut bound: HashSet<String> = fun.params.iter().cloned().collect();
-            let mut out = BTreeSet::new();
-            free_vars(&fun.body, &mut bound, &mut out);
-            if !out.is_empty() {
+        Expr::FunRef { module, fun } => {
+            if module.is_none() && letrec_bound.contains(fun) {
                 *base = true;
             }
         }
-        // Fully-constant binaries are static terms. They do not allocate.
+        Expr::Fun(fun) => {
+            if has_captures(fun, letrec_bound) {
+                *base = true;
+            }
+        }
         Expr::Binary(segs) => {
             if !binary_all_const(segs) {
                 *base = true;
@@ -947,51 +1019,7 @@ pub(crate) fn cond_may_gc(
                     .for_each(|a| cond_raise_arg_may_gc(a, cur_mod, letrec_bound, base, deps));
                 return;
             }
-            if module == "erlang" && erlang_may_gc(name, args.len()) {
-                *base = true;
-                return;
-            }
-            if module == "maps"
-                && matches!(
-                    name.as_str(),
-                    "put"
-                        | "remove"
-                        | "merge"
-                        | "from_list"
-                        | "to_list"
-                        | "find"
-                        | "fold"
-                        | "keys"
-                        | "values"
-                        | "iterator"
-                        | "next"
-                        | "merge_with"
-                        | "take"
-                        | "update"
-                        | "update_with"
-                        | "foreach"
-                        | "with"
-                        | "without"
-                )
-            {
-                *base = true;
-                return;
-            }
-            // io:nl allocates its newline binary. unicode and re allocate
-            // their results. file, gen_tcp, and inet allocate result tuples
-            // and can suspend.
-            if matches!(
-                module.as_str(),
-                "io" | "unicode"
-                    | "re"
-                    | "timer"
-                    | "file"
-                    | "prim_file"
-                    | "gen_tcp"
-                    | "inet"
-                    | "crypto"
-                    | "zlib"
-            ) {
+            if bif_may_gc(module, name, args.len()) {
                 *base = true;
                 return;
             }
@@ -1010,8 +1038,6 @@ pub(crate) fn cond_may_gc(
         Expr::PrimOp { name, args } if is_raise(name) => args
             .iter()
             .for_each(|a| cond_raise_arg_may_gc(a, cur_mod, letrec_bound, base, deps)),
-        // recv_wait_timeout suspends the process. Other processes run and
-        // can collect the shared heap, so it is a GC point.
         Expr::PrimOp { name, .. } if name == "recv_wait_timeout" => *base = true,
         Expr::PrimOp { args, .. } => args
             .iter()
@@ -1050,7 +1076,6 @@ pub(crate) fn cond_may_gc(
     }
 }
 
-/// Mirror of raise_arg_may_gc. Keep it in sync.
 pub(crate) fn cond_raise_arg_may_gc(
     e: &Expr,
     cur_mod: &str,
@@ -1067,7 +1092,6 @@ pub(crate) fn cond_raise_arg_may_gc(
             cond_raise_arg_may_gc(h, cur_mod, letrec_bound, base, deps);
             cond_raise_arg_may_gc(t, cur_mod, letrec_bound, base, deps);
         }
-        // Every node with control flow or calls goes to the full analysis.
         other => cond_may_gc(other, cur_mod, letrec_bound, base, deps),
     }
 }

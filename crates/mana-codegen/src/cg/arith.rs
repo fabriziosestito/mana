@@ -11,8 +11,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .into_int_value())
     }
 
-    /// Returns an i1 that is true when `a` is a small int. If `b` is given,
-    /// the i1 is true only when both are small ints.
     pub(crate) fn small_test(
         &self,
         a: IntValue<'ctx>,
@@ -35,7 +33,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         match b {
             None => tag_of(a, "sm.a"),
             Some(b) => {
-                // ((a^1) | (b^1)) & 7 == 0 holds exactly when both tags are 001.
                 let xa = self
                     .builder
                     .build_xor(a, self.i64t.const_int(TAG_SMALL, false), "sm.xa")
@@ -56,8 +53,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// Numeric op with an inline path for two small ints and the mana_rt_arith
-    /// slow path (floats, badarith). The slow path can raise. It never runs a GC.
     pub(crate) fn arith_fastslow(
         &self,
         f: FunctionValue<'ctx>,
@@ -75,12 +70,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(be)?;
 
         self.builder.position_at_end(fast);
-        // Small results that leave the 61-bit range go to the slow path for
-        // bignum promotion. The +, -, and * cases use overflow intrinsics on
-        // tagged values. Because tagged(x) = 8x+1, a + (b-1) and a - (b-1) are
-        // tagged sums. Their i64 overflow flag fires exactly when the true
-        // result leaves the small range. Untagged 61-bit values can never
-        // overflow an i64 intrinsic.
         let to_slow = |cond: IntValue<'ctx>, tag: &str| -> CgResult<()> {
             let cont = self.ctx.append_basic_block(f, tag);
             self.builder
@@ -116,7 +105,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             Ok((v, o))
         };
         let small_range_ok = |v: IntValue<'ctx>| -> CgResult<IntValue<'ctx>> {
-            // (v << 3) >> 3 == v holds exactly when v fits the 61-bit small range.
             let sh = self
                 .builder
                 .build_left_shift(v, self.i64t.const_int(3, false), "rng.l")
@@ -133,31 +121,31 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             ("+", Some(b)) => {
                 let b1 = self
                     .builder
-                    .build_int_sub(b, self.i64t.const_int(1, false), "add.b")
+                    .build_int_sub(b, self.i64t.const_int(TAG_SMALL, false), "add.b")
                     .map_err(be)?;
                 let (v, o) = ovf(a, b1, "llvm.sadd.with.overflow")?;
                 to_slow(o, "add.k")?;
-                v // The sum is already tagged.
+                v
             }
             ("-", Some(b)) => {
                 let b1 = self
                     .builder
-                    .build_int_sub(b, self.i64t.const_int(1, false), "sub.b")
+                    .build_int_sub(b, self.i64t.const_int(TAG_SMALL, false), "sub.b")
                     .map_err(be)?;
                 let (v, o) = ovf(a, b1, "llvm.ssub.with.overflow")?;
                 to_slow(o, "sub.k")?;
-                v // The difference is already tagged.
+                v
             }
             ("*", Some(b)) => {
                 let ua = self.untag_int(a)?;
                 let b8 = self
                     .builder
-                    .build_xor(b, self.i64t.const_int(1, false), "mul.b")
+                    .build_xor(b, self.i64t.const_int(TAG_SMALL, false), "mul.b")
                     .map_err(be)?;
                 let (v, o) = ovf(ua, b8, "llvm.smul.with.overflow")?;
                 to_slow(o, "mul.k")?;
                 self.builder
-                    .build_or(v, self.i64t.const_int(1, false), "mul.t")
+                    .build_or(v, self.i64t.const_int(TAG_SMALL, false), "mul.t")
                     .map_err(be)?
             }
             ("div", Some(b)) => {
@@ -172,7 +160,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .builder
                     .build_int_signed_div(ua, ub, "div")
                     .map_err(be)?;
-                // -2^60 div -1 leaves the small range.
                 let bad = small_range_ok(q)?;
                 to_slow(bad, "div.k2")?;
                 self.retag_int(q)?
@@ -220,7 +207,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .builder
                     .build_int_sub(self.i64t.const_zero(), ua, "neg")
                     .map_err(be)?;
-                let bad = small_range_ok(v)?; // -(-2^60) leaves the small range.
+                let bad = small_range_ok(v)?;
                 to_slow(bad, "neg.k")?;
                 self.retag_int(v)?
             }
@@ -239,7 +226,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .build_select(neg, nv, ua, "abs")
                     .map_err(be)?
                     .into_int_value();
-                let bad = small_range_ok(v)?; // abs(-2^60) leaves the small range.
+                let bad = small_range_ok(v)?;
                 to_slow(bad, "abs.k")?;
                 self.retag_int(v)?
             }
@@ -249,7 +236,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.builder.build_unconditional_branch(merge).map_err(be)?;
 
         self.builder.position_at_end(slow);
-        let bb = b.unwrap_or(self.i64t.const_int(1, false)); // For unary ops, the second argument is the small 0.
+        let bb = b.unwrap_or(self.i64t.const_int(1, false));
         let call = self
             .builder
             .build_call(
@@ -274,11 +261,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(phi.as_basic_value().into_int_value())
     }
 
-    /// Byte-data base address of a bin-kind subject (KIND_BIN or a
-    /// KIND_SUBBIN view). The caller must already preflight the subject as a
-    /// bin kind. Bit 3 of the header distinguishes 5 from 13. The function emits
-    /// pure loads. Callers must recompute after any GC point, because the parent
-    /// moves.
     pub(crate) fn bin_base_addr(
         &self,
         f: FunctionValue<'ctx>,
@@ -294,11 +276,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(be)
     }
 
-    /// Returns (root binary term, byte offset into it) for a preflighted binary
-    /// subject. For a plain KIND_BIN, the result is the subject with offset 0.
-    /// For a KIND_SUBBIN, the result is the parent of the view and the stored
-    /// offset. The code branches inline on the view bit. Kinds 5 and 13 differ
-    /// only in bit 3.
     pub(crate) fn bin_parent_off(
         &self,
         f: FunctionValue<'ctx>,
@@ -315,7 +292,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .into_int_value();
         let viewbit = self
             .builder
-            .build_and(header, self.i64t.const_int(8, false), "bba.vb")
+            .build_and(header, self.i64t.const_int(SUBBIN_BIT, false), "bba.vb")
             .map_err(be)?;
         let is_view = self
             .builder
@@ -365,8 +342,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         ))
     }
 
-    /// Computes `boxed(v) && header.kind == kind` as an i1, via control flow.
-    /// The `test` closure computes the header part of the condition.
     pub(crate) fn kind_test(
         &self,
         f: FunctionValue<'ctx>,

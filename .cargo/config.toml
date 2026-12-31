@@ -1,0 +1,5 @@
+[env]
+# pcre2-sys builds its bundled source instead of linking a system libpcre2.
+PCRE2_SYS_STATIC = { value = "1", force = true }
+# The default is the SDK version, which can be newer than the one cc links for.
+MACOSX_DEPLOYMENT_TARGET = "11.0"

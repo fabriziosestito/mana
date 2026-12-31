@@ -1,29 +1,69 @@
-//! Module compilation: declare every included function, compile each body,
-//! and emit `main` for the entry module.
-//!
-//! Contract: a function that the compiler cannot compile becomes a stub
-//! that prints a message and exits. A call into a module that is not
-//! compiled aborts at the call site. Both choices keep the may-raise
-//! analysis consistent.
-
 use crate::*;
 
+/// BEAM replaces the body of such a function. A NIF library that is not loaded
+/// raises another reason, which a program can expect.
+fn is_nif_stub(body: &Expr) -> bool {
+    matches!(body, Expr::Call { module, name, args }
+        if module == "erlang" && name == "nif_error"
+            && matches!(args.first(), Some(Expr::Lit(Literal::Atom(a))) if a.starts_with("undef")))
+}
+
+/// The compiler of Erlang leaves the other attributes out of a beam file.
+fn is_kept_attribute(name: &str) -> bool {
+    !matches!(
+        name,
+        "type"
+            | "spec"
+            | "callback"
+            | "opaque"
+            | "export_type"
+            | "record"
+            | "optional_callbacks"
+            | "file"
+            | "compile"
+    )
+}
+
 impl<'ctx, 'p> Cg<'ctx, 'p> {
+    fn compile_attributes(&self, ast: &Module) -> CgResult<()> {
+        let mut list = Expr::Lit(Literal::Nil);
+        for (name, value) in ast.attributes.iter().rev() {
+            if name == "on_load" {
+                self.warn(format!(
+                    "{}: -on_load is stubbed (unsupported: its function never runs)",
+                    self.module_name
+                ));
+            }
+            if !is_kept_attribute(name) {
+                continue;
+            }
+            let name = Expr::Lit(Literal::Atom(name.clone()));
+            let pair = Expr::Tuple(vec![name, value.clone()]);
+            if !is_static_term(&pair) {
+                self.warn(format!(
+                    "{}: module_info lacks an attribute with a map or a large integer",
+                    self.module_name
+                ));
+                continue;
+            }
+            list = Expr::Cons(Box::new(pair), Box::new(list));
+        }
+        let some_fun = self.fns.borrow().values().next().copied();
+        if let (Expr::Cons(..), Some(f)) = (&list, some_fun) {
+            self.attributes.set(self.const_term(f, &list)?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn compile(
         &self,
         ast: &Module,
         include: &HashSet<FunName>,
         entry: Option<&FunName>,
     ) -> CgResult<()> {
-        // Module and function names are atoms on BEAM. They must satisfy
-        // binary_to_existing_atom, and the S4 export table will need them.
         self.atom_global(&ast.name);
-        for b in &ast.behaviours {
-            self.atom_global(b);
-            self.behaviours
-                .borrow_mut()
-                .push((ast.name.clone(), b.clone()));
-        }
+        self.fun_origins
+            .replace(FunOrigins::from_annotation(&ast.annotation)?);
         for (fname, _) in &ast.definitions {
             if include.contains(fname) {
                 self.atom_global(&fname.name);
@@ -36,10 +76,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             let f = self.declare_compiled(&mangle(&self.module_name, fname), fun.params.len());
             self.fns.borrow_mut().insert(fname.clone(), f);
-            if exported.contains(fname) && fname.name != "module_info" {
+            if exported.contains(fname)
+                && fname.name != "module_info"
+                && !is_bif(&self.module_name, &fname.name, fname.arity)
+            {
                 self.exports.borrow_mut().push((fname.clone(), f));
             }
         }
+        self.compile_attributes(ast)?;
 
         for (fname, fun) in &ast.definitions {
             if !include.contains(fname) {
@@ -48,16 +92,30 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             if self.emit_native_override(fname)? {
                 continue;
             }
+            let native;
+            let mut fun = fun;
+            if is_nif_stub(&fun.body) {
+                if !is_bif(&self.module_name, &fname.name, fname.arity) {
+                    self.emit_missing_nif(fname)?;
+                    continue;
+                }
+                // A call inside the module reaches this body.
+                native = Fun {
+                    name: None,
+                    params: fun.params.clone(),
+                    body: Expr::Call {
+                        module: self.module_name.clone(),
+                        name: fname.name.clone(),
+                        args: fun.params.iter().cloned().map(Expr::Var).collect(),
+                    },
+                };
+                fun = &native;
+            }
             if let Err(e) = self.compile_fn(fname, fun) {
-                // Function-granular poisoning: stdlib modules contain
-                // corners that we do not compile yet (sub-byte bitstrings,
-                // and more). The function becomes a stub that reports and
-                // exits if a program reaches it. Lifts that this function
-                // already queued get stubbed too, because they were declared.
-                eprintln!(
-                    "manac: warning: {}:{}/{} stubbed (unsupported: {})",
+                self.warn(format!(
+                    "{}:{}/{} stubbed (unsupported: {})",
                     self.module_name, fname.name, fname.arity, e
-                );
+                ));
                 let msg = format!("{}:{}/{}: {}", self.module_name, fname.name, fname.arity, e);
                 let fv = self.fns.borrow()[fname];
                 self.emit_unsupported_stub(fv, &msg)?;
@@ -77,17 +135,23 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// Wipe a half-compiled function and replace its body with a loud
-    /// runtime failure (print + exit). The stub aborts and does not raise.
-    /// This keeps the may-raise analysis consistent, because callers do not
-    /// always check.
+    /// Makes native functions callable through the export table.
+    pub(crate) fn export_natives(&self, natives: &BTreeSet<(String, FunName)>) -> CgResult<()> {
+        for (module, fname) in natives {
+            self.atom_global(module);
+            self.atom_global(&fname.name);
+            let shim = self.fun_shim(Some(module), fname)?;
+            let c_code = self.ccc_shim_wrapper(shim, fname.arity)?;
+            self.native_exports
+                .borrow_mut()
+                .push((module.clone(), fname.clone(), c_code, shim));
+        }
+        Ok(())
+    }
+
     pub(crate) fn emit_unsupported_stub(&self, f: FunctionValue<'ctx>, msg: &str) -> CgResult<()> {
-        // Never delete half-built blocks. If you erase a block that another
-        // block still branches to, the module becomes corrupt. LLVM erase
-        // does not fix up uses. This fault appeared as glibc heap
-        // corruption. Instead, terminate every unterminated block and
-        // prepend a fresh entry. The old body becomes unreachable garbage
-        // that O2 removes.
+        // If you erase a block that another block still branches to, the
+        // module becomes corrupt. LLVM erase does not fix up uses.
         for bb in f.get_basic_blocks() {
             if bb.get_terminator().is_none() {
                 self.builder.position_at_end(bb);
@@ -99,36 +163,79 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             None => self.ctx.append_basic_block(f, "entry"),
         };
         self.builder.position_at_end(entry);
+        if self.can_raise(f) {
+            let ctx = f.get_nth_param(0).unwrap().into_pointer_value();
+            let result = self.message_call("mana_rt_raise_unsupported", ctx, msg)?;
+            self.builder.build_return(Some(&result)).map_err(be)?;
+            return Ok(());
+        }
+        self.emit_exit(msg)
+    }
+
+    /// The body of a fun of a function that is not in the program.
+    pub(crate) fn emit_missing_fun(&self, f: FunctionValue<'ctx>, call: &str) -> CgResult<()> {
+        let entry = self.ctx.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let ctx = f.get_nth_param(0).unwrap().into_pointer_value();
+        let msg = format!("{}: call of missing function {call}", self.module_name);
+        let result = self.message_call("mana_rt_raise_missing", ctx, &msg)?;
+        self.builder.build_return(Some(&result)).map_err(be)?;
+        Ok(())
+    }
+
+    /// The callers of `f` check for an exception. They do not after a call of a
+    /// function that the analysis has found not to raise.
+    fn can_raise(&self, f: FunctionValue<'ctx>) -> bool {
+        let name = self
+            .fns
+            .borrow()
+            .iter()
+            .find_map(|(name, v)| (*v == f).then(|| name.clone()));
+        name.is_none_or(|name| self.raise_set.contains(&(self.module_name.clone(), name)))
+    }
+
+    fn message_call(
+        &self,
+        symbol: &str,
+        ctx: PointerValue<'ctx>,
+        msg: &str,
+    ) -> CgResult<IntValue<'ctx>> {
         let ptr = self.static_bytes(msg.as_bytes())?;
+        let len = self.i64t.const_int(msg.len() as u64, false);
+        let callee = self.rt_fn(symbol, || {
+            let ptr = BasicMetadataTypeEnum::PointerType(self.ptrt);
+            let int = BasicMetadataTypeEnum::IntType(self.i64t);
+            self.i64t.fn_type(&[ptr, ptr, int], false)
+        });
+        let call = self
+            .builder
+            .build_call(callee, &[ctx.into(), ptr.into(), len.into()], "raise")
+            .map_err(be)?;
+        Ok(call_result(call)?.into_int_value())
+    }
+
+    /// Ends the program with a message.
+    fn emit_exit(&self, msg: &str) -> CgResult<()> {
+        let ptr = self.static_bytes(msg.as_bytes())?;
+        let len = self.i64t.const_int(msg.len() as u64, false);
         let callee = self.rt_fn("mana_rt_unsupported", || {
-            self.ctx.void_type().fn_type(
-                &[
-                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                ],
-                false,
-            )
+            let ptr = BasicMetadataTypeEnum::PointerType(self.ptrt);
+            let int = BasicMetadataTypeEnum::IntType(self.i64t);
+            self.ctx.void_type().fn_type(&[ptr, int], false)
         });
         self.builder
-            .build_call(
-                callee,
-                &[
-                    ptr.into(),
-                    self.i64t.const_int(msg.len() as u64, false).into(),
-                ],
-                "",
-            )
+            .build_call(callee, &[ptr.into(), len.into()], "")
             .map_err(be)?;
         self.builder.build_unreachable().map_err(be)?;
         Ok(())
     }
 
-    /// A call into a module that is not compiled. BEAM loads such code and
-    /// fails only when the call executes. So the abort happens at the CALL
-    /// SITE (print + exit, like unsupported stubs), and the whole caller is
-    /// not stubbed. The abort keeps the may-raise analysis consistent.
-    /// Guarded dead branches (`if mix_available?(), do: Mix...`) stay live.
-    /// Returns a dummy value, positioned in a dead block.
+    /// The module, or only this function of it, is not in the program.
+    pub(crate) fn is_missing(&self, module: &str, name: &str, arity: usize) -> bool {
+        let missing = self.missing.borrow();
+        missing.contains(module) || missing.contains(&format!("{module}:{name}/{arity}"))
+    }
+
     pub(crate) fn emit_missing_call_abort(
         &self,
         f: FunctionValue<'ctx>,
@@ -136,96 +243,118 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         name: &str,
         arity: usize,
     ) -> CgResult<IntValue<'ctx>> {
-        let msg = format!(
-            "{}: call into missing module {}:{}/{}",
-            self.module_name, module, name, arity
-        );
-        let ptr = self.static_bytes(msg.as_bytes())?;
-        let callee = self.rt_fn("mana_rt_unsupported", || {
-            self.ctx.void_type().fn_type(
-                &[
-                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                ],
-                false,
-            )
-        });
-        self.builder
-            .build_call(
-                callee,
-                &[
-                    ptr.into(),
-                    self.i64t.const_int(msg.len() as u64, false).into(),
-                ],
-                "",
-            )
-            .map_err(be)?;
-        self.builder.build_unreachable().map_err(be)?;
-        let dead = self.ctx.append_basic_block(f, "missing.dead");
-        self.builder.position_at_end(dead);
-        Ok(self.i64t.const_int(NIL, false))
+        let call = format!("{module}:{name}/{arity}");
+        let what = format!("call of missing function {call}");
+        self.emit_abort(f, "mana_rt_raise_missing", &what)
     }
 
-    /// Functions that BEAM implements in C (nif_error stubs in lists.erl and
-    /// binary.erl) get native bodies. Returns true if this function handled
-    /// the definition. A plan is (helper, drop_trailing_args,
-    /// extra_const_args). The helper "" means the identity function
-    /// (compile_pattern).
+    /// A call of a function that is not in the program.
+    pub(crate) fn compile_missing_call(
+        &self,
+        f: FunctionValue<'ctx>,
+        module: &str,
+        name: &str,
+        args: &[Expr],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        match silent_log(name, args.len()) {
+            Some(result) if module == LOGGER => {
+                self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+                match result {
+                    "[]" => Ok(self.nil()),
+                    atom => self.atom_term(atom),
+                }
+            }
+            _ => {
+                self.eval_siblings(f, &args.iter().collect::<Vec<_>>(), scope)?;
+                self.emit_missing_call_abort(f, module, name, args.len())
+            }
+        }
+    }
+
+    /// Raises when the code is reached, and lets the rest of the function
+    /// compile.
+    pub(crate) fn emit_call_abort(
+        &self,
+        f: FunctionValue<'ctx>,
+        what: &str,
+    ) -> CgResult<IntValue<'ctx>> {
+        self.emit_abort(f, "mana_rt_raise_unsupported", what)
+    }
+
+    fn emit_abort(
+        &self,
+        f: FunctionValue<'ctx>,
+        symbol: &str,
+        what: &str,
+    ) -> CgResult<IntValue<'ctx>> {
+        let msg = format!("{}: {what}", self.module_name);
+        let caught = !self.handlers.borrow().is_empty();
+        if caught || self.can_raise(f) {
+            let result = self.message_call(symbol, self.ctx_val(), &msg)?;
+            return self.check_exc(f, result);
+        }
+        self.emit_exit(&msg)?;
+        let dead = self.ctx.append_basic_block(f, "missing.dead");
+        self.builder.position_at_end(dead);
+        Ok(self.nil())
+    }
+
     pub(crate) fn emit_native_override(&self, fname: &FunName) -> CgResult<bool> {
-        const NIL_C: u64 = 0b011;
-        const SMALL0: u64 = 0b001;
-        const SMALL1: u64 = (1 << 3) | 0b001;
+        const SMALL0: u64 = TAG_SMALL;
+        const SMALL1: u64 = (1 << 3) | TAG_SMALL;
         let plan: (&str, usize, &[u64]) =
             match (self.module_name.as_str(), fname.name.as_str(), fname.arity) {
                 ("lists", "reverse", 2) => ("mana_rt_lists_reverse", 0, &[]),
                 ("lists", "member", 2) => ("mana_rt_lists_member", 0, &[]),
-                ("lists", "keyfind", 3) => ("mana_rt_lists_keyfind", 0, &[0]),
-                ("lists", "keymember", 3) => ("mana_rt_lists_keyfind", 0, &[1]),
-                ("lists", "keysearch", 3) => ("mana_rt_lists_keyfind", 0, &[2]),
-                ("binary", "split", 2) => ("mana_rt_binary_split", 0, &[NIL_C]),
+                ("lists", "keyfind", 3) => ("mana_rt_lists_keyfind", 0, &[KEYFIND_TUPLE]),
+                ("lists", "keymember", 3) => ("mana_rt_lists_keyfind", 0, &[KEYFIND_MEMBER]),
+                ("lists", "keysearch", 3) => ("mana_rt_lists_keyfind", 0, &[KEYFIND_SEARCH]),
+                ("binary", "split", 2) => ("mana_rt_binary_split", 0, &[NIL]),
                 ("binary", "split", 3) => ("mana_rt_binary_split", 0, &[]),
-                ("binary", "match", 2) => ("mana_rt_binary_match", 0, &[0]),
-                ("binary", "match", 3) => ("mana_rt_binary_match", 1, &[0]),
-                ("binary", "matches", 2) => ("mana_rt_binary_match", 0, &[1]),
-                ("binary", "matches", 3) => ("mana_rt_binary_match", 1, &[1]),
-                ("binary", "part", 3) => ("mana_rt_binary_part", 0, &[]),
+                ("binary", "match", 2) => ("mana_rt_binary_match", 0, &[NIL, BIN_MATCH_FIRST]),
+                ("binary", "match", 3) => ("mana_rt_binary_match", 0, &[BIN_MATCH_FIRST]),
+                // TODO(bitstring): it appends 4 bits at a time.
+                ("binary", "decode_hex2", 2) => ("mana_rt_decode_hex_rest", 0, &[]),
+                ("binary", "matches", 2) => ("mana_rt_binary_match", 0, &[NIL, BIN_MATCH_ALL]),
+                ("binary", "matches", 3) => ("mana_rt_binary_match", 0, &[BIN_MATCH_ALL]),
                 ("binary", "copy", 1) => ("mana_rt_binary_copy", 0, &[SMALL1]),
                 ("binary", "copy", 2) => ("mana_rt_binary_copy", 0, &[]),
                 ("binary", "at", 2) => ("mana_rt_binary_at", 0, &[0]),
                 ("binary", "first", 1) => ("mana_rt_binary_at", 0, &[SMALL0, 0]),
                 ("binary", "last", 1) => ("mana_rt_binary_at", 0, &[SMALL0, 1]),
                 ("binary", "encode_unsigned", 1) => ("mana_rt_binary_encode_unsigned", 0, &[0]),
+                ("binary", "encode_unsigned", 2) => ("mana_rt_binary_encode_unsigned", 0, &[]),
                 ("binary", "decode_unsigned", 1) => ("mana_rt_binary_decode_unsigned", 0, &[0]),
                 ("binary", "decode_unsigned", 2) => ("mana_rt_binary_decode_unsigned", 0, &[]),
                 ("binary", "longest_common_prefix", 1) => ("mana_rt_binary_lcp", 0, &[0]),
                 ("binary", "longest_common_suffix", 1) => ("mana_rt_binary_lcp", 0, &[1]),
                 ("binary", "list_to_bin", 1) => ("mana_rt_list_to_binary", 0, &[]),
                 ("binary", "referenced_byte_size", 1) => ("mana_rt_byte_size", 0, &[]),
-                ("binary", "compile_pattern", 1) => ("", 0, &[]),
-                // TODO(bitstring): Elixir.Float decomposes IEEE bits with
-                // sub-bit segments, so the precision ops go native (see the
-                // Elixir.Float entries below).
-                // The time functions of os.erl are nif_error stubs (real BIFs
-                // on BEAM). The constant for the /0 form is 1_000_000_000 Hz,
-                // that is, the native unit (nanoseconds).
-                ("os", "system_time", 0) => {
-                    ("mana_rt_system_time", 0, &[(1_000_000_000u64 << 3) | 0b001])
-                }
+                ("os", "system_time", 0) => (
+                    "mana_rt_system_time",
+                    0,
+                    &[(1_000_000_000u64 << 3) | TAG_SMALL],
+                ),
                 ("os", "system_time", 1) => ("mana_rt_system_time", 0, &[]),
-                ("os", "getenv", 1) => ("mana_rt_os_getenv", 0, &[]),
-                // Compiler-gap overrides (AGENTS.md "BIF rule" #3): Elixir
-                // library code that we cannot compile yet. Delete each entry
-                // when its gap closes. Never add one for code that compiles
-                // today.
-                // TODO(port): System.cmd uses Erlang ports.
-                ("Elixir.System", "cmd", 2) => ("mana_rt_system_cmd", 0, &[NIL_C]),
-                ("Elixir.System", "cmd", 3) => ("mana_rt_system_cmd", 0, &[]),
-                // TODO(bitstring): Float.round/ceil/floor decompose IEEE
-                // bits with sub-byte segments.
-                ("Elixir.Float", "round", 2) => ("mana_rt_float_prec", 0, &[0]),
-                ("Elixir.Float", "ceil", 2) => ("mana_rt_float_prec", 0, &[1]),
-                ("Elixir.Float", "floor", 2) => ("mana_rt_float_prec", 0, &[2]),
-                _ => return Ok(false),
+                ("os", "perf_counter", 0) => (
+                    "mana_rt_monotonic_time",
+                    0,
+                    &[(1_000_000_000u64 << 3) | TAG_SMALL],
+                ),
+                ("os", "unsetenv", 1) => ("mana_rt_os_putenv", 0, &[0]),
+                ("file_io_server", "cafu", 6) => ("mana_rt_file_io_cafu", 0, &[]),
+                ("file", "native_name_encoding", 0) => ("mana_rt_file_name_encoding", 0, &[]),
+                // TODO(gzip-files): run raw_file_io_inflate and raw_file_io_deflate.
+                ("raw_file_io_compressed", "open_layer", 3) => {
+                    let f = self.fns.borrow()[fname];
+                    self.emit_unsupported_stub(f, "file:open with the mode compressed")?;
+                    return Ok(true);
+                }
+                (module, name, arity) => match nif(module, name, arity) {
+                    Some(symbol) => (symbol, 0, &[]),
+                    None => return Ok(false),
+                },
             };
         let f = self.fns.borrow()[fname];
         let entry = self.ctx.append_basic_block(f, "entry");
@@ -234,9 +363,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .set(Some(f.get_nth_param(0).unwrap().into_pointer_value()));
         self.handlers.borrow_mut().clear();
         self.propagate_bb.set(None);
-        self.cur_frame.set(None); // frameless: the body is a single forwarding call
+        self.cur_frame.set(None);
         if plan.0.is_empty() {
-            // identity: compile_pattern patterns are plain binaries here
             let v = self.param_at(f, 0, fname.arity)?;
             self.builder.build_return(Some(&v)).map_err(be)?;
             return Ok(true);
@@ -259,13 +387,20 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .builder
             .build_call(callee, &cargs, "natbif")
             .map_err(be)?;
-        // raising convention: the sentinel propagates through the return value
         let v = call_result(call)?;
         self.builder.build_return(Some(&v)).map_err(be)?;
         Ok(true)
     }
 
+    /// The body of a NIF that has no native function here.
+    fn emit_missing_nif(&self, fname: &FunName) -> CgResult<()> {
+        let name = format!("{}:{}/{}", self.module_name, fname.name, fname.arity);
+        let f = self.fns.borrow()[fname];
+        self.emit_unsupported_stub(f, &format!("unsupported NIF {name}"))
+    }
+
     pub(crate) fn compile_fn(&self, fname: &FunName, fun: &Fun) -> CgResult<()> {
+        self.cur_fun.replace(Some(fname.clone()));
         let f = self.fns.borrow()[fname];
         let entry = self.ctx.append_basic_block(f, "entry");
         self.builder.position_at_end(entry);
@@ -273,12 +408,22 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .set(Some(f.get_nth_param(0).unwrap().into_pointer_value()));
         self.handlers.borrow_mut().clear();
         self.propagate_bb.set(None);
-        // Read the args first. The spill area is only valid until the next call.
         let n = fun.params.len();
-        let vals: Vec<IntValue> = (0..n)
+        let mut vals: Vec<IntValue> = (0..n)
             .map(|i| self.param_at(f, i, n))
             .collect::<CgResult<_>>()?;
-        self.setup_frame(&fun.body, &fun.params, &[])?;
+        // A loop that only yields keeps its parameters in registers, and roots
+        // them when it does yield.
+        let may_gc = self
+            .gc_set
+            .contains(&(self.module_name.clone(), fname.clone()));
+        let bare = without_tail_calls(&fun.body);
+        if may_gc && !self.expr_gc(&bare) {
+            self.setup_frame(&bare, &fun.params, &[])?;
+            vals = self.emit_frameless_yield(f, vals)?;
+        } else {
+            self.setup_frame(&fun.body, &fun.params, &[])?;
+        }
         let mut scope = Scope::default();
         for (i, p) in fun.params.iter().enumerate() {
             let v = vals[i];
@@ -286,20 +431,82 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.bind_var(&mut scope, p, v)?;
         }
         self.emit_reduction_check(f)?;
+        self.liveness.replace(Liveness::of(&fun.body, &fun.params));
         let r = self.compile_tail(f, &fun.body, &mut scope);
+        self.liveness.take();
         self.patch_frame();
         r
     }
 
-    /// Preemption point: decrement the reduction budget, and yield to the
-    /// scheduler when the budget is exhausted. Only framed functions get this
-    /// check, and only AFTER the params are rooted. Yield points are GC
-    /// points. Everything live is already in frame slots here, so preemption
-    /// costs no extra spills.
+    /// The reduction check of a function without a frame. Returns `vals` as
+    /// they are after a possible yield.
+    fn emit_frameless_yield(
+        &self,
+        f: FunctionValue<'ctx>,
+        vals: Vec<IntValue<'ctx>>,
+    ) -> CgResult<Vec<IntValue<'ctx>>> {
+        let frame_ty = self.i64t.array_type(vals.len() as u32 + 2);
+        let frame = self
+            .builder
+            .build_alloca(frame_ty, "yield.frame")
+            .map_err(be)?;
+        let entry = self.builder.get_insert_block().unwrap();
+        let (yield_bb, cont) = self.emit_reduction_branch(f)?;
+        let ctx = self.ctx_val();
+        let prev = self.mem_load(ctx, CTX_ROOTS, MemKind::Ctx)?;
+        self.mem_store(frame, 0, prev, MemKind::Frame)?;
+        let len = self.i64t.const_int(vals.len() as u64, false);
+        self.mem_store(frame, 1, len, MemKind::Frame)?;
+        for (i, v) in vals.iter().enumerate() {
+            self.mem_store(frame, 2 + i as u64, *v, MemKind::Frame)?;
+        }
+        let frame_int = self
+            .builder
+            .build_ptr_to_int(frame, self.i64t, "yield.addr")
+            .map_err(be)?;
+        self.mem_store(ctx, CTX_ROOTS, frame_int, MemKind::Ctx)?;
+        self.builder
+            .build_call(self.rt_p_void("mana_rt_yield"), &[ctx.into()], "")
+            .map_err(be)?;
+        self.mem_store(ctx, CTX_ROOTS, prev, MemKind::Ctx)?;
+        let moved: Vec<IntValue> = (0..vals.len())
+            .map(|i| self.mem_load(frame, 2 + i as u64, MemKind::Frame))
+            .collect::<CgResult<_>>()?;
+        self.builder.build_unconditional_branch(cont).map_err(be)?;
+        self.builder.position_at_end(cont);
+        vals.iter()
+            .zip(&moved)
+            .map(|(old, new)| {
+                let phi = self.builder.build_phi(self.i64t, "arg").map_err(be)?;
+                phi.add_incoming(&[(old, entry), (new, yield_bb)]);
+                Ok(phi.as_basic_value().into_int_value())
+            })
+            .collect()
+    }
+
     pub(crate) fn emit_reduction_check(&self, f: FunctionValue<'ctx>) -> CgResult<()> {
         if !self.framed() {
             return Ok(());
         }
+        let (_, cont) = self.emit_reduction_branch(f)?;
+        self.builder
+            .build_call(
+                self.rt_p_void("mana_rt_yield"),
+                &[self.ctx_val().into()],
+                "",
+            )
+            .map_err(be)?;
+        self.builder.build_unconditional_branch(cont).map_err(be)?;
+        self.builder.position_at_end(cont);
+        Ok(())
+    }
+
+    /// Counts one reduction. Leaves the builder in the block that must yield,
+    /// and returns it with the block that continues.
+    fn emit_reduction_branch(
+        &self,
+        f: FunctionValue<'ctx>,
+    ) -> CgResult<(BasicBlock<'ctx>, BasicBlock<'ctx>)> {
         let ctx = self.ctx_val();
         let red = self.mem_load(ctx, CTX_REDUCTIONS, MemKind::Ctx)?;
         let dec = self
@@ -317,28 +524,25 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .build_conditional_branch(out, yield_bb, cont)
             .map_err(be)?;
         self.builder.position_at_end(yield_bb);
-        self.builder
-            .build_call(self.rt_p_void("mana_rt_yield"), &[ctx.into()], "")
-            .map_err(be)?;
-        self.builder.build_unconditional_branch(cont).map_err(be)?;
-        self.builder.position_at_end(cont);
-        Ok(())
+        Ok((yield_bb, cont))
     }
 
-    /// Compile the bodies of the lambda-lifted funs that compilation queued.
+    pub(crate) fn warn(&self, msg: String) {
+        self.warnings.borrow_mut().push(msg);
+    }
+
     pub(crate) fn drain_lifts(&self) -> CgResult<()> {
         loop {
-            // Pop in its own statement. A `while let` scrutinee holds the
-            // RefMut across the body, and bodies push new lifts.
+            // A `while let` scrutinee holds the RefMut across the body, and
+            // bodies push new lifts.
             let next = self.pending.borrow_mut().pop();
             let Some(l) = next else { break };
             let f = self.lifted.borrow()[l.f_index];
             if let Err(e) = self.compile_lift(f, &l) {
-                // Function-granular poisoning, the same as for named functions.
-                eprintln!(
-                    "manac: warning: {} lifted fun stubbed (unsupported: {})",
+                self.warn(format!(
+                    "{} lifted fun stubbed (unsupported: {})",
                     self.module_name, e
-                );
+                ));
                 let msg = format!("{}: anonymous fun: {}", self.module_name, e);
                 self.emit_unsupported_stub(f, &msg)?;
             }
@@ -347,6 +551,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     pub(crate) fn compile_lift(&self, f: FunctionValue<'ctx>, l: &Lift) -> CgResult<()> {
+        self.cur_fun.replace(None);
         {
             let entry = self.ctx.append_basic_block(f, "entry");
             self.builder.position_at_end(entry);
@@ -355,20 +560,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             self.handlers.borrow_mut().clear();
             self.propagate_bb.set(None);
 
-            let closure_slot_name = "closure$".to_string();
             let mut var_names: Vec<String> = l.params.clone();
-            var_names.extend(l.captures.iter().cloned());
-            if !l.sibs.is_empty() {
-                var_names.push(closure_slot_name.clone());
-            }
-            let sib_names: Vec<FunName> = l.sibs.iter().map(|(n, _)| n.clone()).collect();
-            // Read the args first, with the trailing closure. The spill area
-            // is only valid until the next call.
+            var_names.extend(l.captures.iter().chain(&l.own_closure).cloned());
+            let letrec_names: Vec<FunName> = l.funs.iter().map(|(n, _)| n.clone()).collect();
             let n = l.params.len() + 1;
             let vals: Vec<IntValue> = (0..n)
                 .map(|i| self.param_at(f, i, n))
                 .collect::<CgResult<_>>()?;
-            self.setup_frame(&l.body, &var_names, &sib_names)?;
+            self.setup_frame(&l.body, &var_names, &letrec_names)?;
 
             let mut scope = Scope::default();
             for (i, p) in l.params.iter().enumerate() {
@@ -379,8 +578,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let closure = vals[l.params.len()];
             closure.set_name("closure");
             if !l.captures.is_empty() {
-                // The loads happen before any GC point: this is the entry,
-                // with no allocations yet.
                 let p = self
                     .builder
                     .build_int_to_ptr(closure, self.ptrt, "env.ptr")
@@ -391,36 +588,27 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     self.bind_var(&mut scope, cap, v)?;
                 }
             }
-            if !l.sibs.is_empty() && self.framed() {
-                // The closure term itself must be rooted for sibling calls.
-                // A member that never calls siblings can be frameless. Then
-                // no sibling binding is ever consulted.
-                self.bind_var(&mut scope, &closure_slot_name, closure)?;
-                let Binding::Slot(cl_slot) = scope.vars[&closure_slot_name] else {
-                    unreachable!("framed bind produced a register");
-                };
-                for (fname, idx) in &l.sibs {
-                    let sib = self.lifted.borrow()[*idx];
-                    scope.funs.insert(fname.clone(), (sib, cl_slot));
-                }
+            if let Some(name) = &l.own_closure {
+                self.bind_var(&mut scope, name, closure)?;
             }
+            scope.funs.extend(l.funs.iter().cloned());
             self.emit_reduction_check(f)?;
+            self.liveness.replace(Liveness::of(&l.body, &var_names));
             let r = self.compile_tail(f, &l.body, &mut scope);
+            self.liveness.take();
             self.patch_frame();
             r?;
         }
         Ok(())
     }
 
-    /// `mana_call_fun(ctx, x0..x4, code) -> term`: the C-ABI door of the
-    /// runtime into fun bodies. Fun bodies are `tailcc` with the uniform
-    /// prototype. The runtime cannot call tailcc code directly (callee-pop
-    /// versus caller-pop).
+    /// Fun bodies are `tailcc` with the uniform prototype. The runtime cannot
+    /// call tailcc code directly (callee-pop versus caller-pop).
     pub(crate) fn emit_call_fun_trampoline(&self) -> CgResult<()> {
         let mut params: Vec<BasicMetadataTypeEnum> =
             vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
         params.extend((0..NREG).map(|_| BasicMetadataTypeEnum::IntType(self.i64t)));
-        params.push(BasicMetadataTypeEnum::PointerType(self.ptrt)); // the code pointer
+        params.push(BasicMetadataTypeEnum::PointerType(self.ptrt));
         let t = self
             .module
             .add_function("mana_call_fun", self.i64t.fn_type(&params, false), None);
@@ -445,8 +633,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
     pub(crate) fn emit_main(&self, entry: &FunName) -> CgResult<()> {
         self.emit_call_fun_trampoline()?;
-        // make_fun/3 of an uncompiled function: a uniform tailcc body that
-        // raises undef when the program applies the fun.
         let undef = self.declare_compiled("mana_fun_undef", 0);
         {
             let bb = self.ctx.append_basic_block(undef, "entry");
@@ -471,8 +657,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .build_call(self.rt_init(), &[], "ctx")
             .map_err(be)?;
         let ctx = call_result(init)?.into_pointer_value();
-        // The runtime builds exit and monitor messages, so it needs the
-        // well-known atom terms. Atoms are compiler statics.
         let names = [
             "normal",
             "killed",
@@ -503,16 +687,30 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .build_call(self.rt_register_atoms(), &atom_args, "")
             .map_err(be)?;
 
-        // Seed the table in elixir_config that maps URI schemes to default
-        // ports. BEAM does this in elixir:start/2. The closed world skips
-        // that boot.
         self.builder
             .build_call(
-                self.rt_p_void("mana_rt_seed_uri_defaults"),
+                self.rt_p_void("mana_rt_seed_elixir_config"),
                 &[ctx.into()],
                 "",
             )
             .map_err(be)?;
+
+        for server in self.servers.borrow().iter() {
+            let name = self.atom_term(server.name)?;
+            let module = self.atom_term(server.module)?;
+            let arg = match server.arg {
+                Some(arg) => self.atom_term(arg)?,
+                None => self.nil(),
+            };
+            let symbol = match server.behaviour {
+                Behaviour::GenServer => "mana_rt_add_server",
+                Behaviour::GenEvent => "mana_rt_add_event_manager",
+                Behaviour::Own => "mana_rt_add_own_server",
+            };
+            let callee = self.rt_fn(symbol, || self.c_fn_type(3));
+            let args = [ctx.into(), name.into(), module.into(), arg.into()];
+            self.builder.build_call(callee, &args, "").map_err(be)?;
+        }
 
         let target = self.fns.borrow()[entry];
         let target = self.ccc_wrapper(target, 0);

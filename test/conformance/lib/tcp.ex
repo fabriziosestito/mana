@@ -150,6 +150,67 @@ defmodule Conf.Tcp do
 
     :ok = :gen_tcp.close(l5)
 
+    # Many parked readers at once: each round trip parks both ends.
+    {:ok, l6} = :gen_tcp.listen(0, [:binary, {:active, false}, {:backlog, 64}])
+    {:ok, port6} = :inet.port(l6)
+
+    for _ <- 1..8 do
+      spawn(fn ->
+        {:ok, s} = :gen_tcp.connect({127, 0, 0, 1}, port6, [:binary, {:active, false}])
+        send(parent, {:pinged, ping(s, 200)})
+        :ok = :gen_tcp.close(s)
+      end)
+
+      {:ok, s} = :gen_tcp.accept(l6)
+      pid = spawn(fn -> receive do: (:start -> echo(s)) end)
+      :ok = :gen_tcp.controlling_process(s, pid)
+      send(pid, :start)
+    end
+
+    rounds =
+      for _ <- 1..8 do
+        receive do
+          {:pinged, n} -> n
+        end
+      end
+
+    IO.puts(inspect({:rounds, Enum.sum(rounds)}))
+
+    # An exact recv that is larger than one read of the socket.
+    spawn(fn ->
+      {:ok, s} = :gen_tcp.accept(l6)
+      :ok = :gen_tcp.send(s, :binary.copy("x", 300_000))
+      {:ok, "ok"} = :gen_tcp.recv(s, 2)
+      :ok = :gen_tcp.close(s)
+    end)
+
+    {:ok, c6} = :gen_tcp.connect({127, 0, 0, 1}, port6, [:binary, {:active, false}])
+    {:ok, big} = :gen_tcp.recv(c6, 300_000)
+    IO.puts(inspect(big == :binary.copy("x", 300_000)))
+    :ok = :gen_tcp.send(c6, "ok")
+    IO.puts(inspect(:gen_tcp.recv(c6, 0)))
+    :ok = :gen_tcp.close(c6)
+    :ok = :gen_tcp.close(l6)
+
     :ok
+  end
+
+  defp ping(_s, 0), do: 0
+
+  defp ping(s, n) do
+    :ok = :gen_tcp.send(s, "ping")
+    {:ok, "ping"} = :gen_tcp.recv(s, 4)
+    1 + ping(s, n - 1)
+  end
+
+  defp echo(s) do
+    case :gen_tcp.recv(s, 4) do
+      {:ok, d} ->
+        :ok = :gen_tcp.send(s, d)
+        echo(s)
+
+      {:error, :closed} ->
+        :gen_tcp.close(s)
+    end
   end
 end

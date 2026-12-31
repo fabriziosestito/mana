@@ -1,43 +1,44 @@
-//! LLVM codegen for the sequential Core Erlang subset.
+//! LLVM codegen for Core Erlang.
 //!
-//! The term representation matches mana-rt (see its crate docs). A term is
-//! an i64 word with a 3-bit tag: 001 small int, 010 atom ptr, 011 nil,
-//! 100 cons ptr, 000 boxed ptr (kinds: 0 tuple, 1 float, 2 fun). Tag 111 is
-//! the GC forwarding marker. It is never visible here.
+//! The mana-rt crate docs explain the term representation. The `mana-abi`
+//! crate defines its tags and kinds. A term is an i64 word here.
 //!
 //! # Modules
 //!
 //! `lib.rs` holds the `Cg` struct, the re-export of the shared `mana-abi`
 //! constants, and shared small types. `driver.rs` holds `compile_program`, the
 //! object cache, and the action key. `effects.rs` holds the may-GC and
-//! may-raise analysis and its condensers. `reach.rs` holds reachability, the
-//! BIF module list, and the native manifest. `summary.rs` holds the analysis
+//! may-raise analysis and its condensers. `reach.rs` holds reachability and
+//! the native manifest. `natives.rs` holds the functions of the partly native
+//! modules. `summary.rs` holds the analysis
 //! summaries (`<cache>/summary/`). The `cg/` directory holds the code
 //! emitters: `abi.rs`, `statics.rs`, `frame.rs`, `exc.rs`, `module.rs`,
-//! `expr.rs`, `closure.rs`, `arith.rs`, `case.rs`, `pattern.rs`,
+//! `expr.rs`, `closure.rs`, `fun_origin.rs`, `arith.rs`, `case.rs`, `pattern.rs`,
 //! `binary.rs`, `bif.rs`, `bif_erlang.rs`, `bif_erlang_proc.rs`,
-//! `bif_native.rs`, and `maps.rs`.
+//! `bif_native.rs`, `maps.rs`, and `zip.rs`.
 //!
 //! # Process-context ABI
 //!
 //! Every compiled function takes `ctx: ptr` (the mana-rt `ProcCtx`) as its
 //! first argument. Codegen touches ctx at words 0 and 1 (the nursery bump),
 //! 2 (`roots_head`), 3 and 4 (the pending exception), 5 (reductions), and 6
-//! (`argv_spill`). Allocation goes through `mana_rt_alloc(ctx, n)`.
-//! This call can run a moving collection.
+//! (`argv_spill`). An allocation bumps the nursery pointer inline. If the
+//! nursery is full, it calls `mana_rt_alloc_slow(ctx, n)`, which runs a moving
+//! collection.
 //!
 //! # GC roots: effect analysis, frames, and spills
 //!
 //! A term held in an SSA register is invalid after any *GC point*. A GC
-//! point is a call into compiled code that can allocate, or an allocation.
-//! Three layers keep this sound and cost nothing where it does not matter:
+//! point is an allocation, a yield, or a call that can reach one of them.
+//! Three layers keep this sound:
 //!
 //! 1. A whole-program **may-GC analysis** (a fixpoint over the call graph).
-//!    Functions whose bodies cannot reach an allocation get **no frame and
-//!    no spills**. They are pure register code (fib stays fast).
+//!    Functions whose bodies cannot reach a GC point get **no frame and no
+//!    spills**. A BIF counts as a GC point unless `bif_may_gc` or
+//!    `erlang_never_gc` in `effects.rs` lists it as safe.
 //! 2. Framed functions alloca a root frame `[prev, len, slots...]`. They
 //!    link it into `ctx.roots_head` on entry. They unlink it before every
-//!    return, also before tail calls. Slots are NIL-initialized. All named
+//!    return, also before tail calls. A zero slot is empty. All named
 //!    variables live in slots. A read loads the slot. A bind stores to it.
 //! 3. Codegen spills intermediates **structurally**. It roots a sibling
 //!    value only if the evaluation of a later sibling contains a GC point.
@@ -48,8 +49,8 @@
 //!    TODO(liveness): per-variable liveness to shrink frames further.
 //!
 //! A program is one or more Core Erlang modules. Codegen compiles them to
-//! one object file per module. Atoms are `linkonce_odr` globals. The linker
-//! deduplicates them. They are static and never collected. Closures are
+//! one object file per module. Atoms in the source are `linkonce_odr`
+//! globals. The linker deduplicates them. Closures are
 //! lambda-lifted in closure-passing style. The lifted signature is
 //! `(ctx, args..., closure)`.
 //!
@@ -57,7 +58,7 @@
 //! (see NREG).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use inkwell::basic_block::BasicBlock;
@@ -71,9 +72,10 @@ use inkwell::types::{BasicMetadataTypeEnum, FunctionType, IntType, PointerType};
 use inkwell::values::LLVMTailCallKind;
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, CallSiteValue, FunctionValue, GlobalValue,
-    InstructionValue, IntValue, PointerValue, ValueKind,
+    InstructionOpcode, InstructionValue, IntValue, PointerValue, ValueKind,
 };
 use inkwell::AddressSpace;
+use inkwell::GlobalVisibility;
 use inkwell::IntPredicate;
 use inkwell::OptimizationLevel;
 
@@ -85,13 +87,16 @@ pub use summary::{summarize, ModuleSummary, SUMMARY_FORMAT};
 mod cg;
 mod driver;
 mod effects;
+mod natives;
 mod reach;
 
 pub use driver::{compile_program, CompileStats, ObjCache};
-pub use reach::{set_native_manifest, NativeFn, NativeManifest, BIF_MODULES};
+pub use mana_abi::BIF_MODULES;
+pub use reach::{set_native_manifest, NativeFn, NativeManifest};
 
 pub(crate) use cg::*;
 pub(crate) use effects::*;
+pub(crate) use natives::*;
 pub(crate) use reach::*;
 
 /// One compilation input. The summary is always present (from the summary
@@ -106,27 +111,12 @@ pub struct ModuleUnit {
     pub ast: Option<Module>,
 }
 
-/// Term tags, kinds, `ProcCtx` word offsets, `NREG`, the exception
-/// sentinel, and the runtime opcode tables. One source, shared with the
-/// runtime through the `mana-abi` crate.
-///
-/// `NREG` makes the uniform prototype `tailcc i64 f(ctx, x0..x4)` pass EVERY
-/// parameter in a register on x86-64 SysV (6 integer registers: ctx + 5). So
-/// a `musttail` never needs stack argument space. This avoids both tailcc
-/// pitfalls that we hit. Pitfall (1): callee-cleanup popped more than a C
-/// entry reserved when the chain grew. Pitfall (2): the x86 backend emitted
-/// a bare `jmp` without a store of a constant stack argument
-/// (`c5(a,b,c,d,e) -> a6(a,b,c,d,e,[])` compiled to `jmp a6`). Arity > NREG
-/// passes args NREG-1.. through the ctx spill area. The caller writes them
-/// right before the call. The callee prologue reads them before anything
-/// else runs.
 pub(crate) use mana_abi::*;
 
 pub(crate) type CgResult<T> = Result<T, String>;
 
 pub(crate) type GcSet = HashSet<(String, FunName)>;
 
-/// Disjoint memory classes for TBAA. They never alias each other.
 #[derive(Clone, Copy)]
 pub(crate) enum MemKind {
     Ctx,
@@ -134,29 +124,36 @@ pub(crate) enum MemKind {
     Heap,
 }
 
-/// Where the current value of a variable lives.
 #[derive(Clone, Copy)]
 pub(crate) enum Binding<'ctx> {
-    /// A frame slot index (framed functions). It survives GC.
     Slot(u64),
-    /// An SSA value (frameless functions). No GC can occur.
     Reg(IntValue<'ctx>),
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Scope<'ctx> {
     pub(crate) vars: HashMap<String, Binding<'ctx>>,
-    /// letrec-bound funs: the lifted function and the frame slot of the
-    /// shared closure.
-    pub(crate) funs: HashMap<FunName, (FunctionValue<'ctx>, u64)>,
+    pub(crate) funs: HashMap<FunName, LetrecFun>,
 }
 
-/// A lambda-lifted function. Codegen did not compile its body yet.
+/// A letrec function. Its body reads the free variables of the group from the
+/// closure of the group.
+#[derive(Clone)]
+pub(crate) struct LetrecFun {
+    /// Index into `Cg::lifted`.
+    pub(crate) index: usize,
+    /// The variable that holds the closure.
+    pub(crate) closure: String,
+}
+
 pub(crate) struct Lift {
     pub(crate) f_index: usize,
     pub(crate) params: Vec<String>,
     pub(crate) captures: Vec<String>,
-    pub(crate) sibs: Vec<(FunName, usize)>,
+    /// The variable for the closure of the function itself.
+    pub(crate) own_closure: Option<String>,
+    /// The letrec functions that the body can call.
+    pub(crate) funs: Vec<(FunName, LetrecFun)>,
     pub(crate) body: Expr,
 }
 
@@ -171,52 +168,51 @@ pub(crate) struct Cg<'ctx, 'p> {
     pub(crate) lifted: RefCell<Vec<FunctionValue<'ctx>>>,
     pub(crate) pending: RefCell<Vec<Lift>>,
     pub(crate) lift_counter: Cell<u32>,
+    /// The letrec functions of the module. A call of one may collect.
+    pub(crate) letrec_funs: RefCell<HashSet<FunName>>,
     pub(crate) module_name: String,
+    /// `None` in a lifted function.
+    pub(crate) cur_fun: RefCell<Option<FunName>>,
     pub(crate) gc_set: &'p GcSet,
     pub(crate) raise_set: &'p GcSet,
-    // TBAA: ctx words, frame slots, and heap objects never alias.
     pub(crate) tbaa_kind: u32,
     pub(crate) tbaa_ctx: inkwell::values::MetadataValue<'ctx>,
     pub(crate) tbaa_frame: inkwell::values::MetadataValue<'ctx>,
     pub(crate) tbaa_heap: inkwell::values::MetadataValue<'ctx>,
-    // Per-function state.
     pub(crate) cur_ctx: Cell<Option<PointerValue<'ctx>>>,
     pub(crate) cur_frame: Cell<Option<PointerValue<'ctx>>>,
-    /// Raise-path compilation: allocations go to the eternal allocator.
-    pub(crate) eternal_alloc: Cell<bool>,
-    /// Unique-name counter for static byte arrays (wide segment constants).
+    pub(crate) reason_alloc: Cell<bool>,
     pub(crate) static_bytes_count: Cell<usize>,
-    /// Exported functions compiled in this module. They become mana_exports
-    /// entries.
     pub(crate) exports: RefCell<Vec<(FunName, FunctionValue<'ctx>)>>,
-    /// Modules that the program references but that are not compiled. A call
-    /// to one of them poisons the calling function (stub). It does not fail
-    /// the build.
-    pub(crate) missing_modules: RefCell<HashSet<String>>,
-    /// (module, behaviour) pairs for the mana_behaviours section.
-    pub(crate) behaviours: RefCell<Vec<(String, String)>>,
+    pub(crate) missing: RefCell<HashSet<String>>,
+    pub(crate) warnings: RefCell<Vec<String>>,
+    /// The export table entries of the native functions: the function, its C
+    /// wrapper, and its fun code.
+    pub(crate) native_exports:
+        RefCell<Vec<(String, FunName, FunctionValue<'ctx>, FunctionValue<'ctx>)>>,
+    pub(crate) fun_origins: RefCell<FunOrigins<'ctx>>,
+    /// The list that `module_info(attributes)` returns for the module.
+    pub(crate) attributes: Cell<Option<IntValue<'ctx>>>,
     pub(crate) is_entry_module: Cell<bool>,
-    /// Innermost try handler blocks around the current point (current
-    /// function).
+    pub(crate) servers: RefCell<Vec<&'static Server>>,
     pub(crate) handlers: RefCell<Vec<BasicBlock<'ctx>>>,
-    /// Per-function "pop frame; return sentinel" block, created on first use.
     pub(crate) propagate_bb: Cell<Option<BasicBlock<'ctx>>>,
     pub(crate) var_slots: RefCell<HashMap<String, u64>>,
     pub(crate) next_slot: Cell<u64>,
-    pub(crate) slot_cap: Cell<u64>,
-    /// Slot high-water mark. After the body compiles, codegen patches the
-    /// frame len and the memset down to this value. The prepass cap is an
-    /// over-approximation.
     pub(crate) peak_slot: Cell<u64>,
+    /// The end of the temporary slots that can hold a term. It can be too low
+    /// after a branch, which only delays the release of a term.
+    pub(crate) used_slot: Cell<u64>,
+    /// The slots of variables that can hold a term here.
+    pub(crate) filled_slots: RefCell<BTreeSet<u64>>,
+    pub(crate) liveness: RefCell<Liveness>,
+    /// The operands that `patch_frame` writes.
+    pub(crate) frame_alloca: Cell<Option<InstructionValue<'ctx>>>,
     pub(crate) frame_memset: Cell<Option<InstructionValue<'ctx>>>,
     pub(crate) frame_len_store: Cell<Option<InstructionValue<'ctx>>>,
-    /// Leading slots that hold params and captures. Codegen writes them
-    /// before the first GC point. So the entry memset skips them.
     pub(crate) frame_skip: Cell<u64>,
 }
 
-/// A child value of an allocation. It is rooted in a frame slot, or held in
-/// SSA (raise path or frameless).
 pub(crate) enum Rooted<'ctx> {
     Slot(u64),
     Val(IntValue<'ctx>),
@@ -224,9 +220,7 @@ pub(crate) enum Rooted<'ctx> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DiscKey {
-    /// Immediate term word (small int, nil).
     Word(u64),
-    /// First byte of a binary subject.
     Byte0(u8),
 }
 
@@ -235,8 +229,6 @@ pub(crate) enum CaseVals<'ctx> {
     Slots(Vec<u64>),
 }
 
-/// A parsed bitstring segment spec `(size, unit, type, flags)`. Byte-aligned
-/// subset only. Sub-byte sizes are TODO(bitstring).
 pub(crate) struct SegSpec {
     pub(crate) little: bool,
     pub(crate) signed: bool,
@@ -244,23 +236,38 @@ pub(crate) struct SegSpec {
 }
 
 pub(crate) enum SegKind {
-    Int { size: SegSize },
-    Bin { size: SegSize },
-    Utf8,
+    Int {
+        size: SegSize,
+    },
+    Bin {
+        size: SegSize,
+    },
+    /// `size` is 16, 32 or 64 bits, or `Dyn` for any other size.
+    Float {
+        size: SegSize,
+    },
+    Utf {
+        width: UtfWidth,
+    },
 }
 
-/// Size in BYTES: constant, 'all' (the binary rest), or computed at runtime
-/// (`expr * unit` bits). The byte-alignment check happens at runtime.
+/// The bits of a code unit.
+#[derive(Clone, Copy)]
+pub(crate) enum UtfWidth {
+    Utf8 = 8,
+    Utf16 = 16,
+    Utf32 = 32,
+}
+
 pub(crate) enum SegSize {
-    Bytes(u64),
-    /// A constant bit count that is NOT a byte multiple (for example the
-    /// nibble reads in Code.Identifier.escape). Patterns only. Static prefix
-    /// only.
     Bits(u64),
-    All,
+    /// The rest of the binary, in units of so many bits.
+    All {
+        unit: u64,
+    },
     Dyn {
         size: Expr,
-        unit: i64,
+        unit: u64,
     },
 }
 
@@ -268,17 +275,49 @@ impl SegKind {
     pub(crate) fn allocates(&self) -> bool {
         matches!(self, SegKind::Bin { .. })
     }
-    pub(crate) fn dynamic(&self) -> bool {
-        matches!(
-            self,
-            SegKind::Utf8
-                | SegKind::Int {
-                    size: SegSize::Dyn { .. }
-                }
-                | SegKind::Bin {
-                    size: SegSize::Dyn { .. } | SegSize::All
-                }
-        )
+    /// None for a size that only the run time knows.
+    pub(crate) fn const_bits(&self) -> Option<u64> {
+        match self.size()? {
+            SegSize::Bits(bits) => Some(*bits),
+            _ => None,
+        }
+    }
+    pub(crate) fn size(&self) -> Option<&SegSize> {
+        match self {
+            SegKind::Int { size } | SegKind::Bin { size } | SegKind::Float { size } => Some(size),
+            SegKind::Utf { .. } => None,
+        }
+    }
+    /// The size and the unit of a segment whose size is an expression.
+    pub(crate) fn dyn_size(&self) -> Option<(&Expr, u64)> {
+        match self.size()? {
+            SegSize::Dyn { size, unit } => Some((size, *unit)),
+            _ => None,
+        }
+    }
+    /// Whether the segment always has a whole number of bytes.
+    fn is_whole(&self) -> bool {
+        match (self, self.size()) {
+            (_, Some(SegSize::Bits(bits))) => bits.is_multiple_of(8),
+            (SegKind::Int { .. }, Some(SegSize::Dyn { unit, .. })) => unit.is_multiple_of(8),
+            _ => true,
+        }
+    }
+}
+
+/// The offset of a segment in its byte, or None if only the run time knows it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct BitPhase(pub(crate) Option<u64>);
+
+impl BitPhase {
+    pub(crate) const START: BitPhase = BitPhase(Some(0));
+
+    pub(crate) fn after(self, kind: &SegKind) -> BitPhase {
+        BitPhase(match (self.0, kind.const_bits()) {
+            (Some(phase), Some(bits)) => Some((phase + bits) % 8),
+            (Some(phase), None) if kind.is_whole() => Some(phase),
+            _ => None,
+        })
     }
 }
 
@@ -286,13 +325,15 @@ pub(crate) fn mangle(module: &str, f: &FunName) -> String {
     format!("mn_{}_{}_{}", sanitize(module), sanitize(&f.name), f.arity)
 }
 
+/// Distinct names have distinct results. The result never holds `_` or `.`,
+/// which separate the parts of a symbol.
 pub(crate) fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() {
                 c.to_string()
             } else {
-                format!("_x{:02x}", c as u32)
+                format!("${:x}$", c as u32)
             }
         })
         .collect()
@@ -319,8 +360,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         raise_set: &'p GcSet,
     ) -> Self {
         let module = ctx.create_module(module_name);
-        // TBAA tree: three disjoint scalar classes under one root. This lets
-        // LLVM keep heap_top and frame slots in registers across heap stores.
         let i64t = ctx.i64_type();
         let root = ctx.metadata_node(&[ctx.metadata_string("mana-tbaa").into()]);
         let mk_tag = |name: &str| {
@@ -345,6 +384,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             lifted: Default::default(),
             pending: Default::default(),
             lift_counter: Cell::new(0),
+            letrec_funs: RefCell::default(),
             module_name: module_name.to_string(),
             gc_set,
             raise_set,
@@ -354,32 +394,56 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             tbaa_heap,
             cur_ctx: Cell::new(None),
             cur_frame: Cell::new(None),
-            eternal_alloc: Cell::new(false),
+            reason_alloc: Cell::new(false),
             static_bytes_count: Cell::new(0),
             exports: RefCell::new(Vec::new()),
-            missing_modules: RefCell::new(HashSet::new()),
-            behaviours: RefCell::new(Vec::new()),
+            missing: RefCell::new(HashSet::new()),
+            warnings: RefCell::new(Vec::new()),
+            native_exports: RefCell::new(Vec::new()),
+            fun_origins: RefCell::default(),
+            attributes: Cell::new(None),
             is_entry_module: Cell::new(false),
+            servers: RefCell::new(Vec::new()),
             handlers: RefCell::new(Vec::new()),
             propagate_bb: Cell::new(None),
+            cur_fun: Default::default(),
             var_slots: Default::default(),
             next_slot: Cell::new(0),
-            slot_cap: Cell::new(0),
             peak_slot: Cell::new(0),
+            used_slot: Cell::new(0),
+            filled_slots: RefCell::default(),
+            liveness: RefCell::default(),
+            frame_alloca: Cell::new(None),
             frame_memset: Cell::new(None),
             frame_len_store: Cell::new(None),
             frame_skip: Cell::new(0),
         }
     }
 
-    /// `(ctx, term × arity) -> term`
-    /// Named compiled functions use the LLVM `tailcc` convention. With the C
-    /// convention, a callee that takes >6 integer args gets stack-passed
-    /// arguments. LLVM does NOT honor a `tail` hint on such a call. The call
-    /// stays a real call. A self-recursive server loop (gen_server:loop/7)
-    /// then grows the coroutine stack by one frame per iteration until it
-    /// faults. `tailcc` guarantees `musttail` for every arity. Pointers that
-    /// escape to the runtime (exports table, program entry) go through
-    /// `ccc_wrapper`.
-    pub(crate) const TAILCC: u32 = 18; // LLVMCallConv: tailcc
+    /// With the C convention, a callee that takes >6 integer args gets
+    /// stack-passed arguments. LLVM does NOT honor a `tail` hint on such a
+    /// call. The call stays a real call.
+    pub(crate) const TAILCC: u32 = 18;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_functions_have_distinct_symbols() {
+        let sym = |module: &str, name: &str| {
+            mangle(
+                module,
+                &FunName {
+                    name: name.into(),
+                    arity: 0,
+                },
+            )
+        };
+        assert_ne!(sym("m", "é91"), sym("m", "\u{e991}"));
+        assert_ne!(sym("a", "x5f_b"), sym("a_x5f", "b"));
+        assert_ne!(sym("a_", "b"), sym("a", "_b"));
+        assert_ne!(sym("m", "$e9$"), sym("m", "é"));
+    }
 }

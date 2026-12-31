@@ -1,99 +1,202 @@
-defmodule ConformanceTest do
-  @moduledoc """
-  BEAM is the oracle. Every `Conf.*` module under lib/ with a `go/0` runs
-  once on BEAM and once as a mana-compiled native binary. The BEAM run is a
-  separate OS process, because `:erlang.display/1` bypasses the group
-  leader and `capture_io` cannot see it. The two stdouts must match. There
-  are no golden files.
-  """
+# BEAM is the oracle. Every `Conf.*` module under lib/ with a `go/0` runs
+# once on BEAM and once as a mana-compiled native binary. The BEAM run is a
+# separate OS process, because `:erlang.display/1` bypasses the group
+# leader and `capture_io` cannot see it. The two stdouts must match. There
+# are no golden files.
+programs = Conformance.programs()
 
-  use ExUnit.Case, async: false
+if programs == [] do
+  raise "no Conf.* programs with go/0 found — conformance suite is empty"
+end
 
-  # The stdlib programs chase and compile about 200 beams on a cold cache.
-  @moduletag timeout: 900_000
+# ExUnit runs modules concurrently, not the tests of one module.
+for program <- programs do
+  defmodule Module.concat(ConformanceTest, program) do
+    use ExUnit.Case, async: true
 
-  # Discover the Conf.* modules at compile time. lib/ compiles before the tests.
-  programs =
-    Mix.Project.compile_path()
-    |> Path.join("Elixir.Conf.*.beam")
-    |> Path.wildcard()
-    |> Enum.map(&(&1 |> Path.basename(".beam") |> String.trim_leading("Elixir.")))
-    |> Enum.sort()
-    |> Enum.filter(fn mod_str ->
-      mod = Module.concat([mod_str])
-      Code.ensure_loaded?(mod) and function_exported?(mod, :go, 0)
-    end)
+    # The stdlib programs chase and compile about 200 beams on a cold cache.
+    @moduletag timeout: 900_000
+    @moduletag program: program
 
-  if programs == [] do
-    raise "no Conf.* programs with go/0 found — conformance suite is empty"
-  end
-
-  for mod_str <- programs do
-    @mod_str mod_str
-    @tag program: mod_str
-    test "#{mod_str} native output matches BEAM" do
-      mod_str = @mod_str
-
-      # Subject: compile with mana and run the native binary. The out dir
-      # survives across runs, together with its core-cache of dumped stdlib
-      # beams (mtime-keyed). A cold stdlib chase costs minutes. A warm one
-      # is a single manac invocation. Only the binary must be fresh.
-      out_dir = Path.join(System.tmp_dir!(), "mana_conf_#{mod_str}")
-      File.rm(Path.join(out_dir, "app"))
-      # rerun, not run: run/1 caches per task name and will no-op for the
-      # second program in the suite.
-      Mix.Task.rerun("mana.compile", ["--entry", "#{mod_str}.go/0", "--out", out_dir])
-      app = Path.join(out_dir, "app")
-      assert File.exists?(app), "manac did not produce #{app}"
+    test "native output matches BEAM", %{program: program} do
+      app = Conformance.compile("#{program}.go/0", "mana_conf_#{program}")
       # stdout only. Both sides can emit crash reports on stderr.
       {native, status} = System.cmd(app, [])
-      assert status == 0, "native #{mod_str} crashed (exit #{status}):\n#{native}"
-
-      # Oracle: the same module in a fresh BEAM OS process, with all dep ebins on the path.
-      pa_args =
-        Path.wildcard(Path.join(Mix.Project.build_path(), "lib/*/ebin"))
-        |> Enum.flat_map(&["-pa", &1])
-
-      {beam_out, 0} = System.cmd("elixir", pa_args ++ ["-e", "#{mod_str}.go()"])
+      assert status == 0, "native #{program} crashed (exit #{status}):\n#{native}"
+      {beam_out, 0} = Conformance.run_on_beam(program)
 
       assert normalize(native) == normalize(beam_out),
-             "output diverges from BEAM for #{mod_str}"
+             "output diverges from BEAM for #{program}"
+    end
+
+    defp normalize(s) do
+      s
+      |> String.split("\n")
+      |> Enum.map(&String.trim_trailing/1)
+      |> Enum.join("\n")
+      |> String.trim_trailing()
+    end
+  end
+end
+
+for program <- ["Conf.Exit", "Conf.AppEnd", "Conf.LogEnd"] do
+  defmodule Module.concat([ConformanceTest, program, Ends]) do
+    use ExUnit.Case, async: true
+
+    @moduletag timeout: 900_000
+    @moduletag program: program
+
+    test "every end has the output and the exit status of BEAM", %{program: program} do
+      app = Conformance.compile("#{program}.go/0", "mana_ends_#{program}")
+      cases = Module.concat([program]).cases()
+
+      compare = fn name ->
+        opts = [env: [{"MANA_CONF_EXIT", name}]]
+        {name, System.cmd(app, [], opts), Conformance.run_on_beam(program, opts)}
+      end
+
+      for {:ok, {name, native, beam}} <- Task.async_stream(cases, compare, timeout: :infinity) do
+        assert {name, native} == {name, beam}
+      end
+    end
+  end
+end
+
+# BEAM has no counterpart, so these tests state the expected output.
+defmodule ConformanceTest.Native do
+  use ExUnit.Case, async: true
+
+  @moduletag timeout: 900_000
+
+  test "a stack overflow ends the program with a message" do
+    app = Conformance.compile("StackOverflow.main/0", "mana_stack_overflow")
+
+    for pid <- 0..2, schedulers <- [1, 2] do
+      env = [{"OVERFLOW_PID", "#{pid}"}, {"MANA_SCHEDULERS", "#{schedulers}"}]
+      {output, status} = System.cmd(app, [], env: env, stderr_to_stdout: true)
+      assert ["before #PID" <> id, message] = String.split(output, "\n", trim: true)
+      assert message == "mana: stack overflow in process " <> id
+      assert status == 70
     end
   end
 
-  defp normalize(s) do
-    s
-    |> String.split("\n")
-    |> Enum.map(&String.trim_trailing/1)
-    |> Enum.join("\n")
-    |> String.trim_trailing()
+  test "the reports of a program without the logger get lost" do
+    app = Conformance.compile("SilentReports.main/0", "mana_silent_reports")
+    counts = "%{active: 0, specs: 0, supervisors: 0, workers: 0}"
+
+    for schedulers <- ["1", "8"], words <- [nil, "512"] do
+      env = [{"MANA_SCHEDULERS", schedulers}, {"MANA_NURSERY_WORDS", words}]
+      assert System.cmd(app, [], env: env) == {"true\n#{counts}\ntrue\n", 0}
+    end
   end
 
-  # Release-style boot gate: `mix mana.compile --app` on the scaffolded
-  # Phoenix app. The SAME generated Mana.AppBoot module boots the app on
-  # both runtimes (the native binary and a plain `elixir -pa`, with no Mix
-  # on either side). The served landing page facts must agree.
-  describe "release-style application boot" do
-    @tag timeout: 900_000
-    test "phx_app --app serves the landing page identically on both runtimes" do
-      phx_dir = Path.expand("../../../examples/phoenix/phx_app", __DIR__)
-      manac = System.get_env("MANA_BIN") || raise "MANA_BIN not set"
+  test "a segment that is not a whole number of bytes raises an error" do
+    app = Conformance.compile("UnalignedSegment.main/0", "mana_unaligned_segment")
 
-      {out, status} =
-        System.cmd("mix", ["mana.compile", "--app"],
-          cd: phx_dir,
-          env: [{"MANA_BIN", manac}, {"MIX_ENV", "mana"}],
-          stderr_to_stdout: true
-        )
-
-      assert status == 0, "mana.compile --app failed:\n#{out}"
-
-      native = with_server(:native, phx_dir, &request_facts/1)
-      beam = with_server(:beam, phx_dir, &request_facts/1)
-      assert native == beam
-      assert %{root_status: "HTTP/1.1 200 OK", nope_status: "HTTP/1.1 404 Not Found"} =
-               Map.take(native, [:root_status, :nope_status])
+    for {mode, message} <- [
+          {"match",
+           "Elixir.UnalignedSegment: a binary segment that is not a whole number of bytes"},
+          {"build", "a binary of 20 bits"}
+        ] do
+      env = [{"SEGMENT_MODE", mode}, {"SEGMENT_BITS", "10"}]
+      {output, status} = System.cmd(app, [], env: env, stderr_to_stdout: true)
+      assert output =~ "mana: reached an unsupported construct: #{message}\n"
+      assert output =~ "{unsupported,<<\"#{message}\">>}"
+      assert status == 1
     end
+  end
+
+  # BEAM stops its own applications first, so the output and the time differ.
+  test "a signal ends a program that does not trap it" do
+    app = Conformance.compile("SignalEnd.main/0", "mana_signal_end")
+
+    for {name, output, status} <- [
+          {"TERM", "before\n", 0},
+          {"QUIT", "before\n", 0},
+          {"USR1", "before\nReceived SIGUSR1\n", 1}
+        ],
+        busy <- [nil, "1"],
+        schedulers <- ["1", "2"] do
+      env = [{"SIGNAL_NAME", name}, {"SIGNAL_BUSY", busy}, {"MANA_SCHEDULERS", schedulers}]
+      assert System.cmd(app, [], env: env, stderr_to_stdout: true) == {output, status}
+    end
+  end
+end
+
+defmodule ConformanceTest.BootApp do
+  use ExUnit.Case, async: true
+
+  @moduletag timeout: 900_000
+
+  @boot_app Path.expand("../boot_app", __DIR__)
+
+  test "boot_app starts, stops and fails as on BEAM" do
+    out = compile_boot_app("boot", ["--app"])
+
+    for mode <- ~w(stop stop_status stop_inside sigterm sigquit restart permanent_ends halt
+                   error raises bad_return child_fails phase_fails) do
+      env = [{"BOOT_MODE", mode}]
+      native = System.cmd(Path.join(out, "app"), [], env: env)
+      assert {mode, native} == {mode, boot_app_on_beam(out, "Mana.AppBoot.main()", env)}
+    end
+
+    for mode <- ~w(import config_raises) do
+      env = [{"BOOT_MODE", mode}]
+      assert {"", 1} = System.cmd(Path.join(out, "app"), [], env: env)
+    end
+  end
+
+  test "the configuration is that of mix run" do
+    out = compile_boot_app("settings", ["--entry", "BootApp.Settings.go/0"])
+    env = [{"MIX_ENV", "mana"}, {"BOOT_MODE", "stop"}]
+    args = ["run", "--no-compile", "--no-start", "-e", "BootApp.Settings.go()"]
+    beam = System.cmd("mix", args, cd: @boot_app, env: env)
+    assert System.cmd(Path.join(out, "app"), [], env: env) == beam
+  end
+
+  test "a program starts an application that only its .app file describes" do
+    for {name, entry} <- [literal: "BootApp.Entry", dynamic: "BootApp.DynamicEntry"] do
+      out = compile_boot_app("boot_#{name}", ["--entry", "#{entry}.go/0"])
+      env = [{"BOOT_NAME", "boot_dep"}]
+      {output, status} = System.cmd(Path.join(out, "app"), [], env: env)
+      assert {output, status} == boot_app_on_beam(out, "#{entry}.go()", env)
+      assert output =~ "terminate dep :shutdown"
+      assert status == 3
+    end
+  end
+
+  defp compile_boot_app(name, args) do
+    out = Path.join(System.tmp_dir!(), "mana_#{name}")
+    Conformance.mana_compile(["--out", out | args], cd: @boot_app, env: [{"MIX_ENV", "mana"}])
+    out
+  end
+
+  defp boot_app_on_beam(out, expr, env) do
+    ebins = Path.wildcard(Path.join(@boot_app, "_build/mana/lib/*/ebin"))
+    paths = Enum.flat_map([out | ebins], &["-pa", &1])
+    System.cmd("elixir", paths ++ ["-e", "Mana.Config.put(); " <> expr], env: env)
+  end
+end
+
+# Release-style boot gate: `mix mana.compile --app` on the scaffolded
+# Phoenix app. The SAME generated Mana.AppBoot module boots the app on
+# both runtimes (the native binary and a plain `elixir -pa`, with no Mix
+# on either side). The served landing page facts must agree.
+defmodule ConformanceTest.PhxApp do
+  use ExUnit.Case, async: true
+
+  @moduletag timeout: 900_000
+
+  test "phx_app --app serves the landing page identically on both runtimes" do
+    phx_dir = Path.expand("../../../examples/phoenix/phx_app", __DIR__)
+    Conformance.mana_compile(["--app"], cd: phx_dir, env: [{"MIX_ENV", "mana"}])
+
+    native = with_server(:native, phx_dir, &request_facts/1)
+    beam = with_server(:beam, phx_dir, &request_facts/1)
+    assert native == beam
+
+    assert %{root_status: "HTTP/1.1 200 OK", nope_status: "HTTP/1.1 404 Not Found"} =
+             Map.take(native, [:root_status, :nope_status])
   end
 
   defp request_facts(port) do
@@ -126,11 +229,18 @@ defmodule ConformanceTest do
 
         :beam ->
           pa =
-            [Path.join(phx_dir, "_mana") | Path.wildcard(Path.join(phx_dir, "_build/mana/lib/*/ebin"))]
+            [
+              Path.join(phx_dir, "_mana")
+              | Path.wildcard(Path.join(phx_dir, "_build/mana/lib/*/ebin"))
+            ]
             |> Enum.flat_map(&["-pa", &1])
 
           {System.find_executable("elixir"),
-           pa ++ ["-e", ":logger.remove_handler(:default); Mana.AppBoot.start_all(); Process.sleep(:infinity)"]}
+           pa ++
+             [
+               "-e",
+               ":logger.remove_handler(:default); Mana.Config.put(); Mana.AppBoot.start_all(); Process.sleep(:infinity)"
+             ]}
       end
 
     {exe, args} = spawn_args
@@ -151,8 +261,7 @@ defmodule ConformanceTest do
       Port.open({:spawn_executable, exe}, [
         :binary,
         args: args,
-        env:
-          Enum.map(env, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
+        env: Enum.map(env, fn {k, v} -> {String.to_charlist(k), String.to_charlist(v)} end)
       ])
 
     {:os_pid, os_pid} = Port.info(port, :os_pid)

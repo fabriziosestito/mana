@@ -1,13 +1,5 @@
-//! GC root frames and slots. A framed function keeps its live terms in an
-//! alloca `[prev | len | slots...]` and links it into `CTX_ROOTS` at entry.
-//! A prepass over the body decides the frame size. The function must unlink
-//! the frame before every return or tail call. A slot that holds 0 is
-//! empty, and the collector skips it.
-
 use crate::*;
 
-/// Returns true if a match of this pattern can allocate. A binary pattern
-/// with binary-type segments builds sub-binaries.
 pub(crate) fn pattern_may_gc(p: &Pattern) -> bool {
     match p {
         Pattern::Binary(segs) => segs
@@ -16,46 +8,28 @@ pub(crate) fn pattern_may_gc(p: &Pattern) -> bool {
         Pattern::Alias(_, inner) => pattern_may_gc(inner),
         Pattern::Tuple(ps) => ps.iter().any(pattern_may_gc),
         Pattern::Cons(h, t) => pattern_may_gc(h) || pattern_may_gc(t),
-        Pattern::Map(pairs) => pairs.iter().any(|(_, sub)| pattern_may_gc(sub)),
+        Pattern::Map(pairs) => pairs
+            .iter()
+            .any(|(key, sub)| map_key_may_gc(key) || pattern_may_gc(sub)),
         _ => false,
     }
 }
 
-/// Count the frame slots that the match compiler will spill for this
-/// pattern. The subjects are parked across sub-matches that allocate.
-/// See pattern_subject_slot.
-pub(crate) fn pattern_spill_sites(p: &Pattern) -> usize {
-    let own = pattern_may_gc(p) as usize;
-    own + match p {
-        Pattern::Alias(_, inner) => pattern_spill_sites(inner),
-        Pattern::Tuple(ps) => ps.iter().map(pattern_spill_sites).sum(),
-        Pattern::Cons(h, t) => pattern_spill_sites(h) + pattern_spill_sites(t),
-        Pattern::Map(pairs) => pairs.iter().map(|(_, s)| pattern_spill_sites(s)).sum(),
-        _ => 0,
-    }
+/// The evaluation of a key in a map pattern allocates, for example for the key
+/// `~{}~`.
+fn map_key_may_gc(key: &Expr) -> bool {
+    !matches!(key, Expr::Var(_) | Expr::Lit(_)) && !is_static_term(key)
 }
 
-/// Count the bound variable names and the *spill sites* for frame sizing.
-/// Spills happen only at these sites:
-/// - children of allocations (eval_all_rooted)
-/// - call and BIF arguments (eval_siblings)
-/// - case scrutinees
-/// - letrec closures
-///
-/// The sum over those sites bounds any execution path. The prepass does not
-/// descend into Fun or LetRec definition bodies. Those bodies get their own
-/// frames when they are lifted.
-pub(crate) fn frame_prepass(e: &Expr, vars: &mut BTreeSet<String>, nodes: &mut usize) {
+/// Collects the variables of a function body. Each one has its own slot in the
+/// frame.
+fn frame_vars(e: &Expr, vars: &mut BTreeSet<String>) {
     match e {
         Expr::Var(_) | Expr::Lit(_) | Expr::FunRef { .. } | Expr::Fun(_) => {}
-        Expr::Tuple(items) | Expr::Values(items) => {
-            *nodes += items.len();
-            items.iter().for_each(|i| frame_prepass(i, vars, nodes))
-        }
+        Expr::Tuple(items) | Expr::Values(items) => items.iter().for_each(|i| frame_vars(i, vars)),
         Expr::Cons(h, t) => {
-            *nodes += 2;
-            frame_prepass(h, vars, nodes);
-            frame_prepass(t, vars, nodes);
+            frame_vars(h, vars);
+            frame_vars(t, vars);
         }
         Expr::Let {
             vars: vs,
@@ -63,43 +37,32 @@ pub(crate) fn frame_prepass(e: &Expr, vars: &mut BTreeSet<String>, nodes: &mut u
             body,
         } => {
             vars.extend(vs.iter().cloned());
-            frame_prepass(arg, vars, nodes);
-            frame_prepass(body, vars, nodes);
+            frame_vars(arg, vars);
+            frame_vars(body, vars);
         }
         Expr::LetRec { body, .. } => {
-            *nodes += 1; // the shared closure slot
-            frame_prepass(body, vars, nodes);
+            frame_vars(body, vars);
         }
-        Expr::Apply { args, .. } => {
-            *nodes += args.len();
-            args.iter().for_each(|a| frame_prepass(a, vars, nodes))
-        }
+        Expr::Apply { args, .. } => args.iter().for_each(|a| frame_vars(a, vars)),
         Expr::CallDyn { module, name, args } => {
-            *nodes += args.len() + 2;
-            frame_prepass(module, vars, nodes);
-            frame_prepass(name, vars, nodes);
-            args.iter().for_each(|a| frame_prepass(a, vars, nodes));
+            frame_vars(module, vars);
+            frame_vars(name, vars);
+            args.iter().for_each(|a| frame_vars(a, vars));
         }
         Expr::Call { args, .. } | Expr::PrimOp { args, .. } => {
-            *nodes += args.len();
-            args.iter().for_each(|a| frame_prepass(a, vars, nodes))
+            args.iter().for_each(|a| frame_vars(a, vars))
         }
         Expr::Case { arg, clauses } => {
-            *nodes += match arg.as_ref() {
-                Expr::Values(es) => es.len(),
-                _ => 1,
-            };
-            frame_prepass(arg, vars, nodes);
+            frame_vars(arg, vars);
             for c in clauses {
                 let mut pvars = Vec::new();
                 c.patterns.iter().for_each(|p| pattern_vars(p, &mut pvars));
                 vars.extend(pvars);
-                // Binary sub-patterns that allocate spill their subjects.
-                c.patterns
-                    .iter()
-                    .for_each(|p| *nodes += pattern_spill_sites(p));
-                frame_prepass(&c.guard, vars, nodes);
-                frame_prepass(&c.body, vars, nodes);
+                for p in &c.patterns {
+                    p.for_each_expr(&mut |x| frame_vars(x, vars));
+                }
+                frame_vars(&c.guard, vars);
+                frame_vars(&c.body, vars);
             }
         }
         Expr::Try {
@@ -111,37 +74,33 @@ pub(crate) fn frame_prepass(e: &Expr, vars: &mut BTreeSet<String>, nodes: &mut u
         } => {
             vars.extend(vs.iter().cloned());
             vars.extend(evars.iter().cloned());
-            frame_prepass(arg, vars, nodes);
-            frame_prepass(body, vars, nodes);
-            frame_prepass(handler, vars, nodes);
+            frame_vars(arg, vars);
+            frame_vars(body, vars);
+            frame_vars(handler, vars);
         }
         Expr::Binary(segs) => {
             for s in segs {
-                frame_prepass(&s.value, vars, nodes);
-                s.spec.iter().for_each(|x| frame_prepass(x, vars, nodes));
+                frame_vars(&s.value, vars);
+                s.spec.exprs().into_iter().for_each(|x| frame_vars(x, vars));
             }
         }
         Expr::Map { pairs, update } => {
             for (k, _, v) in pairs {
-                frame_prepass(k, vars, nodes);
-                frame_prepass(v, vars, nodes);
+                frame_vars(k, vars);
+                frame_vars(v, vars);
             }
             if let Some(u) = update {
-                frame_prepass(u, vars, nodes);
+                frame_vars(u, vars);
             }
         }
         Expr::Do(a, b) => {
-            frame_prepass(a, vars, nodes);
-            frame_prepass(b, vars, nodes);
+            frame_vars(a, vars);
+            frame_vars(b, vars);
         }
     }
 }
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// Set up the root frame for the function that owns the current insert
-    /// block of the builder. `body` decides if the function is framed.
-    /// `var_names` lists all names that can be bound: params, captures, and
-    /// body binds.
     pub(crate) fn setup_frame(
         &self,
         body: &Expr,
@@ -149,6 +108,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         letrec_sibs: &[FunName],
     ) -> CgResult<()> {
         self.var_slots.borrow_mut().clear();
+        self.frame_alloca.set(None);
         self.frame_memset.set(None);
         self.frame_len_store.set(None);
         self.frame_skip.set(0);
@@ -159,14 +119,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
 
         let mut vars: BTreeSet<String> = var_names.iter().cloned().collect();
-        let mut nodes = 0usize;
-        frame_prepass(body, &mut vars, &mut nodes);
+        frame_vars(body, &mut vars);
         let nvars = vars.len() as u64;
-        let cap = nvars + nodes as u64 + 8;
 
-        // var_names (params and captures) take the leading slots. Every caller
-        // stores them right after this returns, before the first GC point.
-        // Therefore the zeroing memset can skip them.
         let skip;
         {
             let mut slots = self.var_slots.borrow_mut();
@@ -185,34 +140,30 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
         }
         self.next_slot.set(nvars);
-        self.slot_cap.set(cap);
         self.peak_slot.set(nvars);
+        self.used_slot.set(nvars);
+        self.filled_slots.take();
         self.frame_skip.set(skip);
 
-        let frame_ty = self.i64t.array_type((cap + 2) as u32);
+        // The number of slots is known only after the body. `patch_frame` writes
+        // it into the alloca, the length, and the memset.
+        let unknown = self.i64t.const_int(1, false);
         let frame = self
             .builder
-            .build_alloca(frame_ty, "gc.frame")
+            .build_array_alloca(self.i64t, unknown, "gc.frame")
             .map_err(be)?;
+        self.frame_alloca.set(frame.as_instruction());
         let ctx = self.ctx_val();
         let prev = self.mem_load(ctx, CTX_ROOTS, MemKind::Ctx)?;
         self.mem_store(frame, 0, prev, MemKind::Frame)?;
-        // len is a placeholder. patch_frame lowers it to the slot high-water
-        // mark after the body is compiled.
         let len_slot = unsafe {
             self.builder
                 .build_in_bounds_gep(self.i64t, frame, &[self.i64t.const_int(1, false)], "len")
                 .map_err(be)?
         };
-        let len_store = self
-            .builder
-            .build_store(len_slot, self.i64t.const_int(cap, false))
-            .map_err(be)?;
+        let len_store = self.builder.build_store(len_slot, unknown).map_err(be)?;
         let _ = len_store.set_metadata(self.tbaa_frame, self.tbaa_kind);
         self.frame_len_store.set(Some(len_store));
-        // One memset zeroes the slots that are not prebound. A 0 marks an
-        // empty slot that the collector skips. This is cheaper than a NIL
-        // store per slot. The size is a placeholder that patch_frame patches.
         let slots = unsafe {
             self.builder
                 .build_in_bounds_gep(
@@ -225,12 +176,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         };
         let ms = self
             .builder
-            .build_memset(
-                slots,
-                8,
-                self.ctx.i8_type().const_zero(),
-                self.i64t.const_int((cap - skip) * 8, false),
-            )
+            .build_memset(slots, 8, self.ctx.i8_type().const_zero(), unknown)
             .map_err(be)?;
         self.frame_memset.set(ms.as_instruction());
         let frame_int = self
@@ -242,12 +188,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
-    /// Shrink the frame len and the entry memset to the true slot high-water
-    /// mark. The mark is known after the body is compiled. The prepass cap
-    /// is an over-approximation. The alloca keeps the padded size, because
-    /// untouched stack costs nothing.
     pub(crate) fn patch_frame(&self) {
         let peak = self.peak_slot.get();
+        if let Some(alloca) = self.frame_alloca.take() {
+            let ok = alloca.set_operand(0, self.i64t.const_int(peak + 2, false));
+            debug_assert!(ok, "frame size operand patch failed");
+        }
         if let Some(ls) = self.frame_len_store.take() {
             let ok = ls.set_operand(0, self.i64t.const_int(peak, false));
             debug_assert!(ok, "frame len store operand patch failed");
@@ -259,7 +205,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// Unlink the frame. Call this before any return or tail call.
     pub(crate) fn pop_frame(&self) -> CgResult<()> {
         if let Some(frame) = self.cur_frame.get() {
             let prev = self.mem_load(frame, 0, MemKind::Frame)?;
@@ -274,12 +219,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(())
     }
 
-    /// Build an eternal (non-moving) 2-tuple for an exception reason.
-    pub(crate) fn eternal_pair(&self, tag: &str, v: IntValue<'ctx>) -> CgResult<IntValue<'ctx>> {
+    pub(crate) fn reason_pair(&self, tag: &str, v: IntValue<'ctx>) -> CgResult<IntValue<'ctx>> {
         let call = self
             .builder
             .build_call(
-                self.rt_alloc_eternal(),
+                self.rt_alloc_reason(),
                 &[
                     self.ctx_val().into(),
                     self.i64t.const_int(3, false).into(),
@@ -314,8 +258,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
     pub(crate) fn alloc_temp(&self) -> u64 {
         let n = self.next_slot.get();
-        assert!(n < self.slot_cap.get(), "frame slot capacity exceeded");
         self.next_slot.set(n + 1);
+        self.used_slot.set(self.used_slot.get().max(n + 1));
         if n + 1 > self.peak_slot.get() {
             self.peak_slot.set(n + 1);
         }
@@ -358,6 +302,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let inst = self.builder.build_store(p, v).map_err(be)?;
             let _ = inst.set_metadata(self.tbaa_frame, self.tbaa_kind);
             scope.vars.insert(name.to_string(), Binding::Slot(idx));
+            self.filled_slots.borrow_mut().insert(idx);
         } else {
             scope.vars.insert(name.to_string(), Binding::Reg(v));
         }

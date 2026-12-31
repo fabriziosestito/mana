@@ -15,9 +15,7 @@ defmodule Conf.Sup do
   """
 
   def go do
-    # BEAM prints crash reports to stdout through the default logger
-    # handler. Remove it so that both runtimes stay silent. Our :logger cut
-    # is a no-op.
+    # The default handler prints crash reports with a time stamp to stdout.
     :logger.remove_handler(:default)
     parent = self()
 
@@ -72,7 +70,23 @@ defmodule Conf.Sup do
     IO.puts(inspect(Task.await(task)))
 
     IO.puts(inspect(is_pid(sup) and is_pid(dyn)))
+    partitions()
     :ok
+  end
+
+  defp partitions do
+    {:ok, _} =
+      PartitionSupervisor.start_link(
+        child_spec: {Agent, fn -> 0 end},
+        name: Conf.Parts,
+        partitions: 3
+      )
+
+    IO.inspect(PartitionSupervisor.partitions(Conf.Parts))
+    IO.inspect(PartitionSupervisor.resize!(Conf.Parts, 1))
+    IO.inspect(PartitionSupervisor.partitions(Conf.Parts))
+    IO.inspect(PartitionSupervisor.resize!(Conf.Parts, 3))
+    IO.inspect(Enum.sort(PartitionSupervisor.count_children(Conf.Parts)))
   end
 
   defp wait_restart(name, old, tries) do

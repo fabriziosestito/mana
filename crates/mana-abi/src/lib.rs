@@ -2,8 +2,9 @@
 //!
 //! Every constant that both sides must agree on lives here, once: term
 //! tags, boxed-object kinds, the `ProcCtx` word offsets, the register count
-//! of the uniform calling convention, the exception sentinel, and the
-//! opcode tables of the runtime entry points that take an operation code.
+//! of the uniform calling convention, the exception sentinel, the opcode
+//! tables of the runtime entry points that take an operation code, and the
+//! list of native modules.
 //! `mana-rt`, `mana-codegen`, and `mana-native` re-export this crate.
 //!
 //! A change here changes the emitted code AND the runtime in one commit.
@@ -14,8 +15,6 @@
 //! depend on it without cost.
 
 #![no_std]
-
-// Term tags: the low 3 bits of every 64-bit word.
 
 pub const TAG_MASK: u64 = 0b111;
 /// Boxed pointer. The header word holds the kind (low 8 bits) and the size.
@@ -38,37 +37,39 @@ pub const REF_TAG4: u64 = 0b1110;
 /// The GC forwarding marker. Never a valid heap header kind.
 pub const TAG_FORWARD: u64 = 0b111;
 
-// Boxed-object kinds: the low 8 bits of a header word. Kind 7 is forbidden
-// because it collides with `TAG_FORWARD`.
-
 pub const KIND_TUPLE: u64 = 0;
 pub const KIND_FLOAT: u64 = 1;
 /// `[header | code_ptr | captures...]`. Header bits 8-15 hold the arity,
-/// bits 16 and up the capture count.
+/// bits 16 to 62 the capture count, bit 63 `FUN_EXTERNAL`.
 pub const KIND_FUN: u64 = 2;
+/// Marks `fun M:F/A`. Its two captures are the atoms M and F.
+pub const FUN_EXTERNAL: u64 = 1 << 63;
+
+pub const fn fun_captures(header: u64) -> usize {
+    ((header & !FUN_EXTERNAL) >> 16) as usize
+}
 /// `[header(limbs<<9 | sign<<8 | 3) | limbs...]`, normalized.
 pub const KIND_BIGNUM: u64 = 3;
 /// Flatmap: `[header(n<<8 | 4) | k1..kn | v1..vn]`, keys in term order.
 pub const KIND_MAP: u64 = 4;
 /// Byte binary: `[header(bytes<<8 | 5) | data words]`.
 pub const KIND_BIN: u64 = 5;
-/// Sub-binary view: `[header(len<<8 | 13) | parent | offset]`. Kinds 5 and
-/// 13 differ only in bit 3, so `(kind | 8) == 13` tests for both.
+/// Sub-binary view: `[header(len<<8 | 13) | parent | offset]`.
+/// Set in the header of a `KIND_BIN` that only sub-binaries point to. Its first
+/// word is the number of bytes in use, and an append can write after them.
+pub const BIN_BUFFER: u64 = 1 << 63;
 pub const KIND_SUBBIN: u64 = 13;
-
-// `ProcCtx` word offsets. Compiled code reads and writes these words.
+/// The only bit that differs between `KIND_BIN` and `KIND_SUBBIN`, so
+/// `(kind | SUBBIN_BIT) == KIND_SUBBIN` tests for both.
+pub const SUBBIN_BIT: u64 = 8;
 
 /// Nursery bump pointer.
 pub const CTX_HEAP_TOP: u64 = 0;
-/// Nursery end.
 pub const CTX_HEAP_END: u64 = 1;
 /// Head of the root-frame chain.
 pub const CTX_ROOTS: u64 = 2;
-/// Class of the pending exception.
 pub const CTX_EXC_CLASS: u64 = 3;
-/// Reason of the pending exception.
 pub const CTX_EXC_REASON: u64 = 4;
-/// Reduction counter.
 pub const CTX_REDUCTIONS: u64 = 5;
 /// Per-scheduler argument spill for calls with more than `NREG` arguments.
 pub const CTX_ARGV_SPILL: u64 = 6;
@@ -77,11 +78,13 @@ pub const CTX_ARGV_SPILL: u64 = 6;
 /// With the ctx this fills the six x86-64 SysV integer registers. A compiled
 /// function never has a stack parameter.
 pub const NREG: usize = 5;
-/// Words in the argument spill area behind `CTX_ARGV_SPILL`.
-pub const ARGV_SPILL_WORDS: usize = 64;
+pub const ARGV_SPILL_WORDS: usize = 256;
+/// The word after the argument spill where `mana_rt_apply3_code` and
+/// `mana_rt_apply_fun_code` leave the register arguments of a tail call.
+pub const ARGV_REGS: u64 = ARGV_SPILL_WORDS as u64;
 
-// Opcode tables. The compiler passes these to runtime entry points that
-// take an operation code.
+/// The limit of BEAM. It fits the arity field in the header of a fun.
+pub const MAX_ARITY: usize = 255;
 
 /// `mana_rt_arith(ctx, op, a, b)`.
 pub const AR_ADD: u64 = 0;
@@ -99,8 +102,7 @@ pub const AR_BSL: u64 = 11;
 pub const AR_BSR: u64 = 12;
 pub const AR_BNOT: u64 = 13;
 
-/// `mana_rt_f2i(ctx, mode, x)` and the mode argument of
-/// `mana_rt_float_prec(ctx, x, prec, mode)`.
+/// `mana_rt_f2i(ctx, mode, x)`.
 pub const F2I_TRUNC: u64 = 0;
 pub const F2I_ROUND: u64 = 1;
 pub const F2I_FLOOR: u64 = 2;
@@ -124,33 +126,28 @@ pub const M_FMOD: u64 = 13;
 pub const M_PI: u64 = 14;
 pub const M_FLOOR: u64 = 15;
 pub const M_CEIL: u64 = 16;
+pub const M_SINH: u64 = 17;
+pub const M_COSH: u64 = 18;
+pub const M_TANH: u64 = 19;
+pub const M_ASINH: u64 = 20;
+pub const M_ACOSH: u64 = 21;
+pub const M_ATANH: u64 = 22;
+pub const M_ERF: u64 = 23;
+pub const M_ERFC: u64 = 24;
+pub const M_TAU: u64 = 25;
 
-/// `mana_rt_crypto(ctx, op, ...)`.
-pub const C_RAND: u64 = 0;
-pub const C_HASH: u64 = 1;
-pub const C_MAC: u64 = 2;
-pub const C_EXOR: u64 = 3;
-pub const C_PBKDF2: u64 = 4;
-pub const C_HASH_EQUALS: u64 = 5;
+/// `mana_rt_lists_keyfind(ctx, key, n, list, mode)`. The mode selects the
+/// result for a hit: the tuple, `true`, or `{value, Tuple}`.
+pub const KEYFIND_TUPLE: u64 = 0;
+pub const KEYFIND_MEMBER: u64 = 1;
+pub const KEYFIND_SEARCH: u64 = 2;
 
-/// `mana_rt_file(ctx, op, ...)`.
-pub const F_READ_FILE: u64 = 0;
-pub const F_WRITE_FILE: u64 = 1;
-pub const F_WRITE_FILE3: u64 = 2;
-pub const F_OPEN: u64 = 3;
-pub const F_CLOSE: u64 = 4;
-pub const F_READ: u64 = 5;
-pub const F_WRITE: u64 = 6;
-pub const F_POSITION: u64 = 7;
-pub const F_DELETE: u64 = 8;
-pub const F_RENAME: u64 = 9;
-pub const F_MAKE_DIR: u64 = 10;
-pub const F_DEL_DIR: u64 = 11;
-pub const F_LIST_DIR: u64 = 12;
-pub const F_FILE_INFO: u64 = 13;
-pub const F_FILE_INFO2: u64 = 14;
-pub const F_COPY: u64 = 15;
-pub const F_GET_CWD: u64 = 16;
+/// `mana_rt_binary_match(ctx, bin, pattern, options, mode)`.
+pub const BIN_MATCH_FIRST: u64 = 0;
+pub const BIN_MATCH_ALL: u64 = 1;
+
+/// The longest `receive ... after` in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 0xffff_ffff;
 
 /// `mana_rt_tcp(ctx, op, ...)`.
 pub const T_CONNECT: u64 = 0;
@@ -167,6 +164,41 @@ pub const T_PORT: u64 = 10;
 pub const T_CONTROLLING: u64 = 11;
 pub const T_GETSTAT: u64 = 12;
 pub const T_GETOPTS: u64 = 13;
+
+/// Modules that the runtime implements natively. The compiler never
+/// compiles them from beams and never follows them as dependencies. The
+/// runtime reports them as loaded although the export table has no entry for
+/// them. The mix driver reads this list with `manac --print-bif-modules`.
+pub const BIF_MODULES: &[&str] = &[
+    "erlang",
+    "maps",
+    "io",
+    "unicode",
+    "persistent_term",
+    "code",
+    "ets",
+    "file",
+    "math",
+    "re",
+    "timer",
+    "gen_tcp",
+    "inet",
+    "crypto",
+    "erts_internal",
+    "zlib",
+    "elixir_erl",
+    "erl_eval",
+    "beam_lib",
+    "global",
+    "global_group",
+    "net_kernel",
+    "dist_ac",
+    "kernel",
+    "init",
+];
+
+/// The length argument of a binary slice that takes the rest of the binary.
+pub const WHOLE_BINARY: u64 = u64::MAX;
 
 /// Words in one export-table entry: `{module, function, arity, c_code,
 /// fun_code}`.
@@ -190,6 +222,7 @@ mod tests {
             assert_ne!(k & TAG_MASK, TAG_FORWARD);
         }
         assert_ne!(EXC_SENTINEL, TAG_BOXED);
-        assert!((KIND_BIN | 8) == KIND_SUBBIN);
+        assert_eq!(KIND_BIN ^ KIND_SUBBIN, SUBBIN_BIT);
+        assert_eq!(KIND_BIN | SUBBIN_BIT, KIND_SUBBIN);
     }
 }

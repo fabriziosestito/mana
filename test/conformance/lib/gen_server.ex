@@ -65,7 +65,31 @@ defmodule Conf.GenServer do
     :erlang.display(Agent.get(agent, fn m -> m.count + 1 end))
     :erlang.display(Agent.stop(agent))
 
+    multi_call()
     :erlang.display(:gen_server_gate_done)
+  end
+
+  # The program has one node, so a call reaches one server or none.
+  defp multi_call do
+    {:ok, _} = GenServer.start_link(__MODULE__, 7, name: :conf_multi)
+    :erlang.display(GenServer.multi_call(:conf_multi, :get))
+    :erlang.display(GenServer.multi_call([node()], :conf_multi, {:mul, 3}, 1000))
+    :erlang.display(GenServer.multi_call([node(), :other@host], :conf_multi, :get, 1000))
+    :erlang.display(GenServer.multi_call([], :conf_multi, :get))
+    :erlang.display(GenServer.multi_call(:conf_multi_none, :get))
+    :erlang.display(GenServer.multi_call([node()], :conf_multi, :slow, 20))
+    :erlang.display(GenServer.abcast(:conf_multi, {:add, 1}))
+    :erlang.display(GenServer.abcast([node()], :conf_multi_none, {:add, 1}))
+    :erlang.display(GenServer.call(:conf_multi, :get))
+
+    # No late reply arrives.
+    receive do
+      message -> :erlang.display({:late, message})
+    after
+      300 -> :erlang.display(:quiet)
+    end
+
+    :erlang.display(GenServer.stop(:conf_multi))
   end
 
   @impl true

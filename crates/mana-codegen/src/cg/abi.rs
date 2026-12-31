@@ -1,10 +1,3 @@
-//! Calling convention and runtime ABI helpers for the code generator.
-//!
-//! Contract: every compiled function is `tailcc` and has the uniform
-//! prototype (see `NREG`). The runtime calls compiled code only through
-//! C-ABI wrappers. This module also declares the runtime externs and
-//! holds the tag, allocation, and memory access helpers.
-
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
@@ -37,8 +30,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(call)
     }
 
-    /// Set `musttail` if the current function has the same convention as the
-    /// callee. Otherwise set the best-effort `tail` hint.
     pub(crate) fn mark_tail(&self, call: CallSiteValue<'ctx>) {
         let caller_cc = self
             .builder
@@ -53,12 +44,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         }
     }
 
-    /// A C-ABI entry for a `tailcc` function. The runtime calls compiled code
-    /// through `extern "C"` function pointers (mana_exports, spawn, apply).
-    /// The wrapper is the runtime's C-ABI view of a compiled function:
-    /// `extern "C" fn(ctx, a0..a{arity-1})` with the natural C prototype.
-    /// call_dynamic transmutes to exactly that prototype. The wrapper
-    /// forwards into the uniform tailcc body.
     pub(crate) fn ccc_wrapper(
         &self,
         target: FunctionValue<'ctx>,
@@ -69,7 +54,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             return w;
         }
         let w = self.module.add_function(&sym, self.c_fn_type(arity), None);
-        w.set_linkage(Linkage::LinkOnceODR);
+        share(w.as_global_value());
         let saved = self.builder.get_insert_block();
         let bb = self.ctx.append_basic_block(w, "entry");
         self.builder.position_at_end(bb);
@@ -87,9 +72,31 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         w
     }
 
-    /// The natural C prototype `i64 (ptr ctx, i64 x arity)`. Runtime BIFs
-    /// and Mana.Native package symbols are `extern "C"` and keep this
-    /// prototype.
+    /// A C function that calls a fun shim. A shim ignores its closure.
+    pub(crate) fn ccc_shim_wrapper(
+        &self,
+        shim: FunctionValue<'ctx>,
+        arity: usize,
+    ) -> CgResult<FunctionValue<'ctx>> {
+        let sym = format!("{}.c", shim.get_name().to_string_lossy());
+        let w = self.module.add_function(&sym, self.c_fn_type(arity), None);
+        w.set_linkage(Linkage::Internal);
+        let saved = self.builder.get_insert_block();
+        let bb = self.ctx.append_basic_block(w, "entry");
+        self.builder.position_at_end(bb);
+        let mut argv: Vec<BasicMetadataValueEnum> = (0..=arity)
+            .map(|i| w.get_nth_param(i as u32).unwrap().into())
+            .collect();
+        argv.push(self.nil().into());
+        let call = self.call_compiled(shim, &argv, "fwd", false)?;
+        let v = call_result(call)?;
+        self.builder.build_return(Some(&v)).map_err(be)?;
+        if let Some(bb) = saved {
+            self.builder.position_at_end(bb);
+        }
+        Ok(w)
+    }
+
     pub(crate) fn c_fn_type(&self, arity: usize) -> FunctionType<'ctx> {
         let mut params: Vec<BasicMetadataTypeEnum> =
             vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
@@ -97,8 +104,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.i64t.fn_type(&params, false)
     }
 
-    /// The uniform prototype (see NREG). `_arity` documents the call site.
-    /// The type does not depend on it.
     pub(crate) fn term_fn_type(&self, _arity: usize) -> FunctionType<'ctx> {
         let mut params: Vec<BasicMetadataTypeEnum> =
             vec![BasicMetadataTypeEnum::PointerType(self.ptrt)];
@@ -106,12 +111,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         self.i64t.fn_type(&params, false)
     }
 
-    /// Pack `ctx + args` into the uniform call vector. If there are NREG args
-    /// or fewer, all of them ride in registers. If there are more, the first
-    /// NREG-1 args ride in registers and the last register slot carries
-    /// nothing. Args NREG-1.. then go to the ctx spill area. The spill area
-    /// is a per-scheduler scratch. The callee prologue consumes it before
-    /// any other code runs, so no GC point and no re-entrancy can intervene.
     pub(crate) fn pack_args(
         &self,
         argv: &[BasicMetadataValueEnum<'ctx>],
@@ -127,7 +126,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             return Ok(out);
         }
-        out.extend_from_slice(&argv[1..NREG]); // args 0..NREG-2 ride in registers
+        out.extend_from_slice(&argv[1..NREG]);
         let ctx = argv[0].into_pointer_value();
         let spill = self.mem_load(ctx, CTX_ARGV_SPILL, MemKind::Ctx)?;
         let sp = self
@@ -153,9 +152,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(out)
     }
 
-    /// Prologue counterpart of `pack_args`: the value of the callee's `i`-th
-    /// argument (0-based), given its total arg count. Call this function at
-    /// function entry, before any call or allocation.
     pub(crate) fn param_at(
         &self,
         f: FunctionValue<'ctx>,
@@ -193,11 +189,9 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     }
 
     pub(crate) fn expr_gc(&self, e: &Expr) -> bool {
-        let mut letrec = HashSet::new();
+        let mut letrec = self.letrec_funs.borrow_mut();
         expr_may_gc(e, &self.module_name, self.gc_set, &mut letrec)
     }
-
-    // Runtime externs
 
     pub(crate) fn rt_fn(
         &self,
@@ -233,8 +227,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })
     }
 
-    pub(crate) fn rt_alloc_eternal(&self) -> FunctionValue<'ctx> {
-        self.rt_fn("mana_rt_alloc_eternal", || {
+    pub(crate) fn rt_alloc_reason(&self) -> FunctionValue<'ctx> {
+        self.rt_fn("mana_rt_alloc_reason", || {
             self.ptrt.fn_type(
                 &[
                     BasicMetadataTypeEnum::PointerType(self.ptrt),
@@ -270,7 +264,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })
     }
 
-    /// A runtime BIF helper with the prototype (ctx, term) -> term.
     pub(crate) fn rt_pt_i64(&self, name: &str) -> FunctionValue<'ctx> {
         self.rt_fn(name, || {
             self.i64t.fn_type(
@@ -307,19 +300,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })
     }
 
-    pub(crate) fn rt_send(&self) -> FunctionValue<'ctx> {
-        self.rt_fn("mana_rt_send", || {
-            self.ctx.void_type().fn_type(
-                &[
-                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                ],
-                false,
-            )
-        })
-    }
-
     pub(crate) fn rt_recv_wait(&self) -> FunctionValue<'ctx> {
         self.rt_fn("mana_rt_recv_wait", || {
             self.i64t.fn_type(
@@ -340,7 +320,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })
     }
 
-    /// A runtime helper with the prototype (term, term) -> i64.
     pub(crate) fn rt_tt_i64(&self, name: &str) -> FunctionValue<'ctx> {
         self.rt_fn(name, || {
             self.i64t.fn_type(
@@ -353,7 +332,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })
     }
 
-    /// The arithmetic slow path, with the prototype (ctx, op, a, b) -> term.
     pub(crate) fn rt_arith(&self) -> FunctionValue<'ctx> {
         self.rt_fn("mana_rt_arith", || {
             self.i64t.fn_type(
@@ -368,10 +346,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         })
     }
 
-    /// A runtime helper with the prototype (ctx, term, term) -> term. The
-    /// raising helpers use this shape: primop match_fail/raise and
-    /// erlang:error|exit|throw. Their reason terms use the eternal allocator.
-    /// The GC never moves these terms, but it scans their fields.
     pub(crate) fn rt_ptt_i64(&self, name: &str) -> FunctionValue<'ctx> {
         self.rt_fn(name, || {
             self.i64t.fn_type(
@@ -384,8 +358,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             )
         })
     }
-
-    // Helpers
 
     pub(crate) fn local_fn(&self, fname: &FunName) -> CgResult<FunctionValue<'ctx>> {
         self.fns
@@ -430,26 +402,22 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(be)
     }
 
-    /// Inline nursery bump allocation. The fast path loads top and end from
-    /// ctx words 0 and 1, then bumps top. On overflow, the slow path calls
-    /// `mana_rt_alloc_slow`, which collects. The slow path keeps this a GC
-    /// point.
     pub(crate) fn alloc_words(&self, n: u64) -> CgResult<PointerValue<'ctx>> {
         self.alloc_words_kind(n, false)
     }
 
     pub(crate) fn alloc_words_kind(&self, n: u64, is_cons: bool) -> CgResult<PointerValue<'ctx>> {
-        if self.eternal_alloc.get() {
+        if self.reason_alloc.get() {
             let call = self
                 .builder
                 .build_call(
-                    self.rt_alloc_eternal(),
+                    self.rt_alloc_reason(),
                     &[
                         self.ctx_val().into(),
                         self.i64t.const_int(n, false).into(),
                         self.i64t.const_int(is_cons as u64, false).into(),
                     ],
-                    "alloc.eternal",
+                    "alloc.reason",
                 )
                 .map_err(be)?;
             return Ok(call_result(call)?.into_pointer_value());
@@ -557,7 +525,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(v.into_int_value())
     }
 
-    /// Heap object word access. This is the most common case.
     pub(crate) fn store_word(
         &self,
         p: PointerValue<'ctx>,

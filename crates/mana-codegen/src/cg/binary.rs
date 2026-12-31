@@ -11,92 +11,34 @@ pub(crate) fn atom_list(e: &Expr, out: &mut Vec<String>) {
     }
 }
 
-/// Coalesces each run of constant sub-byte integer segments into one
-/// byte-aligned synthetic segment. See compile_binary_construct.
-pub(crate) fn coalesce_bit_runs(
-    segs: &[mana_syntax::BinSegment<Box<Expr>>],
-    specs: &[SegSpec],
-) -> CgResult<Vec<mana_syntax::BinSegment<Box<Expr>>>> {
-    let mask = |v: &Expr, bits: u64| -> Expr {
-        Expr::Call {
-            module: "erlang".to_string(),
-            name: "band".to_string(),
-            args: vec![
-                v.clone(),
-                Expr::Lit(Literal::Int(((1i64 << bits) - 1) as i64)),
-            ],
+/// The most bits of a run that compiled code gathers in a register.
+pub(crate) const MAX_RUN_BITS: u64 = 57;
+
+/// The end of the run of integers that starts at `start`, at the start of a byte,
+/// and ends at the end of one. None if the first integer is a whole number of
+/// bytes, or if the run does not fit in a register.
+fn bit_run(specs: &[SegSpec], start: usize) -> Option<usize> {
+    let mut total = 0;
+    for (i, spec) in specs.iter().enumerate().skip(start) {
+        let SegKind::Int {
+            size: SegSize::Bits(bits),
+        } = spec.kind
+        else {
+            return None;
+        };
+        total += bits;
+        if total > MAX_RUN_BITS || (spec.little && bits > 8) {
+            return None;
         }
-    };
-    let mut out: Vec<mana_syntax::BinSegment<Box<Expr>>> = Vec::with_capacity(segs.len());
-    let mut run: Vec<(&Expr, u64)> = Vec::new();
-    let flush = |run: &mut Vec<(&Expr, u64)>,
-                 out: &mut Vec<mana_syntax::BinSegment<Box<Expr>>>|
-     -> CgResult<()> {
-        if run.is_empty() {
-            return Ok(());
-        }
-        let total: u64 = run.iter().map(|(_, b)| b).sum();
-        if total % 8 != 0 {
-            return Err(format!(
-                "TODO(bitstring): sub-byte segments do not group to a whole byte ({} bits)",
-                total
-            ));
-        }
-        if total > 57 {
-            return Err(format!(
-                "TODO(bitstring): coalesced bit run exceeds small-int width ({} bits)",
-                total
-            ));
-        }
-        let mut it = run.drain(..);
-        let (v0, b0) = it.next().unwrap();
-        let mut acc = mask(v0, b0);
-        for (v, b) in it {
-            let shifted = Expr::Call {
-                module: "erlang".to_string(),
-                name: "bsl".to_string(),
-                args: vec![acc, Expr::Lit(Literal::Int(b as i64))],
-            };
-            acc = Expr::Call {
-                module: "erlang".to_string(),
-                name: "bor".to_string(),
-                args: vec![shifted, mask(v, b)],
-            };
-        }
-        out.push(mana_syntax::BinSegment {
-            value: Box::new(acc),
-            spec: vec![
-                Expr::Lit(Literal::Int((total / 8) as i64)),
-                Expr::Lit(Literal::Int(8)),
-                Expr::Lit(Literal::Atom("integer".to_string())),
-                Expr::Lit(Literal::Nil),
-            ],
-        });
-        Ok(())
-    };
-    for (seg, spec) in segs.iter().zip(specs) {
-        match &spec.kind {
-            SegKind::Int {
-                size: SegSize::Bits(b),
-            } => run.push((seg.value.as_ref(), *b)),
-            _ => {
-                flush(&mut run, &mut out)?;
-                out.push(seg.clone());
-            }
+        if total.is_multiple_of(8) {
+            return (i > start).then_some(i + 1);
         }
     }
-    flush(&mut run, &mut out)?;
-    Ok(out)
+    None
 }
 
-pub(crate) fn parse_seg_spec(spec: &[Expr]) -> Result<SegSpec, String> {
-    if spec.len() != 4 {
-        return Err(format!(
-            "bitstring segment spec has {} args, want 4",
-            spec.len()
-        ));
-    }
-    let ty = match &spec[2] {
+pub(crate) fn parse_seg_spec(spec: &mana_syntax::BinSpec) -> Result<SegSpec, String> {
+    let ty = match &spec.ty {
         Expr::Lit(Literal::Atom(a)) => a.as_str(),
         other => {
             return Err(format!(
@@ -105,46 +47,43 @@ pub(crate) fn parse_seg_spec(spec: &[Expr]) -> Result<SegSpec, String> {
             ))
         }
     };
-    let unit = match &spec[1] {
-        Expr::Lit(Literal::Int(u)) => *u,
+    let unit = match &spec.unit {
+        Expr::Lit(Literal::Int(u)) => u64::try_from(*u).map_err(|_| "negative segment unit")?,
         // A utf8/utf16/utf32 segment carries 'undefined' as its size and unit.
-        _ if ty == "utf8" => 0,
+        _ if ty.starts_with("utf") => 0,
         _ => return Err("bitstring segment unit is not a constant".into()),
     };
     let mut flags = Vec::new();
-    atom_list(&spec[3], &mut flags);
+    atom_list(&spec.flags, &mut flags);
     let little = flags.iter().any(|f| f == "little" || f == "native");
     let signed = flags.iter().any(|f| f == "signed");
-    let const_bytes_of = |sz: i64| -> Result<u64, String> {
-        let bits = sz * unit;
-        if bits % 8 != 0 || bits < 0 {
-            return Err(format!(
-                "TODO(bitstring): only byte-aligned segments are supported (got {} bits)",
-                bits
-            ));
-        }
-        Ok((bits / 8) as u64)
+    let const_bits = |size: i64| -> Result<u64, String> {
+        let bits = u64::try_from(size).ok().and_then(|s| s.checked_mul(unit));
+        bits.filter(|&bits| bits < 1 << 58)
+            .ok_or_else(|| format!("a binary segment with the size {size}"))
     };
-    let kind = match (ty, &spec[0]) {
-        ("utf8", _) => SegKind::Utf8,
-        ("integer", Expr::Lit(Literal::Int(sz))) => {
-            let bits = sz * unit;
-            if bits >= 0 && bits % 8 != 0 && bits <= 57 && !little && !signed {
-                SegKind::Int {
-                    size: SegSize::Bits(bits as u64),
-                }
-            } else {
-                SegKind::Int {
-                    size: SegSize::Bytes(const_bytes_of(*sz)?),
-                }
+    let utf = |width| SegKind::Utf { width };
+    let kind = match (ty, &spec.size) {
+        ("utf8", _) => utf(UtfWidth::Utf8),
+        ("utf16", _) => utf(UtfWidth::Utf16),
+        ("utf32", _) => utf(UtfWidth::Utf32),
+        ("integer", Expr::Lit(Literal::Int(sz))) => SegKind::Int {
+            size: SegSize::Bits(const_bits(*sz)?),
+        },
+        ("binary", Expr::Lit(Literal::Atom(a))) if a == "all" => SegKind::Bin {
+            size: SegSize::All { unit },
+        },
+        ("binary", Expr::Lit(Literal::Int(sz))) => {
+            let bits = const_bits(*sz)?;
+            if !bits.is_multiple_of(8) {
+                return Err(format!(
+                    "TODO(bitstring): only byte-aligned segments are supported (got {bits} bits)"
+                ));
+            }
+            SegKind::Bin {
+                size: SegSize::Bits(bits),
             }
         }
-        ("binary", Expr::Lit(Literal::Atom(a))) if a == "all" => {
-            SegKind::Bin { size: SegSize::All }
-        }
-        ("binary", Expr::Lit(Literal::Int(sz))) => SegKind::Bin {
-            size: SegSize::Bytes(const_bytes_of(*sz)?),
-        },
         ("integer", e) => SegKind::Int {
             size: SegSize::Dyn {
                 size: e.clone(),
@@ -157,7 +96,17 @@ pub(crate) fn parse_seg_spec(spec: &[Expr]) -> Result<SegSpec, String> {
                 unit,
             },
         },
-        ("float", _) => return Err("TODO: float bitstring segments".into()),
+        ("float", Expr::Lit(Literal::Int(sz))) if matches!(const_bits(*sz), Ok(16 | 32 | 64)) => {
+            SegKind::Float {
+                size: SegSize::Bits(const_bits(*sz)?),
+            }
+        }
+        ("float", e) => SegKind::Float {
+            size: SegSize::Dyn {
+                size: e.clone(),
+                unit,
+            },
+        },
         (other, _) => return Err(format!("unsupported bitstring segment type '{}'", other)),
     };
     Ok(SegSpec {
@@ -167,19 +116,18 @@ pub(crate) fn parse_seg_spec(spec: &[Expr]) -> Result<SegSpec, String> {
     })
 }
 
-/// Converts a decimal digit string to exactly `nbytes` bytes. The function
-/// truncates the value (mod 2^(8n)) or pads it with zero bytes on the high
-/// side. The result is big-endian unless `little` is set. This is the BEAM
-/// truncating construction semantics.
 pub(crate) fn big_to_bytes(dec: &str, nbytes: usize, little: bool) -> Result<Vec<u8>, String> {
+    let (negative, magnitude) = match dec.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, dec),
+    };
     let mut digits: Vec<u8> = Vec::with_capacity(dec.len());
-    for c in dec.bytes() {
+    for c in magnitude.bytes() {
         if !c.is_ascii_digit() {
             return Err(format!("bad big-integer literal '{}'", dec));
         }
         digits.push(c - b'0');
     }
-    // Repeated long division by 256. The remainders are the little-endian bytes.
     let mut le = Vec::new();
     while digits.iter().any(|&d| d != 0) {
         let mut rem: u32 = 0;
@@ -197,14 +145,18 @@ pub(crate) fn big_to_bytes(dec: &str, nbytes: usize, little: bool) -> Result<Vec
     }
     le.resize(nbytes, 0);
     le.truncate(nbytes);
+    if negative {
+        let mut carry = true;
+        for b in &mut le {
+            (*b, carry) = (!*b).overflowing_add(carry as u8);
+        }
+    }
     if !little {
         le.reverse();
     }
     Ok(le)
 }
 
-/// The constant bytes of an integer segment. `None` means that the value is
-/// dynamic and the compiler cannot compute the bytes at compile time.
 pub(crate) fn seg_const_bytes(
     value: &Expr,
     nbytes: u64,
@@ -219,7 +171,6 @@ pub(crate) fn seg_const_bytes(
                 out.push(if shift < 64 {
                     (v >> shift) as u8
                 } else {
-                    // Bytes beyond 64 bits are sign extension.
                     if *n < 0 {
                         0xff
                     } else {
@@ -234,21 +185,39 @@ pub(crate) fn seg_const_bytes(
     }
 }
 
-/// True when the bytes of every segment are known at compile time. This
-/// mirrors the constant extraction in compile_binary_construct. Such a binary
-/// compiles to a static term with no allocation and no raise.
+/// The bytes of a literal code point. `None` for a term that raises `badarg`.
+fn utf_const_bytes(value: &Expr, width: UtfWidth, little: bool) -> Option<Vec<u8>> {
+    let Expr::Lit(Literal::Int(cp)) = value else {
+        return None;
+    };
+    let c = char::from_u32(u32::try_from(*cp).ok()?)?;
+    let unit_bytes = |unit: &u16| match little {
+        true => unit.to_le_bytes(),
+        false => unit.to_be_bytes(),
+    };
+    Some(match width {
+        UtfWidth::Utf8 => c.encode_utf8(&mut [0; 4]).as_bytes().to_vec(),
+        UtfWidth::Utf16 => c
+            .encode_utf16(&mut [0; 2])
+            .iter()
+            .flat_map(unit_bytes)
+            .collect(),
+        UtfWidth::Utf32 if little => (c as u32).to_le_bytes().to_vec(),
+        UtfWidth::Utf32 => (c as u32).to_be_bytes().to_vec(),
+    })
+}
+
 pub(crate) fn binary_all_const(segs: &[mana_syntax::BinSegment<Box<Expr>>]) -> bool {
     segs.iter().all(|s| match parse_seg_spec(&s.spec) {
         Ok(spec) => match spec.kind {
-            SegKind::Utf8 => matches!(
-                s.value.as_ref(),
-                Expr::Lit(Literal::Int(cp)) if char::from_u32(*cp as u32).is_some()
-            ),
+            SegKind::Utf { width } => {
+                utf_const_bytes(s.value.as_ref(), width, spec.little).is_some()
+            }
             SegKind::Int {
-                size: SegSize::Bytes(n),
-            } => {
+                size: SegSize::Bits(bits),
+            } if bits.is_multiple_of(8) => {
                 matches!(
-                    seg_const_bytes(s.value.as_ref(), n, spec.little),
+                    seg_const_bytes(s.value.as_ref(), bits / 8, spec.little),
                     Ok(Some(_))
                 )
             }
@@ -259,11 +228,6 @@ pub(crate) fn binary_all_const(segs: &[mana_syntax::BinSegment<Box<Expr>>]) -> b
 }
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
-    /// Builds a proper list from child values that are already rooted. In
-    /// nursery mode, it allocates one block of headerless cons cells. That
-    /// gives a single GC point. In eternal mode (the raise path), it
-    /// allocates each cell on its own and chains the cells in SSA. No GC
-    /// runs there.
     pub(crate) fn build_list_from_rooted(
         &self,
         rooted: &[Rooted<'ctx>],
@@ -271,7 +235,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         if rooted.is_empty() {
             return Ok(self.nil());
         }
-        if self.eternal_alloc.get() {
+        if self.reason_alloc.get() {
             let mut tail = self.nil();
             for r in rooted.iter().rev() {
                 let p = self.alloc_words_kind(2, true)?;
@@ -312,12 +276,22 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         Ok(head)
     }
 
-    /// Bitstring construction. The function evaluates all segment values and
-    /// dynamic sizes as rooted values. Then it computes the total byte size,
-    /// allocates once, and fills the binary with writers that do not
-    /// allocate. Constant segments become static byte arrays that one memcpy
-    /// writes. Constant segments are integer literals, the wide folded
-    /// strings from erlc, and constant utf8.
+    /// Calls a runtime function that takes no context and does not raise.
+    pub(crate) fn call_leaf(
+        &self,
+        symbol: &str,
+        argv: &[IntValue<'ctx>],
+    ) -> CgResult<IntValue<'ctx>> {
+        let callee = self.rt_fn(symbol, || {
+            let params = vec![BasicMetadataTypeEnum::IntType(self.i64t); argv.len()];
+            self.i64t.fn_type(&params, false)
+        });
+        let args: Vec<BasicMetadataValueEnum> = argv.iter().map(|&a| a.into()).collect();
+        let call = self.builder.build_call(callee, &args, "leaf").map_err(be)?;
+        Ok(call_result(call)?.into_int_value())
+    }
+
+    /// All sizes and offsets here are in bits, except those of the allocation.
     pub(crate) fn compile_binary_construct(
         &self,
         f: FunctionValue<'ctx>,
@@ -328,53 +302,21 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .iter()
             .map(|s| parse_seg_spec(&s.spec))
             .collect::<Result<Vec<_>, _>>()?;
-        // Sub-byte integer segments appear in the decode loops of Base, for
-        // example <<acc/binary, a::4, b::4, ...>>. Each maximal run becomes
-        // ONE byte-aligned synthetic segment. Its value is bsl/bor/band
-        // arithmetic over the original exprs, left-folded to keep the
-        // original evaluation order. The band is the BEAM truncation to size.
-        // A run must end byte-aligned: a true sub-byte bitstring RESULT has
-        // no representation here.
-        if specs.iter().any(|s| {
-            matches!(
-                s.kind,
-                SegKind::Int {
-                    size: SegSize::Bits(_)
-                }
-            )
-        }) {
-            let rewritten = coalesce_bit_runs(segs, &specs)?;
-            return self.compile_binary_construct(f, &rewritten, scope);
-        }
         let mut const_bytes: Vec<Option<Vec<u8>>> = Vec::with_capacity(specs.len());
         for (spec, seg) in specs.iter().zip(segs) {
             const_bytes.push(match &spec.kind {
-                SegKind::Utf8 => match seg.value.as_ref() {
-                    Expr::Lit(Literal::Int(cp)) => {
-                        let c = char::from_u32(*cp as u32)
-                            .ok_or("invalid utf8 code point in bitstring")?;
-                        let mut buf = [0u8; 4];
-                        Some(c.encode_utf8(&mut buf).as_bytes().to_vec())
-                    }
-                    _ => None,
-                },
+                SegKind::Utf { width } => utf_const_bytes(seg.value.as_ref(), *width, spec.little),
                 SegKind::Int {
-                    size: SegSize::Bytes(n),
-                } => seg_const_bytes(seg.value.as_ref(), *n, spec.little)?,
-                SegKind::Int {
-                    size: SegSize::Bits(_),
-                } => return Err("TODO(bitstring): sub-byte segments in construction".into()),
-                SegKind::Int {
-                    size: SegSize::Dyn { .. },
-                } => None,
-                SegKind::Int { size: SegSize::All } => {
-                    return Err("bitstring: integer segment with size 'all'".into())
+                    size: SegSize::Bits(bits),
+                } if bits.is_multiple_of(8) => {
+                    seg_const_bytes(seg.value.as_ref(), bits / 8, spec.little)?
                 }
-                SegKind::Bin { .. } => None,
+                SegKind::Int {
+                    size: SegSize::All { .. },
+                } => return Err("bitstring: integer segment with size 'all'".into()),
+                _ => None,
             });
         }
-        // If every segment is constant (string literals, <<>>), the result is
-        // a static term. There is no allocation and no write.
         if const_bytes.iter().all(|c| c.is_some()) {
             let all: Vec<u8> = const_bytes
                 .iter()
@@ -382,9 +324,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 .collect();
             return self.static_binary(&all);
         }
-        // Evaluate the values and the dynamic sizes, all rooted. The loop
-        // skips constant segments. Sizes are small ints, but their exprs can
-        // allocate.
+        let end = specs
+            .iter()
+            .fold(BitPhase::START, |phase, spec| phase.after(&spec.kind));
+        if matches!(end.0, Some(phase) if phase != 0) {
+            let bits: u64 = specs.iter().filter_map(|s| s.kind.const_bits()).sum();
+            return Err(format!(
+                "TODO(bitstring): sub-byte segments do not group to a whole byte ({bits} bits)"
+            ));
+        }
         let nil_expr = Expr::Lit(Literal::Nil);
         let mut children: Vec<&Expr> = Vec::new();
         for ((spec, seg), cb) in specs.iter().zip(segs).zip(&const_bytes) {
@@ -393,332 +341,228 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             } else {
                 seg.value.as_ref()
             });
-            match &spec.kind {
-                SegKind::Int {
-                    size: SegSize::Dyn { size, .. },
-                }
-                | SegKind::Bin {
-                    size: SegSize::Dyn { size, .. },
-                } if cb.is_none() => children.push(size),
-                _ => children.push(&nil_expr),
-            }
+            children.push(match spec.kind.dyn_size() {
+                Some((size, _)) if cb.is_none() => size,
+                _ => &nil_expr,
+            });
         }
         let rooted = self.eval_all_rooted(f, &children, scope)?;
         let value_of = |i: usize| &rooted[2 * i];
+        let int = |v: u64| self.i64t.const_int(v, false);
         let mut const_total: u64 = 0;
-        for (i, spec) in specs.iter().enumerate() {
-            match (&const_bytes[i], &spec.kind) {
-                (Some(bytes), _) => const_total += bytes.len() as u64,
-                (
-                    None,
-                    SegKind::Int {
-                        size: SegSize::Bytes(n),
-                    },
-                ) => const_total += n,
-                _ => {}
-            }
+        for (bytes, spec) in const_bytes.iter().zip(&specs) {
+            const_total += match bytes {
+                Some(bytes) => 8 * bytes.len() as u64,
+                None => spec.kind.const_bits().unwrap_or(0),
+            };
         }
-        let mut total = self.i64t.const_int(const_total, false);
+        let mut total = int(const_total);
         let mut dyn_sizes: Vec<Option<IntValue<'ctx>>> = vec![None; specs.len()];
         for (i, spec) in specs.iter().enumerate() {
             if const_bytes[i].is_some() {
                 continue;
             }
-            let add = match &spec.kind {
-                SegKind::Bin { size: SegSize::All } => {
-                    let v = self.rooted_get(value_of(i))?;
-                    let call = self
-                        .builder
-                        .build_call(
-                            self.rt_pt_i64("mana_rt_byte_size"),
-                            &[self.ctx_val().into(), v.into()],
-                            "bsz",
-                        )
-                        .map_err(be)?;
-                    let szt = call_result(call)?.into_int_value();
-                    let szt = self.check_exc(f, szt)?;
-                    Some(
-                        self.builder
-                            .build_right_shift(szt, self.i64t.const_int(3, false), true, "bsz.raw")
-                            .map_err(be)?,
-                    )
-                }
+            let bits = match &spec.kind {
                 SegKind::Bin {
-                    size: sz @ SegSize::Dyn { .. },
-                }
-                | SegKind::Int {
-                    size: sz @ SegSize::Dyn { .. },
+                    size: SegSize::All { .. },
                 } => {
-                    // The size expr was evaluated earlier. Read the value from
-                    // its rooted slot.
-                    let szv = self.rooted_get(&rooted[2 * i + 1])?;
-                    Some(self.seg_bytes_from_value(f, szv, sz)?)
-                }
-                SegKind::Utf8 => {
                     let v = self.rooted_get(value_of(i))?;
-                    let call = self
-                        .builder
-                        .build_call(
-                            self.rt_fn("mana_rt_utf8_width", || {
-                                self.i64t
-                                    .fn_type(&[BasicMetadataTypeEnum::IntType(self.i64t)], false)
-                            }),
-                            &[v.into()],
-                            "u8w",
-                        )
-                        .map_err(be)?;
-                    let w = call_result(call)?.into_int_value();
+                    let bytes = self.call_runtime(f, "mana_rt_byte_size", &[v])?;
+                    // The tag of a small integer is as wide as the 3 bits of a byte.
+                    self.builder
+                        .build_and(bytes, int(!TAG_MASK), "bsz.bits")
+                        .map_err(be)?
+                }
+                SegKind::Utf { width } => {
+                    let v = self.rooted_get(value_of(i))?;
+                    let bits = self.call_leaf("mana_rt_utf_bits", &[v, int(*width as u64)])?;
                     let ok = self
                         .builder
-                        .build_int_compare(IntPredicate::NE, w, self.i64t.const_zero(), "u8w.ok")
+                        .build_int_compare(IntPredicate::NE, bits, int(0), "utfw.ok")
                         .map_err(be)?;
                     self.guard_badarg(f, ok)?;
-                    Some(w)
+                    bits
                 }
-                _ => None,
+                kind => {
+                    let Some((_, unit)) = kind.dyn_size() else {
+                        continue;
+                    };
+                    let size = self.rooted_get(&rooted[2 * i + 1])?;
+                    let bits = if let SegKind::Float { .. } = kind {
+                        self.call_runtime(f, "mana_rt_float_segment_bits", &[size, int(unit)])?
+                    } else {
+                        let source = match kind {
+                            SegKind::Bin { .. } => self.rooted_get(value_of(i))?,
+                            _ => int(0),
+                        };
+                        let args = [size, int(unit), source];
+                        self.call_runtime(f, "mana_rt_segment_bits", &args)?
+                    };
+                    self.untag_int(bits)?
+                }
             };
-            if let Some(a) = add {
-                dyn_sizes[i] = Some(a);
-                total = self.builder.build_int_add(total, a, "btot").map_err(be)?;
-            }
+            dyn_sizes[i] = Some(bits);
+            total = self
+                .builder
+                .build_int_add(total, bits, "btot")
+                .map_err(be)?;
         }
-        // This is the single GC point. The values are rooted. The sizes are
-        // raw ints in SSA.
-        let alloc_name = if self.eternal_alloc.get() {
-            "mana_rt_bin_alloc_eternal"
+        let total = if end.0.is_none() {
+            let bytes = self.call_runtime(f, "mana_rt_whole_bytes", &[total])?;
+            self.untag_int(bytes)?
         } else {
-            "mana_rt_bin_alloc"
+            self.builder
+                .build_right_shift(total, int(3), false, "btot.bytes")
+                .map_err(be)?
         };
-        let alloc_fn = self.rt_fn(alloc_name, || {
-            self.i64t.fn_type(
-                &[
-                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                    BasicMetadataTypeEnum::IntType(self.i64t),
-                ],
-                false,
+        // The runtime copies the first segment.
+        let appends = !self.reason_alloc.get()
+            && specs.len() > 1
+            && matches!(
+                specs[0].kind,
+                SegKind::Bin {
+                    size: SegSize::All { .. }
+                }
             )
-        });
-        let call = self
-            .builder
-            .build_call(alloc_fn, &[self.ctx_val().into(), total.into()], "bin")
-            .map_err(be)?;
-        let bin = call_result(call)?.into_int_value();
-        // Fill the binary. The writers never allocate. Consecutive constant
-        // segments coalesce into a single write, because erlc emits string
-        // literals as one segment per byte.
-        let mut off = self.i64t.const_zero();
+            && const_bytes[0].is_none();
+        let bin = if appends {
+            let first = self.rooted_get(value_of(0))?;
+            self.call_ctx("mana_rt_bin_append", &[first, total])?
+        } else if self.reason_alloc.get() {
+            self.call_ctx("mana_rt_bin_alloc_reason", &[total])?
+        } else {
+            self.call_ctx("mana_rt_bin_alloc", &[total])?
+        };
+        let mut off = int(0);
+        let mut phase = BitPhase::START;
         let mut i = 0usize;
+        if appends {
+            off = dyn_sizes[0].unwrap();
+            i = 1;
+        }
         while i < specs.len() {
-            let spec = &specs[i];
+            let advance = |by| self.builder.build_int_add(off, by, "boff").map_err(be);
+            let start = i;
             if const_bytes[i].is_some() {
                 let mut run: Vec<u8> = Vec::new();
-                while i < specs.len() {
-                    match &const_bytes[i] {
-                        Some(bytes) => {
-                            run.extend_from_slice(bytes);
-                            i += 1;
-                        }
-                        None => break,
-                    }
+                while let Some(Some(bytes)) = const_bytes.get(i) {
+                    run.extend_from_slice(bytes);
+                    i += 1;
                 }
+                let len = run.len() as u64;
                 let ptr = self.static_bytes(&run)?;
-                self.builder
-                    .build_call(
-                        self.rt_fn("mana_rt_bin_write_bytes", || {
-                            self.ctx.void_type().fn_type(
-                                &[
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                    BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                    BasicMetadataTypeEnum::IntType(self.i64t),
-                                ],
-                                false,
-                            )
-                        }),
-                        &[
-                            bin.into(),
-                            off.into(),
-                            ptr.into(),
-                            self.i64t.const_int(run.len() as u64, false).into(),
-                        ],
-                        "",
-                    )
-                    .map_err(be)?;
-                off = self
+                let ptr = self
                     .builder
-                    .build_int_add(off, self.i64t.const_int(run.len() as u64, false), "boff")
+                    .build_ptr_to_int(ptr, self.i64t, "bwc.p")
                     .map_err(be)?;
+                self.call_leaf("mana_rt_bin_write_bytes", &[bin, off, ptr, int(len)])?;
+                off = advance(int(8 * len))?;
+                // Whole bytes do not change the phase.
+                continue;
+            }
+            if let Some(end) = (phase == BitPhase::START)
+                .then(|| bit_run(&specs, i))
+                .flatten()
+            {
+                let mut word = int(0);
+                let mut bits = 0;
+                for (j, seg) in segs.iter().enumerate().take(end).skip(i) {
+                    let width = specs[j].kind.const_bits().expect("a run of constant sizes");
+                    let low = match (&const_bytes[j], seg.value.as_ref()) {
+                        // In big-endian order, because the run has no other.
+                        (Some(bytes), _) => {
+                            int(bytes.iter().fold(0, |word, b| word << 8 | *b as u64))
+                        }
+                        (_, Expr::Lit(Literal::Int(n))) => int(*n as u64 & ((1 << width) - 1)),
+                        _ => self.low_bits(f, self.rooted_get(value_of(j))?, width)?,
+                    };
+                    let high = self
+                        .builder
+                        .build_left_shift(word, int(width), "run.sh")
+                        .map_err(be)?;
+                    word = self.builder.build_or(high, low, "run").map_err(be)?;
+                    bits += width;
+                }
+                let word = self.retag_int(word)?;
+                let args = [bin, off, word, int(bits), int(0)];
+                self.call_runtime(f, "mana_rt_bin_write_int", &args)?;
+                off = advance(int(bits))?;
+                i = end;
                 continue;
             }
             let v = self.rooted_get(value_of(i))?;
-            match &spec.kind {
-                SegKind::Int { size } => {
-                    let nbytes = match size {
-                        SegSize::Bytes(n) => self.i64t.const_int(*n, false),
-                        _ => dyn_sizes[i].unwrap(),
-                    };
-                    let call = self
-                        .builder
-                        .build_call(
-                            self.rt_fn("mana_rt_bin_write_int", || {
-                                self.i64t.fn_type(
-                                    &[
-                                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                    ],
-                                    false,
-                                )
-                            }),
-                            &[
-                                self.ctx_val().into(),
-                                bin.into(),
-                                off.into(),
-                                v.into(),
-                                nbytes.into(),
-                                self.i64t.const_int(spec.little as u64, false).into(),
-                            ],
-                            "bwi",
-                        )
-                        .map_err(be)?;
-                    let r = call_result(call)?.into_int_value();
-                    self.check_exc(f, r)?;
-                    off = self
-                        .builder
-                        .build_int_add(off, nbytes, "boff")
-                        .map_err(be)?;
+            let little = int(specs[i].little as u64);
+            let bits = match (dyn_sizes[i], specs[i].kind.const_bits()) {
+                (Some(bits), _) => bits,
+                (None, Some(bits)) => int(bits),
+                (None, None) => return Err("internal: a segment without a size".into()),
+            };
+            match &specs[i].kind {
+                SegKind::Int { .. } => {
+                    let args = [bin, off, v, bits, little];
+                    self.call_runtime(f, "mana_rt_bin_write_int", &args)?;
                 }
                 SegKind::Bin { size } => {
-                    let (adv, len_arg) = match size {
-                        SegSize::All => (
-                            dyn_sizes[i].unwrap(),
-                            self.i64t.const_int(u64::MAX, false), // -1: the whole binary
-                        ),
-                        SegSize::Bits(_) => {
-                            return Err("TODO(bitstring): sub-byte binary segment".into())
-                        }
-                        SegSize::Bytes(n) => {
-                            let c = self.i64t.const_int(*n, false);
-                            (c, c)
-                        }
-                        SegSize::Dyn { .. } => {
-                            let d = dyn_sizes[i].unwrap();
-                            (d, d)
-                        }
+                    let len = match size {
+                        SegSize::All { .. } => int(WHOLE_BINARY),
+                        _ => bits,
                     };
-                    let call = self
-                        .builder
-                        .build_call(
-                            self.rt_fn("mana_rt_bin_write_bin", || {
-                                self.i64t.fn_type(
-                                    &[
-                                        BasicMetadataTypeEnum::PointerType(self.ptrt),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                    ],
-                                    false,
-                                )
-                            }),
-                            &[
-                                self.ctx_val().into(),
-                                bin.into(),
-                                off.into(),
-                                v.into(),
-                                len_arg.into(),
-                            ],
-                            "bwb",
-                        )
-                        .map_err(be)?;
-                    let r = call_result(call)?.into_int_value();
-                    self.check_exc(f, r)?;
-                    off = self.builder.build_int_add(off, adv, "boff").map_err(be)?;
+                    self.call_runtime(f, "mana_rt_bin_write_bin", &[bin, off, v, len])?;
                 }
-                SegKind::Utf8 => {
-                    let call = self
-                        .builder
-                        .build_call(
-                            self.rt_fn("mana_rt_bin_write_utf8", || {
-                                self.i64t.fn_type(
-                                    &[
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                        BasicMetadataTypeEnum::IntType(self.i64t),
-                                    ],
-                                    false,
-                                )
-                            }),
-                            &[bin.into(), off.into(), v.into()],
-                            "bwu",
-                        )
-                        .map_err(be)?;
-                    let w = call_result(call)?.into_int_value();
-                    off = self.builder.build_int_add(off, w, "boff").map_err(be)?;
+                SegKind::Float { .. } => {
+                    let args = [bin, off, v, bits, little];
+                    self.call_runtime(f, "mana_rt_bin_write_float", &args)?;
+                }
+                SegKind::Utf { width } => {
+                    let args = [bin, off, v, int(*width as u64), little];
+                    self.call_leaf("mana_rt_bin_write_utf", &args)?;
                 }
             }
+            off = advance(bits)?;
             i += 1;
+            for spec in &specs[start..i] {
+                phase = phase.after(&spec.kind);
+            }
         }
         Ok(bin)
     }
 
-    /// The construction-path form of seg_bytes for a size term that was
-    /// evaluated earlier. The size must be a byte-aligned small int that is
-    /// not negative. Otherwise the code raises badarg.
-    pub(crate) fn seg_bytes_from_value(
+    /// The low `bits` bits of the integer `v`, not tagged. Another term raises
+    /// `badarg`.
+    fn low_bits(
         &self,
         f: FunctionValue<'ctx>,
-        szv: IntValue<'ctx>,
-        size: &SegSize,
+        v: IntValue<'ctx>,
+        bits: u64,
     ) -> CgResult<IntValue<'ctx>> {
-        let SegSize::Dyn { unit, .. } = size else {
-            return Err("internal: seg_bytes_from_value on const size".into());
-        };
-        let tag = self.tag_of(szv)?;
-        let is_int = self
+        let mask = self.i64t.const_int((1 << bits) - 1, false);
+        let small = self.i64t.const_int(TAG_SMALL, false);
+        let is_small = self
             .builder
-            .build_int_compare(
-                IntPredicate::EQ,
-                tag,
-                self.i64t.const_int(TAG_SMALL, false),
-                "sz.int",
-            )
+            .build_int_compare(IntPredicate::EQ, self.tag_of(v)?, small, "lb.small")
             .map_err(be)?;
-        self.guard_badarg(f, is_int)?;
-        let raw = self
-            .builder
-            .build_right_shift(szv, self.i64t.const_int(3, false), true, "sz.raw")
-            .map_err(be)?;
-        let bits = self
-            .builder
-            .build_int_mul(raw, self.i64t.const_int(*unit as u64, false), "sz.bits")
-            .map_err(be)?;
-        let low = self
-            .builder
-            .build_and(bits, self.i64t.const_int(7, false), "sz.low")
-            .map_err(be)?;
-        let aligned = self
-            .builder
-            .build_int_compare(IntPredicate::EQ, low, self.i64t.const_zero(), "sz.al")
-            .map_err(be)?;
-        let nonneg = self
-            .builder
-            .build_int_compare(IntPredicate::SGE, bits, self.i64t.const_zero(), "sz.nn")
-            .map_err(be)?;
-        let ok = self
-            .builder
-            .build_and(aligned, nonneg, "sz.ok")
-            .map_err(be)?;
-        self.guard_badarg(f, ok)?;
+        let fast_bb = self.ctx.append_basic_block(f, "lb.fast");
+        let slow_bb = self.ctx.append_basic_block(f, "lb.slow");
+        let done = self.ctx.append_basic_block(f, "lb.done");
         self.builder
-            .build_right_shift(bits, self.i64t.const_int(3, false), false, "sz.bytes")
-            .map_err(be)
+            .build_conditional_branch(is_small, fast_bb, slow_bb)
+            .map_err(be)?;
+        self.builder.position_at_end(fast_bb);
+        let raw = self.untag_int(v)?;
+        let fast = self.builder.build_and(raw, mask, "lb").map_err(be)?;
+        self.builder.build_unconditional_branch(done).map_err(be)?;
+        self.builder.position_at_end(slow_bb);
+        let bits = self.i64t.const_int(bits, false);
+        let slow = self.call_runtime(f, "mana_rt_low_bits", &[v, bits])?;
+        let slow = self.untag_int(slow)?;
+        let slow_end = self.builder.get_insert_block().unwrap();
+        self.builder.build_unconditional_branch(done).map_err(be)?;
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(self.i64t, "lb.v").map_err(be)?;
+        phi.add_incoming(&[(&fast, fast_bb), (&slow, slow_end)]);
+        Ok(phi.as_basic_value().into_int_value())
     }
 
-    /// A small constant binary term, for example the newline of io:nl.
     pub(crate) fn compile_binary_const_term(
         &self,
         f: FunctionValue<'ctx>,

@@ -1,11 +1,3 @@
-//! The `erlang` module BIFs on data: numbers, type tests, binaries,
-//! lists, tuples, and maps. One method per family.
-//!
-//! Each method matches `(name, argv.len())` and returns `Ok(None)` for a
-//! pair it does not own. `compile_bif` calls the methods in a chain. A pair
-//! must appear in exactly one family. The process, timer, and system
-//! families live in `bif_erlang_proc.rs`.
-
 use crate::*;
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
@@ -17,22 +9,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<Option<IntValue<'ctx>>> {
         let v: CgResult<IntValue<'ctx>> = match (name, argv.len()) {
             ("+", 2) | ("-", 2) | ("*", 2) | ("div", 2) | ("rem", 2) => {
-                // The inline path handles two small integers. It does not
-                // allocate and does not raise. All other operands take the
-                // runtime slow path. Floats box without a GC (see
-                // box_float), so this call is NOT a may-gc site.
                 let opcode = match name {
                     "+" => AR_ADD,
                     "-" => AR_SUB,
                     "*" => AR_MUL,
-                    "div" => AR_IDIV, // the slow path raises badarith
+                    "div" => AR_IDIV,
                     _ => AR_REM,
                 };
                 self.arith_fastslow(f, name, opcode, argv[0], Some(argv[1]))
             }
             ("-", 1) => self.arith_fastslow(f, "neg", AR_NEG, argv[0], None),
             ("+", 1) => {
-                // +X returns a number unchanged. Any other term raises badarith.
                 let both = self.small_test(argv[0], None)?;
                 let slow = self.ctx.append_basic_block(f, "pos.slow");
                 let merge = self.ctx.append_basic_block(f, "pos.merge");
@@ -41,9 +28,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .build_conditional_branch(both, merge, slow)
                     .map_err(be)?;
                 self.builder.position_at_end(slow);
-                // The operand is a float or junk. The runtime computes 0 + X.
-                // This returns the float unchanged or raises badarith.
-                let zero = self.i64t.const_int(1, false); // small 0
+                let zero = self.i64t.const_int(1, false);
                 let call = self
                     .builder
                     .build_call(
@@ -74,9 +59,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             | ("/=", 2)
             | ("=:=", 2)
             | ("=/=", 2) => {
-                // The fast path compares two small integers. The tag layout
-                // keeps the integer order. The slow path uses the full
-                // Erlang term order in the runtime.
                 let pred = match name {
                     "<" => IntPredicate::SLT,
                     "=<" => IntPredicate::SLE,
@@ -86,16 +68,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     _ => IntPredicate::NE,
                 };
                 let (a, b) = (argv[0], argv[1]);
-                let one = self.i64t.const_int(1, false);
+                let small = self.i64t.const_int(TAG_SMALL, false);
                 let ta = self.tag_of(a)?;
                 let tb = self.tag_of(b)?;
                 let sa = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, ta, one, "sa")
+                    .build_int_compare(IntPredicate::EQ, ta, small, "sa")
                     .map_err(be)?;
                 let sb = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, tb, one, "sb")
+                    .build_int_compare(IntPredicate::EQ, tb, small, "sb")
                     .map_err(be)?;
                 let both = self.builder.build_and(sa, sb, "both.small").map_err(be)?;
                 let fast = self.ctx.append_basic_block(f, "cmp.fast");
@@ -110,12 +92,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .builder
                     .build_int_compare(pred, a, b, "cmp.i")
                     .map_err(be)?;
-                let vf = self.bool_term(cf)?;
                 let fast_end = self.builder.get_insert_block().unwrap();
                 self.builder.build_unconditional_branch(merge).map_err(be)?;
 
                 self.builder.position_at_end(slow);
-                let vs = match name {
+                let cs = match name {
                     "=:=" | "=/=" => {
                         let call = self
                             .builder
@@ -127,16 +108,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             .map_err(be)?;
                         let r = call_result(call)?.into_int_value();
                         let want = if name == "=:=" { 1 } else { 0 };
-                        let c = self
-                            .builder
-                            .build_int_compare(
-                                IntPredicate::EQ,
-                                r,
-                                self.i64t.const_int(want, false),
-                                "eqx.c",
-                            )
-                            .map_err(be)?;
-                        self.bool_term(c)?
+                        self.builder.build_int_compare(
+                            IntPredicate::EQ,
+                            r,
+                            self.i64t.const_int(want, false),
+                            "eqx.c",
+                        )
                     }
                     _ => {
                         let call = self
@@ -148,20 +125,21 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                             )
                             .map_err(be)?;
                         let r = call_result(call)?.into_int_value();
-                        let c = self
-                            .builder
+                        self.builder
                             .build_int_compare(pred, r, self.i64t.const_zero(), "ord.c")
-                            .map_err(be)?;
-                        self.bool_term(c)?
                     }
-                };
+                }
+                .map_err(be)?;
                 let slow_end = self.builder.get_insert_block().unwrap();
                 self.builder.build_unconditional_branch(merge).map_err(be)?;
 
                 self.builder.position_at_end(merge);
-                let phi = self.builder.build_phi(self.i64t, "cmp.v").map_err(be)?;
-                phi.add_incoming(&[(&vf, fast_end), (&vs, slow_end)]);
-                Ok(phi.as_basic_value().into_int_value())
+                let phi = self
+                    .builder
+                    .build_phi(self.ctx.bool_type(), "cmp.c")
+                    .map_err(be)?;
+                phi.add_incoming(&[(&cf, fast_end), (&cs, slow_end)]);
+                self.bool_term(phi.as_basic_value().into_int_value())
             }
             ("/", 2) => {
                 let call = self
@@ -190,8 +168,6 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             ("bnot", 1) => self.arith_fastslow(f, "bnot", AR_BNOT, argv[0], None),
             ("bsl", 2) | ("bsr", 2) => {
-                // Shifts have no inline fast path. The runtime holds the
-                // shift rules: negative amounts and the 61-bit overflow abort.
                 let opcode = if name == "bsl" { AR_BSL } else { AR_BSR };
                 let call = self
                     .builder
@@ -278,10 +254,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("binary_to_float", 1) | ("list_to_float", 1) => {
+                let helper = if name == "binary_to_float" {
+                    "mana_rt_binary_to_float"
+                } else {
+                    "mana_rt_list_to_float"
+                };
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_parse_float"),
+                        self.rt_pt_i64(helper),
                         &[self.ctx_val().into(), argv[0].into()],
                         "pf",
                     )
@@ -320,6 +301,45 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
         v.map(Some)
     }
 
+    /// Returns whether `v` is `true`, and whether it is a boolean. LLVM does not
+    /// fold a comparison of two atoms, so the result of `bool_term` is matched
+    /// here.
+    pub(crate) fn bool_operand(
+        &self,
+        v: IntValue<'ctx>,
+    ) -> CgResult<(IntValue<'ctx>, IntValue<'ctx>)> {
+        let (t, fa) = (self.atom_term("true")?, self.atom_term("false")?);
+        let bool = self.ctx.bool_type();
+        if v == t || v == fa {
+            return Ok((
+                bool.const_int((v == t) as u64, false),
+                bool.const_all_ones(),
+            ));
+        }
+        if let Some(i) = v.as_instruction_value() {
+            let operand = |n| i.get_operand(n).and_then(|o| o.value());
+            if i.get_opcode() == InstructionOpcode::Select
+                && operand(1) == Some(t.into())
+                && operand(2) == Some(fa.into())
+            {
+                if let Some(cond) = operand(0) {
+                    return Ok((cond.into_int_value(), bool.const_all_ones()));
+                }
+            }
+        }
+        let is = |atom, name| {
+            self.builder
+                .build_int_compare(IntPredicate::EQ, v, atom, name)
+                .map_err(be)
+        };
+        let is_true = is(t, "is.true")?;
+        let ok = self
+            .builder
+            .build_or(is_true, is(fa, "is.false")?, "isbool")
+            .map_err(be)?;
+        Ok((is_true, ok))
+    }
+
     pub(crate) fn bif_type_tests(
         &self,
         f: FunctionValue<'ctx>,
@@ -328,46 +348,34 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     ) -> CgResult<Option<IntValue<'ctx>>> {
         let v: CgResult<IntValue<'ctx>> = match (name, argv.len()) {
             ("and", 2) | ("or", 2) | ("xor", 2) => {
-                let t = self.atom_term("true")?;
-                let a = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[0], t, "a")
-                    .map_err(be)?;
-                let b = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[1], t, "b")
-                    .map_err(be)?;
+                let (a, a_ok) = self.bool_operand(argv[0])?;
+                let (b, b_ok) = self.bool_operand(argv[1])?;
+                let ok = self.builder.build_and(a_ok, b_ok, "bools").map_err(be)?;
+                self.guard_badarg(f, ok)?;
                 let r = match name {
                     "and" => self.builder.build_and(a, b, "and"),
                     "or" => self.builder.build_or(a, b, "or"),
                     _ => self.builder.build_xor(a, b, "xor"),
                 }
                 .map_err(be)?;
-                let fa = self.atom_term("false")?;
-                Ok(self
-                    .builder
-                    .build_select(r, t, fa, "bool")
-                    .map_err(be)?
-                    .into_int_value())
+                self.bool_term(r)
             }
             ("not", 1) => {
-                let t = self.atom_term("true")?;
-                let fa = self.atom_term("false")?;
-                let a = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[0], t, "a")
-                    .map_err(be)?;
-                Ok(self
-                    .builder
-                    .build_select(a, fa, t, "not")
-                    .map_err(be)?
-                    .into_int_value())
+                let (a, ok) = self.bool_operand(argv[0])?;
+                self.guard_badarg(f, ok)?;
+                let r = self.builder.build_not(a, "not").map_err(be)?;
+                self.bool_term(r)
             }
             ("is_integer", 1) => {
                 let tag = self.tag_of(argv[0])?;
                 let small = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, tag, self.i64t.const_int(1, false), "ii.s")
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        tag,
+                        self.i64t.const_int(TAG_SMALL, false),
+                        "ii.s",
+                    )
                     .map_err(be)?;
                 let isbig = self.kind_test(f, argv[0], |s, header| {
                     let k = s
@@ -378,7 +386,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .build_int_compare(
                             IntPredicate::EQ,
                             k,
-                            s.i64t.const_int(3, false), // KIND_BIGNUM
+                            s.i64t.const_int(KIND_BIGNUM, false),
                             "k.big",
                         )
                         .map_err(be)
@@ -388,14 +396,14 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             ("is_atom", 1) | ("is_pid", 1) | ("is_reference", 1) => {
                 let want: u64 = match name {
-                    "is_atom" => 2,
-                    "is_pid" => 0b0110,
-                    _ => 0b1110,
+                    "is_atom" => TAG_ATOM,
+                    "is_pid" => PID_TAG4,
+                    _ => REF_TAG4,
                 };
                 let mask: u64 = if name == "is_pid" || name == "is_reference" {
                     0xF
                 } else {
-                    7
+                    TAG_MASK
                 };
                 let m = self
                     .builder
@@ -419,7 +427,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .build_int_compare(
                         IntPredicate::EQ,
                         tag,
-                        self.i64t.const_int(0b100, false),
+                        self.i64t.const_int(TAG_CONS, false),
                         "il.c",
                     )
                     .map_err(be)?;
@@ -431,17 +439,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bool_term(c)
             }
             ("is_boolean", 1) => {
-                let t = self.atom_term("true")?;
-                let fa = self.atom_term("false")?;
-                let a = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[0], t, "ib.t")
-                    .map_err(be)?;
-                let b = self
-                    .builder
-                    .build_int_compare(IntPredicate::EQ, argv[0], fa, "ib.f")
-                    .map_err(be)?;
-                let c = self.builder.build_or(a, b, "ib").map_err(be)?;
+                let (_, c) = self.bool_operand(argv[0])?;
                 self.bool_term(c)
             }
             ("is_tuple", 1) | ("is_float", 1) | ("is_function", 1) => {
@@ -467,7 +465,33 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bool_term(c)
             }
             ("is_function", 2) => {
+                // Every fun has an arity below 256. The runtime tests the rest.
                 let arity = argv[1];
+                let small = self.small_test(arity, None)?;
+                let limit = self.i64t.const_int(255, false);
+                let in_range = self
+                    .builder
+                    .build_int_compare(IntPredicate::ULE, self.untag_int(arity)?, limit, "ar.rng")
+                    .map_err(be)?;
+                let usual = self
+                    .builder
+                    .build_and(small, in_range, "ar.ok")
+                    .map_err(be)?;
+                let test_bb = self.ctx.append_basic_block(f, "isf2.test");
+                let odd_bb = self.ctx.append_basic_block(f, "isf2.odd");
+                let done_bb = self.ctx.append_basic_block(f, "isf2.done");
+                self.builder
+                    .build_conditional_branch(usual, test_bb, odd_bb)
+                    .map_err(be)?;
+
+                self.builder.position_at_end(odd_bb);
+                let odd = self.call_runtime(f, "mana_rt_unused_arity", &[arity])?;
+                let odd_end = self.builder.get_insert_block().unwrap();
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .map_err(be)?;
+
+                self.builder.position_at_end(test_bb);
                 let c = self.kind_test(f, argv[0], |s, header| {
                     let ka = s
                         .builder
@@ -489,13 +513,27 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .build_int_compare(IntPredicate::EQ, ka, want, "isf2")
                         .map_err(be)
                 })?;
-                self.bool_term(c)
+                let tested = self.bool_term(c)?;
+                let test_end = self.builder.get_insert_block().unwrap();
+                self.builder
+                    .build_unconditional_branch(done_bb)
+                    .map_err(be)?;
+
+                self.builder.position_at_end(done_bb);
+                let phi = self.builder.build_phi(self.i64t, "isf2.v").map_err(be)?;
+                phi.add_incoming(&[(&tested, test_end), (&odd, odd_end)]);
+                Ok(phi.as_basic_value().into_int_value())
             }
             ("is_number", 1) => {
                 let tag = self.tag_of(argv[0])?;
                 let small = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, tag, self.i64t.const_int(1, false), "n.s")
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        tag,
+                        self.i64t.const_int(TAG_SMALL, false),
+                        "n.s",
+                    )
                     .map_err(be)?;
                 let isf = self.kind_test(f, argv[0], |s, header| {
                     let k = s
@@ -516,7 +554,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .build_int_compare(
                             IntPredicate::EQ,
                             k,
-                            s.i64t.const_int(3, false), // KIND_BIGNUM
+                            s.i64t.const_int(KIND_BIGNUM, false),
                             "k.b",
                         )
                         .map_err(be)?;
@@ -526,20 +564,22 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bool_term(c)
             }
             ("is_binary", 1) | ("is_bitstring", 1) => {
-                // All binaries are byte-aligned. So is_binary and
-                // is_bitstring give the same answer.
                 let c = self.kind_test(f, argv[0], |s, header| {
                     let k = s
                         .builder
                         .build_and(header, s.i64t.const_int(0xff, false), "k")
                         .map_err(be)?;
-                    // The test accepts kind 5 (binary) and kind 13 (sub-binary view).
                     let k2 = s
                         .builder
-                        .build_or(k, s.i64t.const_int(8, false), "k2")
+                        .build_or(k, s.i64t.const_int(SUBBIN_BIT, false), "k2")
                         .map_err(be)?;
                     s.builder
-                        .build_int_compare(IntPredicate::EQ, k2, s.i64t.const_int(13, false), "k.b")
+                        .build_int_compare(
+                            IntPredicate::EQ,
+                            k2,
+                            s.i64t.const_int(KIND_SUBBIN, false),
+                            "k.b",
+                        )
                         .map_err(be)
                 })?;
                 self.bool_term(c)
@@ -729,7 +769,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let base = if argv.len() == 2 {
                     argv[1]
                 } else {
-                    self.i64t.const_int((10 << 3) | 1, false)
+                    self.i64t.const_int((10 << 3) | TAG_SMALL, false)
                 };
                 let call = self
                     .builder
@@ -754,7 +794,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let base = if argv.len() == 2 {
                     argv[1]
                 } else {
-                    self.i64t.const_int((10 << 3) | 1, false)
+                    self.i64t.const_int((10 << 3) | TAG_SMALL, false)
                 };
                 let call = self
                     .builder
@@ -767,11 +807,11 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
-            ("pid_to_list", 1) => {
+            ("pid_to_list" | "ref_to_list" | "fun_to_list" | "port_to_list", 1) => {
                 let call = self
                     .builder
                     .build_call(
-                        self.rt_pt_i64("mana_rt_pid_to_list"),
+                        self.rt_pt_i64(&format!("mana_rt_{name}")),
                         &[self.ctx_val().into(), argv[0].into()],
                         "p2l",
                     )
@@ -838,8 +878,38 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 let v = call_result(call)?.into_int_value();
                 self.check_exc(f, v)
             }
+            ("binary_to_list", 3) => {
+                let i64p = BasicMetadataTypeEnum::IntType(self.i64t);
+                let callee = self.rt_fn("mana_rt_binary_to_list3", || {
+                    self.i64t.fn_type(
+                        &[
+                            BasicMetadataTypeEnum::PointerType(self.ptrt),
+                            i64p,
+                            i64p,
+                            i64p,
+                        ],
+                        false,
+                    )
+                });
+                let call = self
+                    .builder
+                    .build_call(
+                        callee,
+                        &[
+                            self.ctx_val().into(),
+                            argv[0].into(),
+                            argv[1].into(),
+                            argv[2].into(),
+                        ],
+                        "b2l3",
+                    )
+                    .map_err(be)?;
+                let v = call_result(call)?.into_int_value();
+                self.check_exc(f, v)
+            }
             ("binary_to_list", 1)
             | ("list_to_binary", 1)
+            | ("list_to_bitstring", 1)
             | ("iolist_to_binary", 1)
             | ("atom_to_binary", 1)
             | ("atom_to_binary", 2)
@@ -847,16 +917,47 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             | ("binary_to_atom", 2)
             | ("binary_to_existing_atom", 1)
             | ("binary_to_existing_atom", 2) => {
-                // The code ignores the encoding argument (latin1 or utf8).
-                // Atom names are always utf8.
-                if name == "binary_to_atom" || name == "binary_to_existing_atom" {
+                if name == "atom_to_binary" {
+                    let encoding = match argv.get(1) {
+                        Some(&e) => e,
+                        None => self.atom_term("utf8")?,
+                    };
                     let call = self
                         .builder
                         .build_call(
-                            self.rt_ptt_i64("mana_rt_binary_to_atom"),
+                            self.rt_ptt_i64("mana_rt_atom_to_binary"),
+                            &[self.ctx_val().into(), argv[0].into(), encoding.into()],
+                            "a2b",
+                        )
+                        .map_err(be)?;
+                    let v = call_result(call)?.into_int_value();
+                    return self.check_exc(f, v).map(Some);
+                }
+                if name == "binary_to_atom" || name == "binary_to_existing_atom" {
+                    let encoding = match argv.get(1) {
+                        Some(&e) => e,
+                        None => self.atom_term("utf8")?,
+                    };
+                    let i64p = BasicMetadataTypeEnum::IntType(self.i64t);
+                    let callee = self.rt_fn("mana_rt_binary_to_atom", || {
+                        self.i64t.fn_type(
+                            &[
+                                BasicMetadataTypeEnum::PointerType(self.ptrt),
+                                i64p,
+                                i64p,
+                                i64p,
+                            ],
+                            false,
+                        )
+                    });
+                    let call = self
+                        .builder
+                        .build_call(
+                            callee,
                             &[
                                 self.ctx_val().into(),
                                 argv[0].into(),
+                                encoding.into(),
                                 self.i64t
                                     .const_int((name == "binary_to_existing_atom") as u64, false)
                                     .into(),
@@ -869,9 +970,8 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 }
                 let helper = match name {
                     "binary_to_list" => "mana_rt_binary_to_list",
-                    "list_to_binary" => "mana_rt_list_to_binary",
-                    "iolist_to_binary" => "mana_rt_iolist_to_binary",
-                    _ => "mana_rt_atom_to_binary",
+                    "list_to_binary" | "list_to_bitstring" => "mana_rt_list_to_binary",
+                    _ => "mana_rt_iolist_to_binary",
                 };
                 let call = self
                     .builder
@@ -922,13 +1022,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.check_exc(f, v)
             }
             ("element", 2) => {
-                // element(I, Tuple) counts from 1. A bad index, a bad index
-                // type, or a non-tuple raises badarg.
                 let (i, t) = (argv[0], argv[1]);
                 let ti = self.tag_of(i)?;
                 let i_ok = self
                     .builder
-                    .build_int_compare(IntPredicate::EQ, ti, self.i64t.const_int(1, false), "el.i")
+                    .build_int_compare(
+                        IntPredicate::EQ,
+                        ti,
+                        self.i64t.const_int(TAG_SMALL, false),
+                        "el.i",
+                    )
                     .map_err(be)?;
                 let is_tup = self.kind_test(f, t, |s, header| {
                     let k = s
@@ -1019,7 +1122,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     .build_int_compare(
                         IntPredicate::EQ,
                         tag,
-                        self.i64t.const_int(0b100, false),
+                        self.i64t.const_int(TAG_CONS, false),
                         "ht.c",
                     )
                     .map_err(be)?;

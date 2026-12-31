@@ -1,13 +1,5 @@
-//! Number terms: bignums (`KIND_BIGNUM`), boxed floats, and the arithmetic
-//! slow path. The limb math lives in `mod bigint`. Every constructor in this
-//! module allocates in the nursery or in the shared old space. No function
-//! in this module is a GC point.
-
 use super::*;
 
-// Bignums
-
-/// Returns (negative, limbs) of a bignum term.
 pub(crate) fn bignum_parts(t: u64) -> Option<(bool, &'static [u64])> {
     if t & TAG_MASK != TAG_BOXED || t == 0 {
         return None;
@@ -22,12 +14,10 @@ pub(crate) fn bignum_parts(t: u64) -> Option<(bool, &'static [u64])> {
     }))
 }
 
-/// Returns true if the term is an integer (small or bignum).
 pub(crate) fn is_int_term(t: u64) -> bool {
     t & TAG_MASK == TAG_SMALL || bignum_parts(t).is_some()
 }
 
-/// Returns (negative, magnitude) of any integer term.
 pub(crate) fn int_mag(t: u64) -> Option<(bool, Vec<u64>)> {
     if t & TAG_MASK == TAG_SMALL {
         let v = t as i64 >> 3;
@@ -40,16 +30,13 @@ pub(crate) fn int_mag(t: u64) -> Option<(bool, Vec<u64>)> {
     bignum_parts(t).map(|(neg, l)| (neg, l.to_vec()))
 }
 
-/// The single integer constructor. The result is a small when the value fits
-/// the small range -2^60 ..= 2^60-1. Otherwise the result is a bignum in the
-/// shared old space. This function is never a GC point.
 pub(crate) fn make_int_mag(ctx: &mut ProcCtx, negative: bool, mag: &[u64]) -> u64 {
     if mag.is_empty() {
-        return TAG_SMALL; // the small integer zero
+        return TAG_SMALL;
     }
     if mag.len() == 1 {
         let v = mag[0];
-        if (!negative && v <= (1u64 << 60) - 1) || (negative && v <= 1u64 << 60) {
+        if (!negative && v < (1u64 << 60)) || (negative && v <= 1u64 << 60) {
             let sv = if negative { -(v as i64) } else { v as i64 };
             return ((sv << 3) as u64) | TAG_SMALL;
         }
@@ -64,7 +51,6 @@ pub(crate) fn make_int_mag(ctx: &mut ProcCtx, negative: bool, mag: &[u64]) -> u6
     p as u64
 }
 
-/// Builds an eternal bignum for literals. No `ctx` is available at that point.
 pub(crate) fn make_int_mag_eternal(negative: bool, mag: &[u64]) -> u64 {
     debug_assert!(!mag.is_empty());
     let p = alloc_space(1 + mag.len());
@@ -77,8 +63,6 @@ pub(crate) fn make_int_mag_eternal(negative: bool, mag: &[u64]) -> u64 {
     p as u64
 }
 
-/// Returns the interned eternal term of a big literal. The key is the decimal
-/// text of the literal.
 #[no_mangle]
 pub extern "C" fn mana_rt_big_literal(ptr: *const u8, len: u64) -> u64 {
     static TABLE: std::sync::Mutex<Option<std::collections::HashMap<&'static [u8], u64>>> =
@@ -100,7 +84,6 @@ pub extern "C" fn mana_rt_big_literal(ptr: *const u8, len: u64) -> u64 {
     t
 }
 
-/// Exact comparison of two integer terms (small or bignum).
 pub(crate) fn int_cmp_exact(a: u64, b: u64) -> i64 {
     if a & TAG_MASK == TAG_SMALL && b & TAG_MASK == TAG_SMALL {
         let (x, y) = (a as i64 >> 3, b as i64 >> 3);
@@ -108,7 +91,6 @@ pub(crate) fn int_cmp_exact(a: u64, b: u64) -> i64 {
     }
     let (na, ma) = int_mag(a).expect("int_cmp_exact: not an integer");
     let (nb, mb) = int_mag(b).expect("int_cmp_exact: not an integer");
-    // A normalized zero has an empty magnitude and negative=false.
     if na != nb {
         return if na { -1 } else { 1 };
     }
@@ -124,20 +106,12 @@ pub(crate) fn int_cmp_exact(a: u64, b: u64) -> i64 {
     }
 }
 
-// Floats and arithmetic
-
 pub(crate) fn raise_badarith(ctx: &mut ProcCtx) -> u64 {
     ctx.exc_class = atom_error();
     ctx.exc_reason = known().badarith;
     EXC_SENTINEL
 }
 
-/// Boxes an f64 and never starts a collection. The float goes in the nursery
-/// if there is room. Otherwise it goes in the shared old space. The old space
-/// does not move. Majors run only at safepoints, and a BIF call is not a
-/// safepoint. This keeps arithmetic out of the may-GC effect set, so integer
-/// loops stay frameless. Cost: a float born while the nursery is full lives
-/// until the next major.
 pub(crate) fn box_float(ctx: &mut ProcCtx, f: f64) -> u64 {
     let p = unsafe {
         if ctx.heap_top.add(2) <= ctx.heap_end {
@@ -157,9 +131,16 @@ pub(crate) fn box_float(ctx: &mut ProcCtx, f: f64) -> u64 {
     p as u64
 }
 
-/// Float literal pattern test. Returns 1 if `t` is a float with exactly the
-/// bits `bits`. This function does not allocate, so it is safe inside match
-/// contexts.
+/// The float result of an arithmetic operation. No term holds an infinity or a
+/// NaN, so an overflow raises.
+pub(crate) fn float_result(ctx: &mut ProcCtx, f: f64) -> u64 {
+    if f.is_finite() {
+        box_float(ctx, f)
+    } else {
+        raise_badarith(ctx)
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_float_pat(t: u64, bits: u64) -> u64 {
     if t & TAG_MASK != TAG_BOXED || t == 0 {
@@ -169,9 +150,6 @@ pub extern "C" fn mana_rt_float_pat(t: u64, bits: u64) -> u64 {
     unsafe { (*p & 0xff == KIND_FLOAT && *p.add(1) == bits) as u64 }
 }
 
-/// Numeric coercion for arithmetic. `None` means the term is not a number,
-/// and the caller raises badarith. A bignum coerces to its f64 for
-/// float-mixed operations. That f64 can be rounded.
 pub(crate) fn num_of(t: u64) -> Option<(f64, bool)> {
     if t & TAG_MASK == TAG_SMALL {
         return Some(((t as i64 >> 3) as f64, true));
@@ -194,9 +172,6 @@ pub(crate) fn abort_bignum(what: &str) -> ! {
     std::process::exit(1);
 }
 
-// Arithmetic opcodes for mana_rt_arith.
-
-/// Signed magnitude addition: (na, ma) + (nb, mb).
 pub(crate) fn int_signed_add(na: bool, ma: &[u64], nb: bool, mb: &[u64]) -> (bool, Vec<u64>) {
     if na == nb {
         return (na, bigint::mag_add(ma, mb));
@@ -208,16 +183,15 @@ pub(crate) fn int_signed_add(na: bool, ma: &[u64], nb: bool, mb: &[u64]) -> (boo
     }
 }
 
-/// Integer arithmetic on small or bignum operands, with promotion and
-/// demotion. Results allocate in the shared old space. This function is never
-/// a GC point.
+/// The length in 64-bit words of the largest integer that BEAM shifts to.
+const MAX_LIMBS: u64 = 65535;
+
 pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
     let (na, ma) = int_mag(a).unwrap();
     match op {
         AR_NEG => return make_int_mag(ctx, !na && !ma.is_empty(), &ma),
         AR_ABS => return make_int_mag(ctx, false, &ma),
         AR_BNOT => {
-            // bnot(x) = -x - 1.
             return if na {
                 make_int_mag(ctx, false, &bigint::mag_sub(&ma, &[1]))
             } else {
@@ -244,7 +218,6 @@ pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
             if mb.is_empty() {
                 return raise_badarith(ctx);
             }
-            // The division truncates. In Erlang, rem takes the sign of the dividend.
             let (q, r) = bigint::mag_divrem(&ma, &mb);
             if op == AR_IDIV {
                 make_int_mag(ctx, (na != nb) && !q.is_empty(), &q)
@@ -252,16 +225,9 @@ pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
                 make_int_mag(ctx, na && !r.is_empty(), &r)
             }
         }
-        AR_FDIV => {
-            let (x, y) = (num_val(a), num_val(b));
-            if y == 0.0 {
-                return raise_badarith(ctx);
-            }
-            box_float(ctx, x / y)
-        }
+        AR_FDIV => float_result(ctx, num_val(a) / num_val(b)),
         AR_BAND | AR_BOR | AR_BXOR => {
             if a & TAG_MASK == TAG_SMALL && b & TAG_MASK == TAG_SMALL {
-                // Exact for all smalls. The results never leave the small range.
                 let (x, y) = (a as i64 >> 3, b as i64 >> 3);
                 let r = match op {
                     AR_BAND => x & y,
@@ -271,8 +237,6 @@ pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
                 return ((r << 3) as u64) | TAG_SMALL;
             }
             if na || nb {
-                // A negative bignum needs infinite two's-complement bit
-                // operations. No current path needs this corner.
                 abort_bignum("bit op on a negative bignum (TODO(bignum-bitops))");
             }
             let n = std::cmp::max(ma.len(), mb.len());
@@ -288,21 +252,27 @@ pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
             make_int_mag(ctx, false, &bigint::normalize(out))
         }
         AR_BSL | AR_BSR => {
-            // The shift count must be a small. A bignum-sized shift is an
-            // absurd allocation. BEAM raises system_limit far earlier.
-            if b & TAG_MASK != TAG_SMALL {
-                return raise_badarith(ctx);
-            }
-            let y = b as i64 >> 3;
-            // In Erlang, a negative count reverses the direction.
-            let n = if op == AR_BSR { -y } else { y };
-            if n >= 0 {
-                let m = bigint::mag_shl(&ma, n as u64);
-                make_int_mag(ctx, na && !m.is_empty(), &m)
+            // A larger shift gives 0, -1 or system_limit, as this one does.
+            let bits = match mb.as_slice() {
+                [] => 0,
+                [n] => *n,
+                _ => u64::MAX,
+            };
+            if (op == AR_BSL) != nb {
+                if ma.is_empty() {
+                    return TAG_SMALL;
+                }
+                if bits / 64 + ma.len() as u64 > MAX_LIMBS {
+                    return raise_atom(ctx, b"system_limit");
+                }
+                let m = bigint::mag_shl(&ma, bits);
+                if m.len() as u64 > MAX_LIMBS {
+                    return raise_atom(ctx, b"system_limit");
+                }
+                make_int_mag(ctx, na, &m)
             } else {
-                let k = (-n) as u64;
+                let k = bits;
                 if na {
-                    // Floor semantics: x >> k = -((|x| - 1) >> k) - 1.
                     let m = bigint::mag_shr(&bigint::mag_sub(&ma, &[1]), k);
                     make_int_mag(ctx, true, &bigint::mag_add(&m, &[1]))
                 } else {
@@ -315,11 +285,6 @@ pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
     }
 }
 
-/// Arithmetic slow path. It handles every case that is not the inline
-/// both-small-int fast case. This includes small overflow, which promotes to
-/// a bignum here. Mixed and float operations produce boxed floats. A
-/// non-number raises badarith. An integer-only operation on a float raises
-/// badarith. This matches BEAM.
 #[no_mangle]
 pub extern "C" fn mana_rt_arith(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -327,12 +292,15 @@ pub extern "C" fn mana_rt_arith(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u
     if is_int_term(a) && (unary || is_int_term(b)) {
         return int_arith(ctx, op, a, b);
     }
-    // Bit operations are integer-only. There is no float coercion.
     if let AR_BAND | AR_BOR | AR_BXOR | AR_BSL | AR_BSR | AR_BNOT = op {
         return raise_badarith(ctx);
     }
     let Some((x, _)) = num_of(a) else {
-        return raise_badarith(ctx);
+        return if op == AR_ABS {
+            raise_badarg(ctx)
+        } else {
+            raise_badarith(ctx)
+        };
     };
     match op {
         AR_NEG => return box_float(ctx, -x),
@@ -343,71 +311,76 @@ pub extern "C" fn mana_rt_arith(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u
         return raise_badarith(ctx);
     };
     match op {
-        AR_ADD => box_float(ctx, x + y),
-        AR_SUB => box_float(ctx, x - y),
-        AR_MUL => box_float(ctx, x * y),
-        AR_FDIV => {
-            if y == 0.0 {
-                return raise_badarith(ctx);
-            }
-            box_float(ctx, x / y)
-        }
-        // div and rem are integer-only. At least one operand is a float here.
-        AR_IDIV | AR_REM => raise_badarith(ctx),
+        AR_ADD => float_result(ctx, x + y),
+        AR_SUB => float_result(ctx, x - y),
+        AR_MUL => float_result(ctx, x * y),
+        AR_FDIV => float_result(ctx, x / y),
         _ => raise_badarith(ctx),
     }
 }
 
-/// The math module. All operations work on f64. A domain error raises
-/// badarith, like BEAM.
+// The C library, as on BEAM. The standard library has other algorithms for the
+// first three, and does not have the last two.
+extern "C" {
+    fn asinh(x: f64) -> f64;
+    fn acosh(x: f64) -> f64;
+    fn atanh(x: f64) -> f64;
+    fn erf(x: f64) -> f64;
+    fn erfc(x: f64) -> f64;
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_math(ctx: *mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
-    let Some((x, _)) = num_of(a) else {
-        return raise_badarith(ctx);
+    // The compiler pads a missing operand with an integer.
+    let (Some((x, _)), Some((y, _))) = (num_of(a), num_of(b)) else {
+        return raise_badarg(ctx);
     };
-    let y = match num_of(b) {
-        Some((y, _)) => y,
-        None => 0.0, // Unary operations pass a dummy small 0.
-    };
-    let r = match op {
-        0 => x.sqrt(),
-        1 => x.powf(y),
-        2 => x.ln(),
-        3 => x.log2(),
-        4 => x.log10(),
-        5 => x.exp(),
-        6 => x.sin(),
-        7 => x.cos(),
-        8 => x.tan(),
-        9 => x.asin(),
-        10 => x.acos(),
-        11 => x.atan(),
-        12 => x.atan2(y),
-        13 => x % y,                // fmod
-        14 => std::f64::consts::PI, // pi/0
-        15 => x.floor(),
-        16 => x.ceil(),
-        _ => return raise_badarith(ctx),
-    };
-    if r.is_nan() || r.is_infinite() {
+    if !x.is_finite() || !y.is_finite() {
         return raise_badarith(ctx);
     }
-    box_float(ctx, r)
+    let r = match op {
+        M_SQRT => x.sqrt(),
+        M_POW => x.powf(y),
+        M_LOG => x.ln(),
+        M_LOG2 => x.log2(),
+        M_LOG10 => x.log10(),
+        M_EXP => x.exp(),
+        M_SIN => x.sin(),
+        M_COS => x.cos(),
+        M_TAN => x.tan(),
+        M_ASIN => x.asin(),
+        M_ACOS => x.acos(),
+        M_ATAN => x.atan(),
+        M_ATAN2 => x.atan2(y),
+        M_FMOD => x % y,
+        M_PI => std::f64::consts::PI,
+        M_TAU => std::f64::consts::TAU,
+        M_FLOOR => x.floor(),
+        M_CEIL => x.ceil(),
+        M_SINH => x.sinh(),
+        M_COSH => x.cosh(),
+        M_TANH => x.tanh(),
+        M_ASINH => unsafe { asinh(x) },
+        M_ACOSH => unsafe { acosh(x) },
+        M_ATANH => unsafe { atanh(x) },
+        M_ERF => unsafe { erf(x) },
+        M_ERFC => unsafe { erfc(x) },
+        _ => return raise_badarith(ctx),
+    };
+    float_result(ctx, r)
 }
 
-/// erlang:float/1.
 #[no_mangle]
 pub extern "C" fn mana_rt_to_float(ctx: *mut ProcCtx, t: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     match num_of(t) {
-        Some((x, true)) => box_float(ctx, x),
+        Some((x, true)) if x.is_finite() => box_float(ctx, x),
         Some((_, false)) => t,
-        None => raise_badarg(ctx),
+        _ => raise_badarg(ctx),
     }
 }
 
-/// trunc, round, floor, and ceil to an integer. `mode` is 0..3 in that order.
 #[no_mangle]
 pub extern "C" fn mana_rt_f2i(ctx: *mut ProcCtx, mode: u64, t: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
@@ -418,9 +391,9 @@ pub extern "C" fn mana_rt_f2i(ctx: *mut ProcCtx, mode: u64, t: u64) -> u64 {
         return t;
     }
     let r = match mode {
-        0 => x.trunc(),
-        1 => x.round(),
-        2 => x.floor(),
+        F2I_TRUNC => x.trunc(),
+        F2I_ROUND => x.round(),
+        F2I_FLOOR => x.floor(),
         _ => x.ceil(),
     };
     if !r.is_finite() {
@@ -430,47 +403,43 @@ pub extern "C" fn mana_rt_f2i(ctx: *mut ProcCtx, mode: u64, t: u64) -> u64 {
     make_int_mag(ctx, r < 0.0 && !mag.is_empty(), &mag)
 }
 
-/// Elixir.Float round, ceil, and floor with a decimal precision. `mode` is
-/// 0, 1, or 2 in that order. Elixir operates on the shortest decimal
-/// representation of the float. This function formats the float at the
-/// target precision, and that reproduces the Elixir result. Ties round half
-/// to even. This matches the Rust formatter and the documented Elixir
-/// behavior.
-#[no_mangle]
-pub extern "C" fn mana_rt_float_prec(ctx: *mut ProcCtx, t: u64, prec: u64, mode: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Some((x, is_int)) = num_of(t) else {
-        return raise_badarg(ctx);
-    };
-    if is_int || prec & TAG_MASK != TAG_SMALL {
-        return raise_badarg(ctx);
+/// The exact decimal expansion of `x`, rounded to `places` fractional digits, and
+/// a half away from zero.
+fn fixed(x: f64, places: usize) -> String {
+    // No f64 has more than 1074 fractional digits, so nothing rounds here.
+    let exact = format!("{:.1074}", x.abs());
+    let point = exact.find('.').unwrap();
+    let (kept, rest) = exact.split_at(point + 1 + places);
+    let away = rest.as_bytes()[0] >= b'5';
+    let mut digits: Vec<u8> = kept.bytes().filter(|&b| b != b'.').collect();
+    if away {
+        let mut i = digits.len();
+        loop {
+            if i == 0 {
+                digits.insert(0, b'1');
+                break;
+            }
+            i -= 1;
+            if digits[i] < b'9' {
+                digits[i] += 1;
+                break;
+            }
+            digits[i] = b'0';
+        }
     }
-    let p = prec as i64 >> 3;
-    if !(0..=15).contains(&p) {
-        return raise_badarg(ctx);
+    let mut out = String::from_utf8(digits).unwrap();
+    if places > 0 {
+        out.insert(out.len() - places, '.');
     }
-    let r = match mode {
-        0 => {
-            let s = format!("{:.*}", p as usize, x);
-            s.parse::<f64>().unwrap_or(x)
-        }
-        1 => {
-            let shift = 10f64.powi(p as i32);
-            (x * shift).ceil() / shift
-        }
-        _ => {
-            let shift = 10f64.powi(p as i32);
-            (x * shift).floor() / shift
-        }
-    };
-    box_float(ctx, r)
+    if x.is_sign_negative() {
+        out.insert(0, '-');
+    }
+    out
 }
 
-/// The float format of erlang:display. It is C-style %e with 6 fractional
-/// digits and a signed two-digit exponent. Examples: 1.000000e+00,
-/// 1.234568e+05, 1.000000e-05.
-pub(crate) fn display_float(f: f64) -> String {
-    let s = format!("{:.6e}", f); // Rust writes "1.000000e0" or "1.234568e5".
+/// C's `%.{digits}e`.
+pub(crate) fn scientific(f: f64, digits: usize) -> String {
+    let s = format!("{:.*e}", digits, f);
     match s.split_once('e') {
         Some((mant, exp)) => {
             let (sign, digits) = match exp.strip_prefix('-') {
@@ -483,34 +452,125 @@ pub(crate) fn display_float(f: f64) -> String {
     }
 }
 
-/// BEAM-parity float text: the shortest round-trip form with a mandatory
-/// decimal point. The exponent form matches the Ryu-based printer of OTP.
-/// Examples: 1.0, 0.1, 1.0e20, 1.0e-5, -0.0.
+/// The `short` format: the fewest digits that read back as `f`, in the shorter
+/// of the decimal and the scientific form. From 2^53 it is always scientific.
 pub(crate) fn fmt_float(f: f64) -> String {
-    if f == f64::INFINITY || f == f64::NEG_INFINITY || f.is_nan() {
-        return "nan_or_inf".into(); // Unreachable. Terms never hold these values.
+    if !f.is_finite() {
+        return f.to_string();
     }
-    let s = format!("{:?}", f); // The Rust shortest round-trip form.
-    if let Some(epos) = s.find(['e', 'E']) {
-        // Rust writes "1e20". Erlang writes "1.0e20".
-        let (m, e) = s.split_at(epos);
-        let mant = if m.contains('.') {
-            m.to_string()
+    // Rust's own formatter breaks a tie between two shortest candidates the
+    // other way than Ryu does.
+    let mut buf = ryu::Buffer::new();
+    let text = buf.format_finite(f.abs());
+    let (mant, exp) = text.split_once('e').unwrap_or((text, "0"));
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let all = format!("{int}{frac}");
+    let digits = all.trim_start_matches('0');
+    let point = int.len() as i32 + exp.parse::<i32>().unwrap();
+    let exp = match digits {
+        "" => 0,
+        _ => point - (all.len() - digits.len()) as i32 - 1,
+    };
+    let digits = match digits.trim_end_matches('0') {
+        "" => "0",
+        d => d,
+    };
+    let (head, tail) = digits.split_at(1);
+    let sci = format!("{head}.{}e{exp}", if tail.is_empty() { "0" } else { tail });
+    let short = if f.abs() >= 9007199254740992.0 {
+        sci
+    } else {
+        let dec = if exp < 0 {
+            format!("0.{}{digits}", "0".repeat(-exp as usize - 1))
+        } else if digits.len() > exp as usize + 1 {
+            let (int, frac) = digits.split_at(exp as usize + 1);
+            format!("{int}.{frac}")
         } else {
-            format!("{}.0", m)
+            format!("{digits}{}.0", "0".repeat(exp as usize + 1 - digits.len()))
         };
-        return format!("{}{}", mant, e);
+        if sci.len() < dec.len() {
+            sci
+        } else {
+            dec
+        }
+    };
+    if f.is_sign_negative() {
+        format!("-{short}")
+    } else {
+        short
     }
-    if !s.contains('.') {
-        return format!("{}.0", s);
-    }
-    s
 }
 
-/// erlang:float_to_binary/1,2 and float_to_list. The options are: [:short]
-/// for the shortest round-trip form, and {:decimals, N}. With {:decimals, N},
-/// :compact trims the zeros at the end. With no options, the output is %e like
-/// BEAM.
+enum FloatFormat {
+    Short,
+    Decimals(i64),
+    Scientific(i64),
+}
+
+/// The last option that sets a format wins.
+fn float_format(opts: u64) -> Option<(FloatFormat, bool)> {
+    let (mut format, mut compact) = (FloatFormat::Scientific(20), false);
+    let mut cur = opts;
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return None;
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        let opt = unsafe { *p };
+        if opt & TAG_MASK == TAG_ATOM {
+            match atom_bytes(opt) {
+                b"short" => format = FloatFormat::Short,
+                b"compact" => compact = true,
+                _ => return None,
+            }
+        } else {
+            let hp = opt as *const u64;
+            if type_rank(opt) != 5 || unsafe { *hp } != (2 << 8) | KIND_TUPLE {
+                return None;
+            }
+            let (key, n) = unsafe { (*hp.add(1), *hp.add(2)) };
+            if key & TAG_MASK != TAG_ATOM || n & TAG_MASK != TAG_SMALL {
+                return None;
+            }
+            let n = n as i64 >> 3;
+            format = match atom_bytes(key) {
+                b"decimals" => FloatFormat::Decimals(n),
+                b"scientific" => FloatFormat::Scientific(n),
+                _ => return None,
+            };
+        }
+        cur = unsafe { *p.add(1) };
+    }
+    Some((format, compact))
+}
+
+/// BEAM writes the text into a buffer of 256 bytes with a final zero, and
+/// rejects what does not fit.
+const FLOAT_TEXT_MAX: usize = 255;
+
+fn float_text(x: f64, format: FloatFormat, compact: bool) -> Option<String> {
+    let mut s = match format {
+        FloatFormat::Short => return Some(fmt_float(x)),
+        FloatFormat::Decimals(n) => {
+            let places = usize::try_from(n).ok().filter(|&n| n < FLOAT_TEXT_MAX)?;
+            fixed(x, places)
+        }
+        // C reads a negative precision as an absent one, which is 6.
+        FloatFormat::Scientific(n) if n < 0 => scientific(x, 6),
+        FloatFormat::Scientific(n) => scientific(x, (n as usize).min(FLOAT_TEXT_MAX)),
+    };
+    if s.len() > FLOAT_TEXT_MAX {
+        return None;
+    }
+    if compact && matches!(format, FloatFormat::Decimals(1..)) {
+        s.truncate(s.trim_end_matches('0').len());
+        if s.ends_with('.') {
+            s.push('0');
+        }
+    }
+    Some(s)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_float_to_binary(
     ctx: *mut ProcCtx,
@@ -522,95 +582,65 @@ pub extern "C" fn mana_rt_float_to_binary(
     let Some((x, false)) = num_of(t) else {
         return raise_badarg(ctx);
     };
-    let (mut decimals, mut compact, mut short) = (None::<usize>, false, false);
-    let mut cur = opts;
-    while cur != NIL {
-        if cur & TAG_MASK != TAG_CONS {
-            return raise_badarg(ctx);
-        }
-        let p = (cur & !TAG_MASK) as *const u64;
-        let opt = unsafe { *p };
-        if opt & TAG_MASK == TAG_ATOM {
-            match atom_bytes(opt) {
-                b"short" => short = true,
-                b"compact" => compact = true,
-                _ => {}
-            }
-        } else if opt & TAG_MASK == TAG_BOXED && opt != 0 {
-            let hp = opt as *const u64;
-            let h = unsafe { *hp };
-            if h & 0xff == KIND_TUPLE
-                && h >> 8 == 2
-                && atom_bytes(unsafe { *hp.add(1) }) == b"decimals"
-            {
-                let d = unsafe { *hp.add(2) };
-                if d & TAG_MASK == TAG_SMALL {
-                    decimals = Some((d as i64 >> 3).clamp(0, 253) as usize);
-                }
-            }
-        }
-        cur = unsafe { *p.add(1) };
-    }
-    let s = if short {
-        fmt_float(x)
-    } else if let Some(d) = decimals {
-        let mut s = format!("{:.*}", d, x);
-        if compact && s.contains('.') {
-            while s.ends_with('0') {
-                s.pop();
-            }
-            if s.ends_with('.') {
-                s.push('0');
-            }
-        }
-        s
-    } else {
-        display_float(x)
+    let Some(s) = float_format(opts).and_then(|(f, compact)| float_text(x, f, compact)) else {
+        return raise_badarg(ctx);
     };
     if as_list != 0 {
-        utf8_to_codepoint_list(ctx, s.as_bytes())
+        bytes_to_charlist(ctx, s.as_bytes())
     } else {
         bytes_to_new_bin(ctx, s.as_bytes())
     }
 }
 
-/// erlang:binary_to_float/1 and list_to_float/1. The caller flattens the bytes
-/// first.
-#[no_mangle]
-pub extern "C" fn mana_rt_parse_float(ctx: *mut ProcCtx, t: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let bytes: Vec<u8> = if bin_parts(t).is_some() {
-        bin_bytes(t).to_vec()
-    } else {
-        let mut out = Vec::new();
-        let mut cur = t;
-        loop {
-            if cur == NIL {
-                break;
-            }
-            if cur & TAG_MASK != TAG_CONS {
-                return raise_badarg(ctx);
-            }
-            let p = (cur & !TAG_MASK) as *const u64;
-            let h = unsafe { *p };
-            if h & TAG_MASK != TAG_SMALL {
-                return raise_badarg(ctx);
-            }
-            out.push((h as i64 >> 3) as u8);
-            cur = unsafe { *p.add(1) };
-        }
-        out
-    };
-    let s = match std::str::from_utf8(&bytes) {
-        Ok(s) => s,
-        Err(_) => return raise_badarg(ctx),
-    };
-    // BEAM requires a decimal point. For binary_to_float, "1" is badarg.
-    if !s.contains('.') {
-        return raise_badarg(ctx);
+/// `[+-]Digits.Digits[e[+-]Digits]`, and nothing else that Rust parses.
+fn parse_float(text: &[u8]) -> Option<f64> {
+    fn digits(s: &[u8]) -> Option<&[u8]> {
+        let n = s.iter().take_while(|b| b.is_ascii_digit()).count();
+        (n > 0).then(|| &s[n..])
     }
-    match s.parse::<f64>() {
-        Ok(f) if f.is_finite() => box_float(ctx, f),
+    fn unsigned(s: &[u8]) -> &[u8] {
+        match s {
+            [b'+' | b'-', rest @ ..] => rest,
+            _ => s,
+        }
+    }
+    let rest = digits(unsigned(text))?.strip_prefix(b".")?;
+    match digits(rest)? {
+        [] => {}
+        [b'e' | b'E', exp @ ..] if digits(unsigned(exp))?.is_empty() => {}
+        _ => return None,
+    }
+    let f: f64 = std::str::from_utf8(text).ok()?.parse().ok()?;
+    f.is_finite().then_some(f)
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_binary_to_float(ctx: *mut ProcCtx, t: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let parsed = bin_parts(t).and_then(|_| parse_float(bin_bytes(ctx, t)));
+    match parsed {
+        Some(f) => box_float(ctx, f),
+        None => raise_badarg(ctx),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_list_to_float(ctx: *mut ProcCtx, t: u64) -> u64 {
+    let ctx = unsafe { &mut *ctx };
+    let mut text = Vec::new();
+    let mut cur = t;
+    while cur & TAG_MASK == TAG_CONS {
+        let p = (cur & !TAG_MASK) as *const u64;
+        let h = unsafe { *p };
+        let byte = u8::try_from(h as i64 >> 3).ok();
+        let Some(byte) = byte.filter(|_| h & TAG_MASK == TAG_SMALL) else {
+            return raise_badarg(ctx);
+        };
+        text.push(byte);
+        cur = unsafe { *p.add(1) };
+    }
+    match parse_float(&text) {
+        Some(f) if cur == NIL => box_float(ctx, f),
         _ => raise_badarg(ctx),
     }
 }

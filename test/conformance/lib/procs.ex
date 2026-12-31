@@ -115,6 +115,55 @@ defmodule Conf.Procs do
     end
 
     :erlang.display(Process.info(me, :message_queue_len))
+    process_info(me)
+  end
+
+  defp process_info(me) do
+    dead = :erlang.spawn(fn -> :ok end)
+    wait_dead(dead)
+
+    for {pid, item} <- [
+          {me, :nosuch},
+          {me, "links"},
+          {me, []},
+          {me, [:registered_name, :trap_exit, :trap_exit]},
+          {me, [:registered_name, :nosuch]},
+          {me, [:trap_exit | :links]},
+          {me, :trap_exit},
+          {me, :registered_name},
+          {:not_a_pid, :trap_exit},
+          {dead, :trap_exit},
+          {dead, [:trap_exit]},
+          {dead, []},
+          {dead, :nosuch}
+        ] do
+      :erlang.display(
+        try do
+          :erlang.process_info(pid, item)
+        rescue
+          ArgumentError -> :badarg
+        end
+      )
+    end
+
+    Process.register(me, :conf_procs)
+    Process.put(:k, 1)
+    :erlang.display(Process.info(me, :registered_name))
+    :erlang.display(Process.info(me, [:registered_name, :message_queue_len, :links]))
+    Process.unregister(:conf_procs)
+
+    try do
+      Process.info(me, :nosuch)
+    rescue
+      ArgumentError -> :erlang.display(:badarg)
+    end
+  end
+
+  defp wait_dead(pid) do
+    if Process.alive?(pid) do
+      Process.sleep(1)
+      wait_dead(pid)
+    end
   end
 
   defp ping(_pong, _me, 0, acc), do: {:pinged, acc}
