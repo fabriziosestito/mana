@@ -51,6 +51,10 @@ defmodule Mix.Tasks.Mana.Compile do
   def run(argv) do
     {opts, _argv, _errors} = OptionParser.parse(argv, switches: @switches)
 
+    if Mix.Project.umbrella?() do
+      Mix.raise("mix mana.compile runs in one application of an umbrella project, not in its root")
+    end
+
     Application.put_env(:phoenix, :plug_init_mode, :compile)
 
     compile? = Keyword.get(opts, :compile, true)

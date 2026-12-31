@@ -80,7 +80,7 @@ The parent is stored as a term, because it moves during collections. No code may
 
 A segment can start at any bit, and an integer segment can have any number of bits. The offsets and the sizes of the segments are in bits, and codegen tracks which offsets are at the start of a byte. In construction, a run of short integers that fills whole bytes goes through a register and becomes one write. In matching, an integer of up to 57 bits at a constant offset is a few loads, unless it covers whole bytes. The runtime reads and writes the other segments.
 
-`erlc` splits a pattern after a variable that is also the size of a later segment, and the second part matches a rest that can end inside a byte. The parser joins the parts, so no such rest exists. Between more than two parts, `erlc` puts a label that only goes on to another label. The parser removes it, because two parts can be joined only if they go on in the same way without a match.
+`erlc` splits a pattern after a variable that is also the size of a later segment, and the second part matches a rest that can end inside a byte. The parser joins the parts, so that no such rest exists. It cannot join them if two binaries are split and the first one has an alias (`TODO(bitstring)`). Between more than two parts, `erlc` puts a label that only goes on to another label. The parser removes it, because two parts can be joined only if they go on in the same way without a match.
 
 There is no term for a bitstring, so a result, a rest, or a `binary` segment must be a whole number of bytes (`TODO(bitstring)`). This also holds for the rest between two steps of a binary generator. A function that breaks this rule with constant sizes is a stub. A size that breaks it at run time raises the same error as a stub. A `binary` rest that is not a whole number of bytes is no match, as on BEAM.
 
@@ -264,9 +264,12 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - A function of OTP or Elixir is missing if no rule of [Reachability](#reachability) finds it, for example when both its module and its name come from input. The call raises `undef`.
 - The message of an `ArgumentError` from a BIF is only `argument error`. BEAM adds which argument is wrong.
 - `MANA_SCHEDULERS` is 1 by default, so `System.schedulers_online/0` is 1 and `Task.async_stream` runs one task at a time unless the program sets `max_concurrency`.
+- The function of `-on_load` never runs. manac prints a warning for a module of the project or a dependency.
+- `mnesia` and the default reporter of `eunit` do not start: only code of OTP names some of their modules, and no rule of [Reachability](#reachability) covers that.
+- `mix mana.compile` runs in one application of an umbrella project, not in its root.
 - `is_port/1` returns false for a socket handle.
 - `open_port/2` does not support `{fd, In, Out}`, `{packet, N}`, and `nouse_stdio`. It raises an error that names the option.
-- `file:open/2` does not support the mode `compressed`, and `zlib:inflateInit/2` does not support gzip data.
+- `file:open/2` does not support the mode `compressed`, which `erl_tar` needs for a `.tar.gz` file, and `zlib:inflateInit/2` does not support gzip data.
 - Standard input cannot be read.
 - `init:get_argument/1` knows `home`, `progname`, and `root`. `progname` is the name of the binary, and `root` is `/mana`, a directory that does not exist.
 - `inet` supports addresses and `gethostname/0`, but no lookup of a host. There is no `gen_udp`.
@@ -280,7 +283,7 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
 - After `Application.stop(:logger)`, the handler of `Logger` stays in place, and it logs the stop.
 - `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`). The rare options of a socket, such as `bind_to_device` and `tclass`, raise an error that names the option. A send waits until the kernel has all of the data, so `delay_send` and the watermarks are stored but have no effect.
-- A stacktrace has at most one frame (`TODO(stacktraces)`): the function that raised, with its arguments, or the first call of the process. Elixir reads the map of a `KeyError` from it. The option `error_info` of `erlang:error/3` is in the frame, but the file and the line are not. A `function_clause` error and some `undef` errors have no frame. So the reports of the logger have the message of the error, but not where it happened.
+- A stacktrace has at most one frame (`TODO(stacktraces)`): the function that raised, with its arguments, or the first call of the process. Elixir reads the map of a `KeyError` from it. The option `error_info` of `erlang:error/3` is in the frame, but the file and the line are not. A `function_clause` error, an error of a BIF, and some `undef` errors have no frame. So the reports of the logger have the message of the error, but not where it happened.
 - The logger reports a process that hibernates and then calls a function that does not exist. BEAM does not.
 - `select_delete` and `select_replace` of ETS are atomic for each row, not for the table. `ets:info/2` does not support `stats`.
 - `process_info` gives `undefined` for the current function. The `current_stacktrace` of a process is its initial call. It does not support `backtrace` and `garbage_collection_info`. It raises an error that names the item, and so do `statistics` and `system_info` for the items that have no meaning here.

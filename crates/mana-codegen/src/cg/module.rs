@@ -28,6 +28,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
     fn compile_attributes(&self, ast: &Module) -> CgResult<()> {
         let mut list = Expr::Lit(Literal::Nil);
         for (name, value) in ast.attributes.iter().rev() {
+            if name == "on_load" {
+                self.warn(format!(
+                    "{}: -on_load is stubbed (unsupported: its function never runs)",
+                    self.module_name
+                ));
+            }
             if !is_kept_attribute(name) {
                 continue;
             }
