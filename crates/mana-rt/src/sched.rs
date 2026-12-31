@@ -672,7 +672,7 @@ pub(crate) fn scheduler_loop(ctx: &mut ProcCtx, mut root_result: Option<&mut u64
                 let reason = if v == EXC_SENTINEL {
                     // BEAM logs an exit only for a process of proc_lib.
                     let quiet = ctx.exc_class == atom_intern(b"exit")
-                        && (exit_reason_is_quiet(ctx.exc_reason) || !is_proc_lib(ctx, p));
+                        && (exit_reason_is_quiet(ctx.exc_reason) || !is_proc_lib(p));
                     let reason = exit_reason(ctx);
                     if pid == 0 || quiet {
                     } else if HAS_LOGGER.load(Ordering::Relaxed) {

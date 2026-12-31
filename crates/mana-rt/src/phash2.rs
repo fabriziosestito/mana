@@ -84,15 +84,15 @@ thread_local! {
 /// A deep term must not keep its stack for the life of the thread.
 const MAX_KEPT_STACK: usize = 1024;
 
-pub(crate) fn phash2_term(ctx: &ProcCtx, t: u64) -> u32 {
+pub(crate) fn phash2_term(t: u64) -> u32 {
     let mut hash = 0;
     // The order of the pairs of a map must not matter.
     let mut pairs = 0;
     let mut work = STACK.take();
-    hash_term(ctx, t, &mut hash, &mut pairs, &mut work);
+    hash_term(t, &mut hash, &mut pairs, &mut work);
     while let Some(next) = work.pop() {
         match next {
-            Work::Term(t) => hash_term(ctx, t, &mut hash, &mut pairs, &mut work),
+            Work::Term(t) => hash_term(t, &mut hash, &mut pairs, &mut work),
             Work::EndPair => {
                 pairs ^= hash;
                 hash = 0;
@@ -113,7 +113,7 @@ pub(crate) fn phash2_term(ctx: &ProcCtx, t: u64) -> u32 {
     hash
 }
 
-fn hash_term(ctx: &ProcCtx, t: u64, hash: &mut u32, pairs: &mut u32, work: &mut Vec<Work>) {
+fn hash_term(t: u64, hash: &mut u32, pairs: &mut u32, work: &mut Vec<Work>) {
     match t & TAG_MASK {
         TAG_SMALL => small_hash(hash, t as i64 >> 3),
         TAG_ATOM => {
@@ -160,13 +160,13 @@ fn hash_term(ctx: &ProcCtx, t: u64, hash: &mut u32, pairs: &mut u32, work: &mut 
                 work.push(Work::Term(rest));
             }
         }
-        TAG_BOXED if t != 0 => hash_boxed(ctx, t, hash, pairs, work),
+        TAG_BOXED if t != 0 => hash_boxed(t, hash, pairs, work),
         _ if t & 0xF == PID_TAG4 => step(hash, (t >> 4) as u32, 0, 5),
         _ => step(hash, etf::reference_words(t).1[0], 0, 7),
     }
 }
 
-fn hash_boxed(ctx: &ProcCtx, t: u64, hash: &mut u32, pairs: &mut u32, work: &mut Vec<Work>) {
+fn hash_boxed(t: u64, hash: &mut u32, pairs: &mut u32, work: &mut Vec<Work>) {
     let p = t as *const u64;
     let header = unsafe { *p };
     match header & 0xff {
@@ -198,7 +198,8 @@ fn hash_boxed(ctx: &ProcCtx, t: u64, hash: &mut u32, pairs: &mut u32, work: &mut
         }
         KIND_BIN | KIND_SUBBIN => {
             *hash = kind_constant(13).wrapping_add(*hash);
-            let bytes = bin_bytes(ctx, t);
+            // Nothing here allocates.
+            let bytes = unsafe { bin_bytes_unguarded(t) };
             if !bytes.is_empty() {
                 *hash = hash_bytes(bytes, *hash);
             }
@@ -231,5 +232,5 @@ pub extern "C" fn mana_rt_phash2(ctx: *mut ProcCtx, t: u64, range: u64) -> u64 {
             _ => return raise_badarg(ctx),
         },
     };
-    ((phash2_term(ctx, t) as u64 % range) << 3) | TAG_SMALL
+    ((phash2_term(t) as u64 % range) << 3) | TAG_SMALL
 }

@@ -147,21 +147,21 @@ pub extern "C" fn mana_rt_spawn_opt_mfa(
 pub extern "C" fn mana_rt_pd_put(ctx: *mut ProcCtx, k: u64, v: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let [k, v] = [k, v].map(|t| promote_term(ctx, t).term());
-    let old = cur_proc(ctx).pdict.lock().put(ctx, k, v);
+    let old = cur_proc(ctx).pdict.lock().put(k, v);
     old.unwrap_or(known().undefined)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_pd_get(ctx: *mut ProcCtx, k: u64) -> u64 {
     let ctx = unsafe { &*ctx };
-    let value = cur_proc(ctx).pdict.lock().get(ctx, k);
+    let value = cur_proc(ctx).pdict.lock().get(k);
     value.unwrap_or(known().undefined)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_pd_erase(ctx: *mut ProcCtx, k: u64) -> u64 {
     let ctx = unsafe { &*ctx };
-    let value = cur_proc(ctx).pdict.lock().erase(ctx, k);
+    let value = cur_proc(ctx).pdict.lock().erase(k);
     value.unwrap_or(known().undefined)
 }
 
@@ -215,9 +215,9 @@ pub extern "C" fn mana_rt_pd_keys_of(ctx: *mut ProcCtx, v: u64) -> u64 {
     roots.get(list)
 }
 
-pub(crate) fn is_proc_lib(ctx: &ProcCtx, p: &Process) -> bool {
+pub(crate) fn is_proc_lib(p: &Process) -> bool {
     let key = atom_intern(b"$initial_call");
-    p.pdict.lock().get(ctx, key).is_some()
+    p.pdict.lock().get(key).is_some()
 }
 
 pub(crate) fn pdict_to_list(ctx: &mut ProcCtx, pid: usize) -> u64 {

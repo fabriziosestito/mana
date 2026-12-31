@@ -72,6 +72,9 @@ pub extern "C" fn mana_rt_pt_get(
 pub(crate) struct Key {
     /// An atomic, so that the key of a table can move to another row.
     term: AtomicU64,
+    /// Compared before the terms, so that few keys need a comparison of terms. It
+    /// is 0 where the order of the keys must be that of the terms.
+    hash: u32,
     exact: bool,
 }
 
@@ -79,6 +82,7 @@ impl Key {
     pub(crate) fn exact(term: u64) -> Key {
         Key {
             term: AtomicU64::new(term),
+            hash: 0,
             exact: true,
         }
     }
@@ -90,7 +94,8 @@ impl Key {
 
 impl Ord for Key {
     fn cmp(&self, other: &Key) -> std::cmp::Ordering {
-        compare_terms(self.term(), other.term(), self.exact)
+        (self.hash.cmp(&other.hash))
+            .then_with(|| compare_terms(self.term(), other.term(), self.exact))
     }
 }
 
@@ -226,9 +231,11 @@ impl Table {
     }
 
     fn key(&self, term: u64) -> Key {
+        let exact = self.kind != ORDERED_SET;
         Key {
             term: AtomicU64::new(term),
-            exact: self.kind != ORDERED_SET,
+            hash: if exact { phash2_term(term) } else { 0 },
+            exact,
         }
     }
 

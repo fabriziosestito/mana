@@ -231,7 +231,7 @@ fn phash_term(ctx: &ProcCtx, t: u64, hash: &mut u32) {
         }
         TAG_PID => step(hash, 5, (t >> 4) as u32),
         _ => {
-            step(hash, 13, phash2_term(ctx, t).wrapping_add(PHASH[13]));
+            step(hash, 13, phash2_term(t).wrapping_add(PHASH[13]));
         }
     }
 }
