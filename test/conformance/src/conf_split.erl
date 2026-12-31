@@ -1,11 +1,13 @@
 %% `erlc` splits these patterns after a variable that is the size of a later segment.
 -module(conf_split).
 -export([all/1]).
+%% The inliner copies the labels of `name/1` and `code/1`.
+-compile({inline, [name/1, code/1]}).
 
 all(B) ->
-    Funs = [fun a1/1, fun a2/1, fun a3/1, fun a4/1, fun a5/1, fun a6/1, 
+    Funs = [fun a1/1, fun a2/1, fun a3/1, fun a4/1, fun a5/1, fun a6/1,
             fun a9/1, fun b1/1, fun b2/1, fun b3/1, fun b4/1, fun b5/1, fun b6/1, fun b7/1,
-            fun c1/1, fun c2/1, fun c3/1],
+            fun c1/1, fun c2/1, fun c3/1, fun d1/1, fun d2/1],
     [try F(B) catch Class:_ -> Class end || F <- Funs].
 
 a1(<<N:4,X:N,_/binary>>) -> {N,X}.
@@ -40,3 +42,18 @@ c3(B) -> [case B of
               <<N:4, X:N, _/binary>> when X > 100 -> {big, X};
               _ -> no
           end || Last <- [1, 7, 8]].
+
+d1(<<N, Key:N/binary, M, Val:M/binary, Rest/binary>>) -> {Key, Val, name(Rest)};
+d1(<<N, Key:N/binary, Rest/binary>>) -> {Key, name(Rest)};
+d1(_) -> bad.
+d2(<<N:4, X:N, M:4, Y:M, Rest/binary>>) -> {X, Y, code(Rest), name(Rest)};
+d2(<<_, Rest/binary>>) -> code(Rest);
+d2(_) -> bad.
+
+name(<<N, Name:N/binary, M, Alias:M/binary>>) -> {Name, Alias};
+name(<<N, Name:N/binary>>) -> Name;
+name(_) -> none.
+
+code(<<N:4, X:N, M:4, Y:M, _/binary>>) when X > Y -> {X, Y};
+code(<<N:4, X:N, _/binary>>) -> X;
+code(_) -> none.

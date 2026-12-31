@@ -371,8 +371,10 @@ impl Parser {
                 self.expect(Tok::In)?;
                 let mut body = start_receive(&defs, self.parse_expr()?);
                 if let Some((from, to)) = forwards(&defs) {
-                    forward_label(&mut body, from, to);
-                    return Ok(body);
+                    if !hides_label(&body, from, to) {
+                        forward_label(&mut body, from, to);
+                        return Ok(body);
+                    }
                 }
                 Ok(Expr::LetRec {
                     defs,
@@ -939,14 +941,50 @@ fn forwards(defs: &[(FunName, Fun)]) -> Option<(&FunName, &FunName)> {
     }
 }
 
-/// The name of a label occurs once in a function.
 fn is_label(name: &FunName) -> bool {
     name.name.starts_with("label^") && name.arity == 0
+}
+
+/// Whether `from` has a call where `to` is another label. The inliner of `erlc` copies
+/// the labels of a function without new names.
+fn hides_label(e: &Expr, from: &FunName, to: &FunName) -> bool {
+    if let Expr::LetRec { defs, .. } = e {
+        if defines(defs, from) {
+            return false;
+        }
+        if defines(defs, to) {
+            return calls_label(e, from);
+        }
+    }
+    let mut hides = false;
+    e.for_each_child(&mut |child| hides = hides || hides_label(child, from, to));
+    hides
+}
+
+fn calls_label(e: &Expr, label: &FunName) -> bool {
+    match e {
+        Expr::LetRec { defs, .. } if defines(defs, label) => return false,
+        Expr::Apply {
+            target: ApplyTarget::LocalFun(name),
+            ..
+        } if name == label => return true,
+        _ => {}
+    }
+    let mut calls = false;
+    e.for_each_child(&mut |child| calls = calls || calls_label(child, label));
+    calls
+}
+
+fn defines(defs: &[(FunName, Fun)], label: &FunName) -> bool {
+    defs.iter().any(|(name, _)| name == label)
 }
 
 /// Replaces the calls of the label `from`. Then the parts of a pattern can have the
 /// same label.
 fn forward_label(e: &mut Expr, from: &FunName, to: &FunName) {
+    if matches!(e, Expr::LetRec { defs, .. } if defines(defs, from)) {
+        return;
+    }
     if let Expr::Apply {
         target: ApplyTarget::LocalFun(name),
         ..
