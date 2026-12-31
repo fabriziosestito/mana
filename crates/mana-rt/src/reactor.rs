@@ -124,21 +124,22 @@ impl SockEntry {
 
     /// Closes the connection and keeps the socket. True if a process waits for
     /// it: the caller then wakes the schedulers.
-    pub(crate) fn disconnect(&mut self, idx: usize) -> bool {
+    pub(crate) fn disconnect(&mut self) -> bool {
         // The drop of the source closes the fd.
         self.source = SockSource::Closed;
         self.rbuf.clear();
         self.output.clear();
-        self.wake_waiters(idx, true) | self.wake_waiters(idx, false)
+        self.wake_waiters(true) | self.wake_waiters(false)
     }
 
-    /// Queues a wake of the waiters. True if there is one.
-    pub(crate) fn wake_waiters(&mut self, idx: usize, want_read: bool) -> bool {
-        let waiters = self.waiters(want_read);
-        for &pid in waiters.iter() {
-            IO_WAKES.push((pid, idx, want_read));
-        }
-        !waiters.is_empty()
+    /// Queues a wake of the waiters and removes them. True if there is one. A
+    /// process that has not parked yet sees that it is no waiter any more, and
+    /// each waiter arms again before it parks again.
+    pub(crate) fn wake_waiters(&mut self, want_read: bool) -> bool {
+        let waiters = std::mem::take(self.waiters(want_read));
+        let any = !waiters.is_empty();
+        waiters.into_iter().for_each(|pid| IO_WAKES.push(pid));
+        any
     }
 
     /// Writes `data` after the queued output, and queues what the kernel does not
@@ -233,8 +234,8 @@ impl Armed {
 }
 
 /// Lock order: the state of a process, `SOCKETS`, the old space.
-pub(crate) static SOCKETS: std::sync::Mutex<Handles<SockEntry>> =
-    std::sync::Mutex::new(Handles::new());
+pub(crate) static SOCKETS: parking_lot::Mutex<Handles<SockEntry>> =
+    parking_lot::Mutex::new(Handles::new());
 
 thread_local! {
     static RECV_SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 65536]);
@@ -244,11 +245,8 @@ pub(crate) fn with_recv_scratch<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
     RECV_SCRATCH.with(|c| f(&mut c.borrow_mut()[..]))
 }
 
-/// A process, the socket that it waits for, and whether it reads.
-pub(crate) static IO_WAKES: SegQueue<(usize, usize, bool)> = SegQueue::new();
-
-/// In place of the socket, for a process that waits for a host name.
-pub(crate) const NO_SOCKET: usize = usize::MAX;
+/// Processes whose socket is ready, or whose host name has an answer.
+pub(crate) static IO_WAKES: SegQueue<usize> = SegQueue::new();
 
 pub(crate) static REACTOR_CMDS: SegQueue<usize> = SegQueue::new();
 
@@ -285,7 +283,7 @@ pub(crate) fn reactor_thread(notifier: Notifier) {
     let mut events = mio::Events::with_capacity(256);
     loop {
         while let Some(idx) = REACTOR_CMDS.pop() {
-            let mut tab = SOCKETS.lock().unwrap();
+            let mut tab = SOCKETS.lock();
             let Some(entry) = tab.get_mut(idx) else {
                 continue;
             };
@@ -306,20 +304,20 @@ pub(crate) fn reactor_thread(notifier: Notifier) {
                 continue;
             }
             let idx = ev.token().0;
-            let mut tab = SOCKETS.lock().unwrap();
+            let mut tab = SOCKETS.lock();
             let Some(entry) = tab.get_mut(idx) else {
                 continue;
             };
             let closed = ev.is_read_closed() || ev.is_write_closed() || ev.is_error();
             if ev.is_readable() || closed {
-                woke |= entry.wake_waiters(idx, true);
+                woke |= entry.wake_waiters(true);
                 if entry.opts.active != ActiveMode::Passive {
                     IO_ACTIVE.push(idx);
                     woke = true;
                 }
             }
             if (ev.is_writable() || closed) && entry.flush() {
-                woke |= entry.wake_waiters(idx, false);
+                woke |= entry.wake_waiters(false);
             }
         }
         if woke {
@@ -328,29 +326,14 @@ pub(crate) fn reactor_thread(notifier: Notifier) {
     }
 }
 
+/// A process that does not wait here checks its socket again before it parks.
 pub(crate) fn drain_io_wakes(ctx: &mut ProcCtx) {
-    let global = ctx.global;
-    let n = IO_WAKES.len();
-    for _ in 0..n {
-        let Some((pid, idx, is_read)) = IO_WAKES.pop() else {
+    for _ in 0..IO_WAKES.len() {
+        let Some(pid) = IO_WAKES.pop() else {
             break;
         };
-        let Some(cell) = proc_ref(global, pid) else {
-            continue;
-        };
-        let p = unsafe { &*cell.0.get() };
-        if wake(ctx, pid, p) {
-            continue;
-        }
-        let still_waiting = SOCKETS
-            .lock()
-            .unwrap()
-            .get_mut(idx)
-            .is_some_and(|e| e.waiters(is_read).contains(&pid));
-        if still_waiting {
-            IO_WAKES.push((pid, idx, is_read));
-            // The process can park now, after its scheduler saw an empty queue.
-            wake_sched(global, p.home);
+        if let Some(cell) = proc_ref(ctx.global, pid) {
+            wake(ctx, pid, unsafe { &*cell.0.get() });
         }
     }
 }
