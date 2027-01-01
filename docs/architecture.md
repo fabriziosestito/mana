@@ -290,7 +290,6 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - Regular expressions run on PCRE2 10.46, and OTP 28 has 10.47. The position in some `re:compile` errors is one lower.
 - A regex match does not yield. The match limit is that of BEAM and ends most runaway matches.
 - Compressed bytes differ, and deflate always uses a 32K window.
-- Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
 - After `Application.stop(:logger)`, the handler of `Logger` stays in place, and it logs the stop.
 - `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`). The rare options of a socket, such as `bind_to_device` and `tclass`, raise an error that names the option. A send waits until the kernel has all of the data, so `delay_send` and the watermarks are stored but have no effect.
 - A stacktrace has at most one frame (`TODO(stacktraces)`): the function that raised, with its arguments, or the first call of the process. Elixir reads the map of a `KeyError` from it. The option `error_info` of `erlang:error/3` is in the frame, but the file and the line are not. A `function_clause` error, an error of a BIF, and some `undef` errors have no frame. So the reports of the logger have the message of the error, but not where it happened.

@@ -167,9 +167,17 @@ pub(crate) fn num_of(t: u64) -> Option<(f64, bool)> {
     None
 }
 
-pub(crate) fn abort_bignum(what: &str) -> ! {
-    eprintln!("mana: TODO(bignum): {}", what);
-    std::process::exit(1);
+/// The integer in `n` words of two's complement. `n` is at least the length of `mag`.
+fn twos_complement(negative: bool, mag: &[u64], n: usize) -> Vec<u64> {
+    let mut words = mag.to_vec();
+    words.resize(n, 0);
+    if negative {
+        let mut carry = true;
+        for word in &mut words {
+            (*word, carry) = (!*word).overflowing_add(carry as u64);
+        }
+    }
+    words
 }
 
 pub(crate) fn int_signed_add(na: bool, ma: &[u64], nb: bool, mb: &[u64]) -> (bool, Vec<u64>) {
@@ -236,20 +244,19 @@ pub(crate) fn int_arith(ctx: &mut ProcCtx, op: u64, a: u64, b: u64) -> u64 {
                 };
                 return ((r << 3) as u64) | TAG_SMALL;
             }
-            if na || nb {
-                abort_bignum("bit op on a negative bignum (TODO(bignum-bitops))");
-            }
-            let n = std::cmp::max(ma.len(), mb.len());
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                let (x, y) = (*ma.get(i).unwrap_or(&0), *mb.get(i).unwrap_or(&0));
-                out.push(match op {
-                    AR_BAND => x & y,
-                    AR_BOR => x | y,
-                    _ => x ^ y,
-                });
-            }
-            make_int_mag(ctx, false, &bigint::normalize(out))
+            // One word more than the operands, for the sign.
+            let n = ma.len().max(mb.len()) + 1;
+            let (x, y) = (twos_complement(na, &ma, n), twos_complement(nb, &mb, n));
+            let words = x.iter().zip(&y).map(|(x, y)| match op {
+                AR_BAND => x & y,
+                AR_BOR => x | y,
+                _ => x ^ y,
+            });
+            let out: Vec<u64> = words.collect();
+            let negative = out[n - 1] >> 63 == 1;
+            // The complement of a complement is the magnitude.
+            let mag = bigint::normalize(twos_complement(negative, &out, n));
+            make_int_mag(ctx, negative, &mag)
         }
         AR_BSL | AR_BSR => {
             // A larger shift gives 0, -1 or system_limit, as this one does.

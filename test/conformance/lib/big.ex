@@ -64,6 +64,14 @@ defmodule Conf.Big do
     :erlang.display(Bitwise.bxor(Bitwise.bsl(1, 70), Bitwise.bsl(1, 70)))
     :erlang.display(Bitwise.bnot(Bitwise.bsl(1, 90)))
 
+    two64 = Bitwise.bsl(1, 64)
+    values = [0, 1, -1, 7, -8, @small_max, @small_min, @small_max + 1, @small_min - 1]
+    values = values ++ for(v <- [two64 - 1, two64, two64 + 1, huge, huge * huge], w <- [v, -v], do: w)
+
+    for a <- values, b <- values do
+      :erlang.display({a, b, Bitwise.band(a, b), Bitwise.bor(a, b), Bitwise.bxor(a, b)})
+    end
+
     # to_string/inspect path
     :erlang.display(Integer.to_string(huge) == "123456789012345678901234567890")
 
@@ -77,7 +85,6 @@ defmodule Conf.Big do
     :erlang.display(huge * 1.0 > 1.0e29)
 
     # ETF round-trips at and past one limb
-    two64 = Bitwise.bsl(1, 64)
     for v <- [two64, -two64, huge, -huge, Bitwise.bsl(1, 200), @small_max + 1] do
       :erlang.display(:erlang.binary_to_term(:erlang.term_to_binary(v)) == v)
     end
