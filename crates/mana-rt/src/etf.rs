@@ -305,13 +305,20 @@ impl Open {
         Ok(Some(Open { kind, first, items }))
     }
 
-    /// Replaces the items with the term.
-    fn close(&self, heap: &mut Heap) -> Root {
-        match self.kind {
+    /// Replaces the items with the term. The error is a map that has a key twice.
+    fn close(&self, heap: &mut Heap) -> Result<Root, ()> {
+        Ok(match self.kind {
             LIST_EXT => heap.list_onto(self.first),
-            MAP_EXT => heap.map_from(self.first),
+            MAP_EXT => {
+                let map = heap.map_from(self.first);
+                let size = heap.get(map).as_map().ok_or(())?.size();
+                if size * 2 != self.items {
+                    return Err(());
+                }
+                map
+            }
             _ => heap.tuple_from(self.first),
-        }
+        })
     }
 }
 
@@ -325,7 +332,7 @@ pub(crate) fn etf_decode(heap: &mut Heap, d: &mut EtfDec, safe: bool) -> Result<
             None => term = Some(decode_flat(heap, d, safe)?),
         }
         while let Some(last) = open.pop_if(|o| heap.count(o.first) == o.items) {
-            term = Some(last.close(heap));
+            term = Some(last.close(heap)?);
         }
         if let (true, Some(term)) = (open.is_empty(), term) {
             return Ok(term);
