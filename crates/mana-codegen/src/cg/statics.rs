@@ -301,11 +301,12 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .map_err(|e| format!("target init: {}", e))?;
         let triple = TargetMachine::get_default_triple();
         let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
+        let (cpu, features) = crate::driver::target_cpu();
         let tm = target
             .create_target_machine(
                 &triple,
-                &TargetMachine::get_host_cpu_name().to_string(),
-                &TargetMachine::get_host_cpu_features().to_string(),
+                &cpu,
+                &features,
                 OptimizationLevel::Aggressive,
                 RelocMode::PIC,
                 CodeModel::Default,

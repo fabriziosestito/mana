@@ -1109,6 +1109,11 @@ fn start_active(ctx: &mut ProcCtx, idx: usize, always: bool) {
         Notifier::new(ctx.global).wake_all();
     } else {
         active_pump(ctx, idx);
+        // Another scheduler can be in the pump of this socket. A pump does not
+        // block, so the wait is short.
+        while SOCKETS.lock().get(idx).is_some_and(|e| e.pumping) {
+            std::thread::yield_now();
+        }
     }
 }
 

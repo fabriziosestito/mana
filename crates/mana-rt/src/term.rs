@@ -409,7 +409,7 @@ impl<'a> Roots<'a> {
 
     fn install(&mut self) {
         self.words[1] = self.words.len() as u64 - 2;
-        self.ctx.roots_head = self.words.as_ptr() as u64;
+        self.ctx.roots_head = self.words.as_mut_ptr() as u64;
     }
 
     pub(crate) fn len(&self) -> usize {

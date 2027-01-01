@@ -387,7 +387,7 @@ pub extern "C" fn mana_rt_decode_packet(ctx: *mut ProcCtx, ty: u64, bin: u64, op
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, bin];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let slot = &fr[2] as *const u64;
     let r = match header {
         true => dp_httph(ctx, slot, &packet),
@@ -436,7 +436,7 @@ pub(crate) fn dp_ok(ctx: &mut ProcCtx, packet: u64, bin_slot: *const u64, rest_a
     let mut fr = [0u64, 2, NIL, NIL];
     fr[0] = saved;
     fr[2] = packet;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let r = mana_rt_bin_slice(
         ctx as *mut ProcCtx,
         unsafe { *bin_slot },
@@ -479,7 +479,7 @@ pub(crate) fn dp_http(ctx: &mut ProcCtx, bin_slot: *const u64, packet: &[u8]) ->
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, NIL, NIL, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     fr[2] = if let Some(name) = HTTP_METHODS.iter().find(|&&m| m.as_bytes() == method) {
         atom_intern(name.as_bytes())
     } else {
@@ -583,7 +583,7 @@ pub(crate) fn dp_response(ctx: &mut ProcCtx, bin_slot: *const u64, packet: &[u8]
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, NIL, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let vtt = alloc_nursery(ctx, 3);
     unsafe {
         *vtt = (2 << 8) | KIND_TUPLE;
@@ -640,7 +640,7 @@ pub(crate) fn dp_uri(ctx: &mut ProcCtx, uri: &[u8]) -> u64 {
             let saved = ctx.roots_head;
             let mut fr = [0u64, 2, NIL, NIL];
             fr[0] = saved;
-            ctx.roots_head = fr.as_ptr() as u64;
+            ctx.roots_head = fr.as_mut_ptr() as u64;
             fr[2] = bytes_to_new_bin(ctx, host);
             fr[3] = bytes_to_new_bin(ctx, path);
             let t = alloc_nursery(ctx, 6);
@@ -667,7 +667,7 @@ pub(crate) fn dp_uri(ctx: &mut ProcCtx, uri: &[u8]) -> u64 {
         let saved = ctx.roots_head;
         let mut fr = [0u64, 2, NIL, NIL];
         fr[0] = saved;
-        ctx.roots_head = fr.as_ptr() as u64;
+        ctx.roots_head = fr.as_mut_ptr() as u64;
         fr[2] = bytes_to_new_bin(ctx, &uri[..pos]);
         fr[3] = bytes_to_new_bin(ctx, &uri[pos + 1..]);
         let t = alloc_nursery(ctx, 4);
@@ -705,7 +705,7 @@ pub(crate) fn dp_httph(ctx: &mut ProcCtx, bin_slot: *const u64, packet: &[u8]) -
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, NIL, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     fr[2] = if field_term_is_atom {
         atom_intern(HTTP_FIELDS[(idx - 1) as usize].as_bytes())
     } else {
@@ -715,7 +715,7 @@ pub(crate) fn dp_httph(ctx: &mut ProcCtx, bin_slot: *const u64, packet: &[u8]) -
     let orig = bytes_to_new_bin(ctx, name);
     let mut fr2 = [0u64, 1, orig];
     fr2[0] = ctx.roots_head;
-    ctx.roots_head = fr2.as_ptr() as u64;
+    ctx.roots_head = fr2.as_mut_ptr() as u64;
     let h = alloc_nursery(ctx, 6);
     unsafe {
         *h = (5 << 8) | KIND_TUPLE;

@@ -304,7 +304,7 @@ pub(crate) fn module_info_item(ctx: &mut ProcCtx, m: u64, item: u64) -> u64 {
             let saved = ctx.roots_head;
             let mut fr = [0u64, 2, NIL, 0];
             fr[0] = saved;
-            ctx.roots_head = fr.as_ptr() as u64;
+            ctx.roots_head = fr.as_mut_ptr() as u64;
             for &(f, a) in fs.iter().rev() {
                 let t = alloc_nursery(ctx, 3);
                 unsafe {
@@ -596,7 +596,7 @@ pub extern "C" fn mana_rt_code_is_loaded(ctx: *mut ProcCtx, m: u64) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     for &b in b"native".iter().rev() {
         let cell = alloc_nursery(ctx, 2);
         unsafe {

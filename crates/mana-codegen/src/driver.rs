@@ -112,6 +112,53 @@ pub struct CompileStats {
     pub misses: usize,
 }
 
+fn check_program(units: &[ModuleUnit], entry: &FunName) -> CgResult<()> {
+    if entry.arity != 0 {
+        return Err(format!(
+            "entry function {}/{} must have arity 0",
+            entry.name, entry.arity
+        ));
+    }
+    {
+        let mut names = HashSet::new();
+        for u in units {
+            if !names.insert(&u.summary.name) {
+                return Err(format!(
+                    "module '{}' provided more than once",
+                    u.summary.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes the missing report of `compile_program` and generates no code. The
+/// mix task repeats this until no module is missing.
+pub fn discover_program(
+    units: &[ModuleUnit],
+    entry_mod: &str,
+    entry: &FunName,
+    poisoned: &HashMap<String, String>,
+    seed_exports: &[String],
+    project_modules: &[String],
+    missing_report: Option<&Path>,
+    logger: bool,
+) -> CgResult<()> {
+    check_program(units, entry)?;
+    reachable_funs(
+        units,
+        entry_mod,
+        entry,
+        poisoned,
+        seed_exports,
+        project_modules,
+        missing_report,
+        logger,
+    )?;
+    Ok(())
+}
+
 /// Compile a program to one object file per module in `out_dir`. Returns
 /// the object paths. The compiler compiles only the functions that are
 /// reachable from `entry` (closed world). A C `main` (init ctx, call entry)
@@ -145,23 +192,7 @@ pub fn compile_program(
     missing_report: Option<&Path>,
     logger: bool,
 ) -> CgResult<(Vec<PathBuf>, CompileStats)> {
-    if entry.arity != 0 {
-        return Err(format!(
-            "entry function {}/{} must have arity 0",
-            entry.name, entry.arity
-        ));
-    }
-    {
-        let mut names = HashSet::new();
-        for u in units {
-            if !names.insert(&u.summary.name) {
-                return Err(format!(
-                    "module '{}' provided more than once",
-                    u.summary.name
-                ));
-            }
-        }
-    }
+    check_program(units, entry)?;
     let t = std::time::Instant::now();
     let Reach {
         funs: reachable,
@@ -343,6 +374,20 @@ fn print_warnings(warnings: &[String]) {
     }
 }
 
+/// The CPU and its features. A program must run on other machines than the one
+/// that builds it, so the default is the baseline of the architecture.
+/// `MANA_NATIVE_CPU` selects the CPU of this machine.
+pub(crate) fn target_cpu() -> (String, String) {
+    if std::env::var_os("MANA_NATIVE_CPU").is_some() {
+        (
+            TargetMachine::get_host_cpu_name().to_string(),
+            TargetMachine::get_host_cpu_features().to_string(),
+        )
+    } else {
+        ("generic".to_string(), String::new())
+    }
+}
+
 pub(crate) fn action_key(
     cache: &ObjCache,
     m: &ModuleSummary,
@@ -362,6 +407,8 @@ pub(crate) fn action_key(
     h.update(b"mana-action-v3\0");
     h.update(&cache.tool_hash);
     h.update(TargetMachine::get_default_triple().as_str().to_bytes());
+    let (cpu, features) = target_cpu();
+    h.update(format!("{cpu} {features}\0").as_bytes());
     h.update(b"O2/PIC\0");
     h.update(source_hash);
     h.update(b"\0include\0");

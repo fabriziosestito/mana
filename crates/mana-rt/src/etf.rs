@@ -571,7 +571,7 @@ pub extern "C" fn mana_rt_binary_to_term(ctx: *mut ProcCtx, bin: u64, opts: u64)
         let saved = ctx.roots_head;
         let mut fr = [0u64, 1, term];
         fr[0] = saved;
-        ctx.roots_head = fr.as_ptr() as u64;
+        ctx.roots_head = fr.as_mut_ptr() as u64;
         let t = alloc_nursery(ctx, 3);
         unsafe {
             *t = (2 << 8) | KIND_TUPLE;

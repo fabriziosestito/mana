@@ -20,7 +20,7 @@ fmt-check:
 
 # BEAM-as-oracle conformance suite — the correctness gate.
 test-conformance: build
-	cd test/conformance && MANA_BIN=$(BIN) mix test
+	cd test/conformance && MANA_BIN=$(BIN) mix test $(TEST_ARGS)
 
 # run every benchmark suite natively and on BEAM; SUITE=Classic|Str|Ecto
 SUITE ?= Classic Str Ecto Io Http Phx Zlib Ws Json

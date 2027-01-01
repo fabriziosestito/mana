@@ -10,13 +10,14 @@ if programs == [] do
 end
 
 # ExUnit runs modules concurrently, not the tests of one module.
-for program <- programs do
+for {program, index} <- Enum.with_index(programs) do
   defmodule Module.concat(ConformanceTest, program) do
     use ExUnit.Case, async: true
 
     # The stdlib programs chase and compile about 200 beams on a cold cache.
     @moduletag timeout: 900_000
     @moduletag program: program
+    @moduletag shard: Conformance.shard(index)
 
     test "native output matches BEAM", %{program: program} do
       app = Conformance.compile("#{program}.go/0", "mana_conf_#{program}")
@@ -25,8 +26,10 @@ for program <- programs do
       assert status == 0, "native #{program} crashed (exit #{status}):\n#{native}"
       {beam_out, 0} = Conformance.run_on_beam(program)
 
-      assert normalize(native) == normalize(beam_out),
-             "output diverges from BEAM for #{program}"
+      {native, beam_out} = {normalize(native), normalize(beam_out)}
+
+      assert native == beam_out,
+             "output diverges from BEAM for #{program}:\n#{Conformance.diff(native, beam_out)}"
     end
 
     defp normalize(s) do
@@ -39,12 +42,13 @@ for program <- programs do
   end
 end
 
-for program <- ["Conf.Exit", "Conf.AppEnd", "Conf.LogEnd"] do
+for {program, index} <- Enum.with_index(["Conf.Exit", "Conf.AppEnd", "Conf.LogEnd"]) do
   defmodule Module.concat([ConformanceTest, program, Ends]) do
     use ExUnit.Case, async: true
 
     @moduletag timeout: 900_000
     @moduletag program: program
+    @moduletag shard: Conformance.shard(index)
 
     test "every end has the output and the exit status of BEAM", %{program: program} do
       app = Conformance.compile("#{program}.go/0", "mana_ends_#{program}")
@@ -67,6 +71,7 @@ defmodule ConformanceTest.Native do
   use ExUnit.Case, async: true
 
   @moduletag timeout: 900_000
+  @moduletag shard: Conformance.shard(3)
 
   test "a stack overflow ends the program with a message" do
     app = Conformance.compile("StackOverflow.main/0", "mana_stack_overflow")
@@ -127,6 +132,7 @@ defmodule ConformanceTest.BootApp do
   use ExUnit.Case, async: true
 
   @moduletag timeout: 900_000
+  @moduletag shard: Conformance.shard(4)
 
   @boot_app Path.expand("../boot_app", __DIR__)
 
@@ -186,6 +192,7 @@ defmodule ConformanceTest.PhxApp do
   use ExUnit.Case, async: true
 
   @moduletag timeout: 900_000
+  @moduletag shard: Conformance.shard(5)
 
   test "phx_app --app serves the landing page identically on both runtimes" do
     phx_dir = Path.expand("../../../examples/phoenix/phx_app", __DIR__)

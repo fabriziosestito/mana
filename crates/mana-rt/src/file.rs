@@ -8,7 +8,7 @@ pub(crate) fn bytes_to_byte_list(ctx: &mut ProcCtx, bytes: &[u8]) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     for &b in bytes.iter().rev() {
         let cell = alloc_nursery(ctx, 2);
         unsafe {
@@ -83,7 +83,7 @@ pub(crate) fn pair_term(ctx: &mut ProcCtx, tag: &[u8], v: u64) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, v];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let p = alloc_nursery(ctx, 3);
     unsafe {
         *p = (2 << 8) | KIND_TUPLE;
@@ -117,7 +117,7 @@ pub(crate) fn civil_datetime(ctx: &mut ProcCtx, secs: i64) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, NIL, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let dt = alloc_nursery(ctx, 4);
     unsafe {
         *dt = (3 << 8) | KIND_TUPLE;

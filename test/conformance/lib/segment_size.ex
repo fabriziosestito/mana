@@ -1,6 +1,7 @@
 defmodule Conf.SegmentSize do
   @moduledoc """
-  The size of a segment in a binary that the program builds.
+  The size of a segment in a binary that the program builds. BEAM crashes on
+  x86-64 Linux for sizes such as `1 <<< 57`, so they are not here.
   """
 
   import Bitwise
@@ -14,11 +15,6 @@ defmodule Conf.SegmentSize do
       2,
       3,
       4,
-      1 <<< 40,
-      1 <<< 54,
-      1 <<< 55,
-      1 <<< 57,
-      1 <<< 60,
       1 <<< 70,
       -(1 <<< 70),
       :a,
@@ -30,7 +26,7 @@ defmodule Conf.SegmentSize do
       IO.inspect({size, attempt(fn -> <<0, bin::binary-size(size), 1>> end)})
     end
 
-    for size <- [-1, 0, 1, 2, 9, 1 <<< 57, 1 <<< 70, :a] do
+    for size <- [-1, 0, 1, 2, 9, 1 <<< 70, :a] do
       IO.inspect({size, attempt(fn -> <<7::size(size)-unit(8)>> end)})
     end
 

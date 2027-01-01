@@ -143,8 +143,10 @@ defmodule Mix.Tasks.Mana.Compile do
 
     have = MapSet.new(cores, &core_module/1)
 
+    manifest = read_manifest(out)
+
     {cores, have} =
-      Enum.reduce(read_manifest(out), {cores, have}, fn core, {cs, hv} ->
+      Enum.reduce(manifest, {cores, have}, fn core, {cs, hv} ->
         m = core_module(core)
 
         cond do
@@ -167,7 +169,9 @@ defmodule Mix.Tasks.Mana.Compile do
 
     logger = if Keyword.get(opts, :logger, opts[:app] == true), do: ["--logger"], else: []
     flags = native_args ++ seed_args ++ project_args ++ logger
-    compile_loop(manac, mod, fun, arity, app, cores, out, MapSet.new(), 400, flags, cut, have)
+    # The manifest of the last build is most often complete.
+    mode = if manifest == [], do: :discover, else: :compile
+    compile_loop(mode, manac, mod, fun, arity, app, cores, out, MapSet.new(), 400, flags, cut, have)
   end
 
   # The modules of the project and of its dependencies.
@@ -209,7 +213,7 @@ defmodule Mix.Tasks.Mana.Compile do
       {libs, lines, mods} =
         Enum.reduce(entries, {[], [], []}, fn %{module: mod, src: src, dep_path: dp},
                                               {libs, lines, mods} ->
-          lib = build_native_crate!(Path.join(dp, src), mod)
+          lib = build_native_crate!(Path.join(dp, src), mod, out)
 
           fn_lines =
             for {fun, ar} <- native_exports(mod) do
@@ -255,24 +259,27 @@ defmodule Mix.Tasks.Mana.Compile do
     end
   end
 
-  defp build_native_crate!(crate_dir, mod) do
+  defp build_native_crate!(crate_dir, mod, out) do
     unless File.dir?(crate_dir) do
       Mix.raise("native crate dir missing: #{crate_dir}")
     end
 
     Mix.shell().info("==> cargo build --release (native #{mod}) in #{crate_dir}")
 
-    {out, status} =
-      System.cmd("cargo", ["build", "--release"],
-        cd: crate_dir,
-        stderr_to_stdout: true
-      )
+    # cargo replaces the library also if nothing has changed. So a concurrent
+    # build must not link the original.
+    Mix.Project.with_build_lock(fn ->
+      {output, status} =
+        System.cmd("cargo", ["build", "--release"], cd: crate_dir, stderr_to_stdout: true)
 
-    if status != 0, do: Mix.raise("cargo build failed for #{crate_dir}:\n#{out}")
+      if status != 0, do: Mix.raise("cargo build failed for #{crate_dir}:\n#{output}")
 
-    lib = Path.join([crate_dir, "target", "release", "lib#{mod}.a"])
-    unless File.exists?(lib), do: Mix.raise("native static lib not found: #{lib}")
-    lib
+      lib = Path.join([crate_dir, "target", "release", "lib#{mod}.a"])
+      unless File.exists?(lib), do: Mix.raise("native static lib not found: #{lib}")
+      copy = Path.join(out, Path.basename(lib))
+      File.cp!(lib, copy)
+      copy
+    end)
   end
 
   defp native_exports(mod) do
@@ -286,7 +293,9 @@ defmodule Mix.Tasks.Mana.Compile do
     end)
   end
 
-  defp compile_loop(manac, mod, fun, arity, app, cores, out, tried, fuel, flags, cut, have) do
+  # Code for an incomplete set of modules is useless, because a new module changes
+  # what the others reach. So `:discover` finds the modules first.
+  defp compile_loop(mode, manac, mod, fun, arity, app, cores, out, tried, fuel, flags, cut, have) do
     report = Path.join(out, "missing")
     # A manac run that fails early writes no report.
     File.rm(report)
@@ -295,7 +304,7 @@ defmodule Mix.Tasks.Mana.Compile do
 
     args =
       ["--entry", "#{mod}:#{fun}/#{arity}", "-o", app, "--missing-report", report] ++
-        flags ++ cores
+        if(mode == :discover, do: ["--discover"], else: []) ++ flags ++ cores
 
     t0 = System.monotonic_time(:millisecond)
     {output, status} = System.cmd(manac, args, stderr_to_stdout: true)
@@ -309,7 +318,7 @@ defmodule Mix.Tasks.Mana.Compile do
       time = Enum.find(String.split(output, "\n"), &String.starts_with?(&1, "manac: time:"))
 
       IO.puts(
-        "mana-loop: status=#{status} cores=#{length(cores)} chars_int=#{chars} fuel=#{fuel} ms=#{ms}#{if time, do: " | " <> time, else: ""}"
+        "mana-loop: #{mode} status=#{status} cores=#{length(cores)} chars_int=#{chars} fuel=#{fuel} ms=#{ms}#{if time, do: " | " <> time, else: ""}"
       )
     end
 
@@ -322,7 +331,7 @@ defmodule Mix.Tasks.Mana.Compile do
 
         {pulled, tried, have} = pull_all(candidates, out, cut, tried, have, " (dynamic)")
 
-        if pulled == [] or fuel == 0 do
+        if mode == :compile and (pulled == [] or fuel == 0) do
           print_warnings(output, cut)
 
           cond do
@@ -345,6 +354,7 @@ defmodule Mix.Tasks.Mana.Compile do
           :ok
         else
           compile_loop(
+            if(pulled == [] or fuel == 0, do: :compile, else: :discover),
             manac,
             mod,
             fun,
@@ -353,7 +363,7 @@ defmodule Mix.Tasks.Mana.Compile do
             pulled ++ cores,
             out,
             tried,
-            fuel - 1,
+            max(fuel - 1, 0),
             flags,
             cut,
             have
@@ -373,6 +383,7 @@ defmodule Mix.Tasks.Mana.Compile do
         end
 
         compile_loop(
+          :discover,
           manac,
           mod,
           fun,

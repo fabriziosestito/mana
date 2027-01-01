@@ -90,7 +90,7 @@ mod effects;
 mod natives;
 mod reach;
 
-pub use driver::{compile_program, CompileStats, ObjCache};
+pub use driver::{compile_program, discover_program, CompileStats, ObjCache};
 pub use mana_abi::BIF_MODULES;
 pub use reach::{set_native_manifest, NativeFn, NativeManifest};
 

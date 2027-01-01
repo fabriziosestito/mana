@@ -105,7 +105,7 @@ pub extern "C" fn mana_rt_map_put(ctx: *mut ProcCtx, key: u64, val: u64, m: u64)
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, key, val, m];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let newp = alloc_nursery(ctx, 1 + 2 * (n + 1));
     ctx.roots_head = saved;
     let (key, val, m) = (fr[2], fr[3], fr[4]);
@@ -162,7 +162,7 @@ pub extern "C" fn mana_rt_map_remove(ctx: *mut ProcCtx, key: u64, m: u64) -> u64
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, m];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let newp = alloc_nursery(ctx, 1 + 2 * (n - 1));
     ctx.roots_head = saved;
     let m = fr[2];
@@ -206,7 +206,7 @@ pub extern "C" fn mana_rt_map_from_list(ctx: *mut ProcCtx, list: u64) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 1, list];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let newp = alloc_nursery(ctx, 1 + 2 * n);
     ctx.roots_head = saved;
     let list = fr[2];
@@ -248,7 +248,7 @@ pub extern "C" fn mana_rt_map_update_exact(ctx: *mut ProcCtx, key: u64, val: u64
     let saved = ctxr.roots_head;
     let mut fr = [0u64, 2, val, m];
     fr[0] = saved;
-    ctxr.roots_head = fr.as_ptr() as u64;
+    ctxr.roots_head = fr.as_mut_ptr() as u64;
     let newp = alloc_nursery(ctxr, 1 + 2 * n);
     ctxr.roots_head = saved;
     let (val, m) = (fr[2], fr[3]);
@@ -285,7 +285,7 @@ pub extern "C" fn mana_rt_map_merge(ctx: *mut ProcCtx, m1: u64, m2: u64) -> u64 
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, m1, m2];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let newp = alloc_nursery(ctx, 1 + 2 * (n1 + n2));
     ctx.roots_head = saved;
     let (m1, m2) = (fr[2], fr[3]);
@@ -347,7 +347,7 @@ pub extern "C" fn mana_rt_map_keys(ctx: *mut ProcCtx, m: u64, vals: u64) -> u64 
     let saved = ctx.roots_head;
     let mut fr = [0u64, 2, m, NIL];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     for i in (0..n).rev() {
         let cell = alloc_nursery(ctx, 2);
         let (p, _) = map_parts(fr[2]).unwrap();
@@ -381,7 +381,7 @@ pub extern "C" fn mana_rt_map_take(ctx: *mut ProcCtx, key: u64, m: u64) -> u64 {
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, key, m, v];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let removed = mana_rt_map_remove(ctx as *mut ProcCtx, fr[2], fr[3]);
     if removed == EXC_SENTINEL {
         ctx.roots_head = saved;
@@ -414,7 +414,7 @@ pub extern "C" fn mana_rt_maps_update_with(ctx: *mut ProcCtx, key: u64, fun: u64
     let saved = ctxr.roots_head;
     let mut fr = [0u64, 4, key, m, fun, old];
     fr[0] = saved;
-    ctxr.roots_head = fr.as_ptr() as u64;
+    ctxr.roots_head = fr.as_mut_ptr() as u64;
     let c1 = alloc_nursery(ctxr, 2);
     unsafe {
         *c1 = fr[5];
@@ -471,7 +471,7 @@ pub extern "C" fn mana_rt_maps_with(ctx: *mut ProcCtx, keys: u64, m: u64, keep: 
     let saved = ctxr.roots_head;
     let mut fr = [0u64, 3, m, NIL, keys];
     fr[0] = saved;
-    ctxr.roots_head = fr.as_ptr() as u64;
+    ctxr.roots_head = fr.as_mut_ptr() as u64;
     let mut acc = {
         let e = alloc_nursery(ctxr, 1);
         unsafe { *e = KIND_MAP };
@@ -519,7 +519,7 @@ pub extern "C" fn mana_rt_maps_merge_with(ctx: *mut ProcCtx, fun: u64, m1: u64, 
     let saved = ctx.roots_head;
     let mut fr = [0u64, 3, fun, m1, m2];
     fr[0] = saved;
-    ctx.roots_head = fr.as_ptr() as u64;
+    ctx.roots_head = fr.as_mut_ptr() as u64;
     let n2 = map_parts(fr[4]).unwrap().1;
     for i in 0..n2 {
         let (p2, _) = map_parts(fr[4]).unwrap();
@@ -530,7 +530,7 @@ pub extern "C" fn mana_rt_maps_merge_with(ctx: *mut ProcCtx, fun: u64, m1: u64, 
         } else {
             let mut fr2 = [0u64, 3, k, existing, v2];
             fr2[0] = ctx.roots_head;
-            ctx.roots_head = fr2.as_ptr() as u64;
+            ctx.roots_head = fr2.as_mut_ptr() as u64;
             let c = alloc_nursery(ctx, 6);
             ctx.roots_head = fr2[0];
             unsafe {
