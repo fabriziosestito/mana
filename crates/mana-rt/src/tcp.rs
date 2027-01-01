@@ -1099,6 +1099,15 @@ fn recv_refusal(entry: &mut SockEntry, pid: usize, want: usize) -> Option<u64> {
     Some(atom_intern(reason))
 }
 
+/// Waits until the messages of a pump on another scheduler are with their owner. A
+/// pump does not block, so the wait is short. A pump that sees the end of the stream
+/// removes the socket before it sends `tcp_closed`, and only `CLOSES` tells that.
+fn wait_for_pump(idx: usize) {
+    while SOCKETS.lock().get(idx).is_some_and(|e| e.pumping) || CLOSES.load(Ordering::SeqCst) != 0 {
+        std::thread::yield_now();
+    }
+}
+
 /// Starts to send messages after the mode of a passive socket has changed.
 fn start_active(ctx: &mut ProcCtx, idx: usize, always: bool) {
     ensure_registered_active(ctx, idx);
@@ -1109,11 +1118,8 @@ fn start_active(ctx: &mut ProcCtx, idx: usize, always: bool) {
         Notifier::new(ctx.global).wake_all();
     } else {
         active_pump(ctx, idx);
-        // Another scheduler can be in the pump of this socket. A pump does not
-        // block, so the wait is short.
-        while SOCKETS.lock().get(idx).is_some_and(|e| e.pumping) {
-            std::thread::yield_now();
-        }
+        // Another scheduler can be in the pump of this socket.
+        wait_for_pump(idx);
     }
 }
 
@@ -1136,9 +1142,7 @@ fn controlling_process(ctx: &mut ProcCtx, idx: usize, pid: usize) -> u64 {
         std::mem::replace(&mut entry.opts.active, ActiveMode::Passive)
     };
     // A pump that took data before the change still sends it to this process.
-    while SOCKETS.lock().get(idx).is_some_and(|e| e.pumping) || CLOSES.load(Ordering::SeqCst) != 0 {
-        std::thread::yield_now();
-    }
+    wait_for_pump(idx);
     let (tcp, tcp_closed) = (atom_intern(b"tcp"), atom_intern(b"tcp_closed"));
     let mut moved = Vec::new();
     let mut closed = false;
