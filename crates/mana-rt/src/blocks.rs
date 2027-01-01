@@ -7,6 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::ops::Range;
 
 use super::*;
@@ -189,31 +190,58 @@ impl Batch {
 /// The number of pins so far.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) const NO_PIN: u64 = u64::MAX;
+const NO_PIN: u64 = u64::MAX;
 
 /// Keeps every block alive that has an owner now or gets one while the pin is
 /// alive. A scan of a table holds one instead of a root for each row. The
 /// process must not suspend, because the pin belongs to the scheduler.
 pub(crate) struct Pin {
-    slot: &'static AtomicU64,
-    outer: u64,
+    pins: &'static Pins,
+    /// Another thread must not drop it.
+    scheduler: PhantomData<*const ()>,
+}
+
+/// The pins of one scheduler. Only its thread changes them.
+pub(crate) struct Pins {
+    /// The epoch of the first pin of those that are alive, or `NO_PIN`.
+    epoch: AtomicU64,
+    alive: AtomicUsize,
+}
+
+impl Pins {
+    pub(crate) fn new() -> Pins {
+        Pins {
+            epoch: AtomicU64::new(NO_PIN),
+            alive: AtomicUsize::new(0),
+        }
+    }
 }
 
 impl Pin {
     pub(crate) fn new(ctx: &ProcCtx) -> Pin {
-        let slot = &ctx.global.scheds[ctx.sched_id].pin;
-        let outer = slot.load(Ordering::SeqCst);
-        // Before the scan takes the lock of the table. A drop of one of its rows
-        // comes after that lock, so it reads this epoch or a later one.
-        let epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-        slot.store(epoch.min(outer), Ordering::SeqCst);
-        Pin { slot, outer }
+        Pin::among(&ctx.global.scheds[ctx.sched_id].pins)
+    }
+
+    fn among(pins: &'static Pins) -> Pin {
+        if pins.alive.fetch_add(1, Ordering::Relaxed) == 0 {
+            // Before the scan takes the lock of the table. A drop of one of its rows
+            // comes after that lock, so it reads this epoch or a later one.
+            let epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+            pins.epoch.store(epoch, Ordering::SeqCst);
+        }
+        Pin {
+            pins,
+            scheduler: PhantomData,
+        }
     }
 }
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        self.slot.store(self.outer, Ordering::SeqCst);
+        // The pins can end in any order.
+        if self.pins.alive.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.pins.epoch.store(NO_PIN, Ordering::SeqCst);
+        }
     }
 }
 
@@ -269,7 +297,7 @@ impl Suspects {
     }
 
     pub(crate) fn mark_pinned(&mut self, g: &Global) {
-        let pins = g.scheds.iter().map(|s| s.pin.load(Ordering::SeqCst));
+        let pins = g.scheds.iter().map(|s| s.pins.epoch.load(Ordering::SeqCst));
         let oldest = pins.min().unwrap_or(NO_PIN);
         for i in 0..self.blocks.len() {
             if self.blocks[i].epoch >= oldest {
@@ -352,5 +380,21 @@ impl TermMap {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         self.0.values().map(|(k, v)| (k.term(), v.term()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_outlives_an_older_one() {
+        let pins: &Pins = Box::leak(Box::new(Pins::new()));
+        let first = Pin::among(pins);
+        let second = Pin::among(pins);
+        drop(first);
+        assert_ne!(pins.epoch.load(Ordering::SeqCst), NO_PIN);
+        drop(second);
+        assert_eq!(pins.epoch.load(Ordering::SeqCst), NO_PIN);
     }
 }
