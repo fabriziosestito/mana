@@ -233,6 +233,10 @@ defmodule Conf.MatchSpec do
           {:or, true, bad},
           {:or, 5, true},
           {:not, 5},
+          {:is_record, 1, "a", 1},
+          {:is_record, 1, :a, -1},
+          {:is_record, 1, :a, :b},
+          {:is_record, {{:x}}, :x, 1},
           {:xor, true, bad},
           {{{:binary_part, :"$2", 0, 1}, {:map_get, :a, :"$2"}, {:element, 9, :"$_"}}},
           {{{:is_map_key, :a, :"$2"}, :"$_", :"$$"}}

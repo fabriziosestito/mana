@@ -574,9 +574,13 @@ fn call_in_place<'h>(heap: &'h Heap, op: Op, mark: Mark) -> Option<Term<'h>> {
         Op::IsFunction if args.len() == 1 => test(a.fun_arity().is_some()),
         Op::IsFunction => test(a.fun_arity() == Some(b.as_size()?)),
         Op::IsRecord => {
-            let size = args[2].as_size()?;
+            b.as_atom()?;
+            let size = args[2].as_small()?;
             let fields = a.as_tuple();
-            test(fields.is_some_and(|f| f.len() == size && f.first().is_some_and(|f| f.is(b))))
+            test(
+                fields
+                    .is_some_and(|f| f.len() as i64 == size && f.first().is_some_and(|f| f.is(b))),
+            )
         }
         Op::Not => test(!a.as_bool()?),
         Op::Xor => test(a.as_bool()? != b.as_bool()?),
