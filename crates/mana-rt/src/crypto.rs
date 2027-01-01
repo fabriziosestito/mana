@@ -580,3 +580,22 @@ pub extern "C" fn mana_rt_adler32_combine(ctx: *mut ProcCtx, a: u64, b: u64, len
         Ok((((high << 16) | low) << 3) | TAG_SMALL)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::HASHES;
+
+    /// The vectors of RFC 1320.
+    #[test]
+    fn md4() {
+        let md4 = HASHES.iter().find(|h| h.name == "md4").unwrap();
+        for (data, hex) in [
+            ("", "31d6cfe0d16ae931b73c59d7e0c089c0"),
+            ("abc", "a448017aaf21d8525fc10ae87aa6729d"),
+        ] {
+            let digest = md4.digest(data.as_bytes(), md4.size);
+            let text: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(text, hex);
+        }
+    }
+}

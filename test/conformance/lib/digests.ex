@@ -1,7 +1,10 @@
 defmodule Conf.Digests do
-  @moduledoc "The hash and MAC algorithms of :crypto, their streams and their errors."
+  @moduledoc """
+  The hash and MAC algorithms of :crypto, their streams and their errors. The
+  OpenSSL of some BEAM builds lacks md4, so a unit test of mana-rt covers it.
+  """
 
-  @hashes [:md4, :md5, :ripemd160, :sha, :sha224, :sha256, :sha384, :sha512, :sha512_224, :sha512_256] ++
+  @hashes [:md5, :ripemd160, :sha, :sha224, :sha256, :sha384, :sha512, :sha512_224, :sha512_256] ++
             [:sha3_224, :sha3_256, :sha3_384, :sha3_512, :blake2b, :blake2s, :sm3]
 
   def go do

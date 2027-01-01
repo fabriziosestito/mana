@@ -66,12 +66,14 @@ defmodule Conf.Links do
     a =
       :erlang.spawn(fn ->
         :erlang.process_flag(:trap_exit, false)
+        receive do: (:monitored -> :ok)
         b = :erlang.spawn_link(fn -> exit(:boom) end)
         send(me, {:b_is, b})
         waiter()
       end)
 
     aref = :erlang.monitor(:process, a)
+    send(a, :monitored)
 
     receive do
       {:b_is, _} -> :ok
