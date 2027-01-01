@@ -572,7 +572,15 @@ fn call_in_place<'h>(heap: &'h Heap, op: Op, mark: Mark) -> Option<Term<'h>> {
         Op::IsBinary => test(a.as_bytes().is_some()),
         Op::IsBoolean => test(a.as_bool().is_some()),
         Op::IsFunction if args.len() == 1 => test(a.fun_arity().is_some()),
-        Op::IsFunction => test(a.fun_arity() == Some(b.as_size()?)),
+        Op::IsFunction => {
+            if !b.is_integer() || b.compare(Term::size(0), true).is_lt() {
+                return None;
+            }
+            test(
+                a.fun_arity()
+                    .is_some_and(|arity| b.as_size() == Some(arity)),
+            )
+        }
         Op::IsRecord => {
             b.as_atom()?;
             let size = args[2].as_small()?;
