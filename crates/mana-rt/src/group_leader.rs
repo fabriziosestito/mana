@@ -41,7 +41,8 @@ pub extern "C" fn mana_rt_set_group_leader(ctx: *mut ProcCtx, leader: u64, pid: 
     let (Some(leader_id), Some(id)) = (pid_id(leader), pid_id(pid)) else {
         return raise_badarg(ctx);
     };
-    let Some(cell) = proc_ref(ctx.global, id) else {
+    // A process that has sent its exit signals can still be in the table.
+    let Some(cell) = proc_ref(ctx.global, id).filter(|_| is_open(ctx.global, id)) else {
         return raise_badarg(ctx);
     };
     let own = *SERVER.lock() == Some(leader_id);
