@@ -573,9 +573,12 @@ pub extern "C" fn mana_rt_binary_to_term(ctx: Ctx, bin: Arg, opts: Arg) -> Ret {
         match option.as_atom() {
             Some(b"safe") => safe = true,
             Some(b"used") => used = true,
-            _ => {}
+            _ => return heap.badarg(),
         }
         cur = rest;
+    }
+    if !cur.is_nil() {
+        return heap.badarg();
     }
     let mut d = EtfDec {
         buf: &bytes,

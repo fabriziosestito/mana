@@ -11,6 +11,7 @@ defmodule Conf.Etf do
 
   def go do
     references()
+    options()
     me = self()
     ref = make_ref()
 
@@ -60,6 +61,15 @@ defmodule Conf.Etf do
           <<131, 108, 1::32, 116, 2::32, 119, 1, "a", 97, 2, 119, 1, "a", 97, 2, 106>>
         ] do
       IO.inspect(badarg(fn -> :erlang.binary_to_term(bytes) end))
+    end
+  end
+
+  # An option that BEAM does not know must not be lost: it can be a misspelt `safe`.
+  defp options do
+    bytes = :erlang.term_to_binary(1)
+
+    for opts <- [[], [:safe, :safe], [:used, :safe], [:x], [:safe, :x], [:safe | :x], [x: 1], :x] do
+      IO.inspect({opts, badarg(fn -> :erlang.binary_to_term(bytes, opts) end)})
     end
   end
 
