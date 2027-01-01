@@ -333,3 +333,18 @@ defmodule ConformanceTest.PhxApp do
     read_body(c, buf <> more, len)
   end
 end
+
+# Conf.MapCollide only tests colliding keys while these hashes are equal.
+defmodule ConformanceTest.CollidingKeys do
+  use ExUnit.Case, async: true
+
+  @moduletag shard: Conformance.shard(0)
+
+  test "the colliding keys have one hash on BEAM" do
+    :erts_debug.set_internal_state(:available_internal_state, true)
+    hash = &:erts_debug.get_internal_state({:internal_hash, &1})
+    keys = CollidingKeys.keys(40)
+    assert length(Enum.uniq(keys)) == 40
+    assert [_] = keys |> Enum.map(hash) |> Enum.uniq()
+  end
+end

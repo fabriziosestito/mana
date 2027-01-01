@@ -97,17 +97,17 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
                 self.builder.position_at_end(slow);
                 let cs = match name {
-                    "=:=" | "=/=" => {
+                    "=:=" | "=/=" | "==" | "/=" => {
+                        let helper = match name {
+                            "==" | "/=" => "mana_rt_equal",
+                            _ => "mana_rt_eq_exact",
+                        };
                         let call = self
                             .builder
-                            .build_call(
-                                self.rt_tt_i64("mana_rt_eq_exact"),
-                                &[a.into(), b.into()],
-                                "eqx",
-                            )
+                            .build_call(self.rt_tt_i64(helper), &[a.into(), b.into()], "eqx")
                             .map_err(be)?;
                         let r = call_result(call)?.into_int_value();
-                        let want = if name == "=:=" { 1 } else { 0 };
+                        let want = matches!(name, "==" | "=:=") as u64;
                         self.builder.build_int_compare(
                             IntPredicate::EQ,
                             r,
@@ -585,20 +585,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 self.bool_term(c)
             }
             ("is_map", 1) => {
-                let c = self.kind_test(f, argv[0], |s, header| {
-                    let k = s
-                        .builder
-                        .build_and(header, s.i64t.const_int(0xff, false), "k")
-                        .map_err(be)?;
-                    s.builder
-                        .build_int_compare(
-                            IntPredicate::EQ,
-                            k,
-                            s.i64t.const_int(KIND_MAP, false),
-                            "k.m",
-                        )
-                        .map_err(be)
-                })?;
+                let c = self.is_map(f, argv[0])?;
                 self.bool_term(c)
             }
             _ => return Ok(None),

@@ -41,6 +41,7 @@ extern "C" {
     fn mana_rt_native_raise_badarg(ctx: *mut ProcCtx) -> u64;
     fn mana_rt_native_bin_parts(t: u64, out_ptr: *mut *const u8, out_len: *mut usize) -> u8;
     fn mana_rt_native_int_decimal(t: u64, out: *mut u8, cap: usize) -> usize;
+    fn mana_rt_native_map_pairs(t: u64, out: *mut [u64; 2], cap: usize) -> usize;
     fn mana_rt_map_from_list(ctx: *mut ProcCtx, list: u64) -> u64;
 }
 
@@ -103,7 +104,7 @@ impl Term {
         self.is_small() || self.is_bignum()
     }
     pub fn is_map(self) -> bool {
-        self.boxed_kind() == Some(KIND_MAP)
+        matches!(self.boxed_kind(), Some(KIND_MAP | KIND_MAP_TREE))
     }
     pub fn is_tuple(self) -> bool {
         self.boxed_kind() == Some(KIND_TUPLE)
@@ -178,20 +179,28 @@ impl Term {
     /// The map size. Precondition: `is_map()`.
     #[inline]
     pub fn map_size(self) -> usize {
-        (unsafe { *(self.0 as *const u64) } >> 8) as usize
+        let p = self.0 as *const u64;
+        if self.boxed_kind() == Some(KIND_MAP_TREE) {
+            return Term(unsafe { *p.add(1) }).as_small() as usize;
+        }
+        (unsafe { *p } >> 8) as usize
     }
-    /// The 0-based map key. The keys are stored in sorted order.
+    /// The keys and values of a map, in the order of `maps:to_list/1`. An
+    /// allocation through the [`Env`] can move them, so the iterator borrows it.
     /// Precondition: `is_map()`.
-    #[inline]
-    pub fn map_key(self, i: usize) -> Term {
-        Term(unsafe { *((self.0 as *const u64).add(1 + i)) })
-    }
-    /// The 0-based map value. The values are parallel to the keys.
-    /// Precondition: `is_map()`.
-    #[inline]
-    pub fn map_val(self, i: usize) -> Term {
+    pub fn map_pairs(self, _env: &Env) -> impl Iterator<Item = (Term, Term)> + '_ {
         let n = self.map_size();
-        Term(unsafe { *((self.0 as *const u64).add(1 + n + i)) })
+        let is_flat = self.boxed_kind() == Some(KIND_MAP);
+        let p = self.0 as *const u64;
+        let flat = is_flat.then(|| {
+            (0..n).map(move |i| unsafe { (Term(*p.add(1 + i)), Term(*p.add(1 + n + i))) })
+        });
+        let mut large = Vec::new();
+        if !is_flat {
+            large.resize(n, [0; 2]);
+            unsafe { mana_rt_native_map_pairs(self.0, large.as_mut_ptr(), n) };
+        }
+        (flat.into_iter().flatten()).chain(large.into_iter().map(|[k, v]| (Term(k), Term(v))))
     }
 }
 
@@ -306,9 +315,8 @@ impl Env {
         self.track(p as u64)
     }
 
-    /// A map from key/value handle pairs. The runtime sorts the keys and
-    /// removes duplicates. The semantics are those of `maps:from_list`: the
-    /// last value wins.
+    /// A map from key/value handle pairs. Of equal keys, the last one wins, as with
+    /// `maps:from_list`.
     pub fn map(&mut self, pairs: &[(H, H)]) -> H {
         let tuples: Vec<H> = pairs.iter().map(|&(k, v)| self.tuple(&[k, v])).collect();
         let list = self.list(&tuples);

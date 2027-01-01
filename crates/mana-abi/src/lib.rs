@@ -50,8 +50,21 @@ pub const fn fun_captures(header: u64) -> usize {
 }
 /// `[header(limbs<<9 | sign<<8 | 3) | limbs...]`, normalized.
 pub const KIND_BIGNUM: u64 = 3;
-/// Flatmap: `[header(n<<8 | 4) | k1..kn | v1..vn]`, keys in term order.
+/// Map of at most `MAP_FLAT_MAX` keys: `[header(n<<8 | 4) | k1..kn | v1..vn]`,
+/// keys in term order.
 pub const KIND_MAP: u64 = 4;
+/// The most keys of a flat map, as on BEAM. A map with more is a tree.
+pub const MAP_FLAT_MAX: usize = 32;
+/// Root of a map with more than `MAP_FLAT_MAX` keys:
+/// `[header | size (small) | keys | values | children]`. Header bits 8-23 mark
+/// the slots that hold a pair, bits 24-39 the slots that hold a child.
+pub const KIND_MAP_TREE: u64 = 12;
+/// Node below the root: `[header | keys | values | children]`. Never a term of
+/// the program.
+pub const KIND_MAP_NODE: u64 = 6;
+/// The only bit that differs between `KIND_MAP` and `KIND_MAP_TREE`, so
+/// `(kind | MAP_TREE_BIT) == KIND_MAP_TREE` tests for both.
+pub const MAP_TREE_BIT: u64 = 8;
 /// Byte binary: `[header(bytes<<8 | 5) | data words]`.
 pub const KIND_BIN: u64 = 5;
 /// Sub-binary view: `[header(len<<8 | 13) | parent | offset]`.
@@ -216,6 +229,8 @@ mod tests {
             KIND_FUN,
             KIND_BIGNUM,
             KIND_MAP,
+            KIND_MAP_TREE,
+            KIND_MAP_NODE,
             KIND_BIN,
             KIND_SUBBIN,
         ] {
@@ -224,5 +239,7 @@ mod tests {
         assert_ne!(EXC_SENTINEL, TAG_BOXED);
         assert_eq!(KIND_BIN ^ KIND_SUBBIN, SUBBIN_BIT);
         assert_eq!(KIND_BIN | SUBBIN_BIT, KIND_SUBBIN);
+        assert_eq!(KIND_MAP ^ KIND_MAP_TREE, MAP_TREE_BIT);
+        assert_eq!(KIND_MAP | MAP_TREE_BIT, KIND_MAP_TREE);
     }
 }

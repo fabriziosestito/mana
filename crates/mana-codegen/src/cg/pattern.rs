@@ -50,20 +50,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             }
             Pattern::Binary(segs) => self.match_binary(f, val, segs, scope, fail),
             Pattern::Map(pairs) => {
-                let is_map = self.kind_test(f, val, |s, header| {
-                    let k = s
-                        .builder
-                        .build_and(header, s.i64t.const_int(0xff, false), "k")
-                        .map_err(be)?;
-                    s.builder
-                        .build_int_compare(
-                            IntPredicate::EQ,
-                            k,
-                            s.i64t.const_int(KIND_MAP, false),
-                            "k.m",
-                        )
-                        .map_err(be)
-                })?;
+                let is_map = self.is_map(f, val)?;
                 self.branch_test(f, is_map, fail)?;
                 let slot = self.pattern_subject_slot(pat, val)?;
                 for (k, sub) in pairs {

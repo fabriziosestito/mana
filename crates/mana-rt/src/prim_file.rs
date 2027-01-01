@@ -324,9 +324,7 @@ pub(crate) fn raw_file(fd: u64) -> Option<std::io::Result<Arc<File>>> {
     if tag != atom_intern(b"file_descriptor") || module != atom_intern(b"prim_file") {
         return None;
     }
-    let (map, n) = map_parts(data)?;
-    let i = map_index(map, n, atom_intern(b"handle")).ok()?;
-    let handle = unsafe { *map.add(1 + n + i) };
+    let handle = MapRef::of(data)?.get(atom_intern(b"handle"))?;
     Some(open_handle(handle_arg(handle, FILE_TAG).ok()?))
 }
 

@@ -112,14 +112,13 @@ fn encode_term(env: &Env, t: Term, out: &mut Vec<u8>) -> Result<(), &'static [u8
     }
     if t.is_map() {
         out.push(b'{');
-        let n = t.map_size();
-        for i in 0..n {
+        for (i, (key, value)) in t.map_pairs(env).enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            write_key(env, t.map_key(i), out)?;
+            write_key(env, key, out)?;
             out.push(b':');
-            encode_term(env, t.map_val(i), out)?;
+            encode_term(env, value, out)?;
         }
         out.push(b'}');
         return Ok(());

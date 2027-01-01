@@ -121,3 +121,17 @@ pub extern "C" fn mana_rt_native_int_decimal(t: u64, out: *mut u8, cap: usize) -
         None => usize::MAX,
     }
 }
+
+/// Inspection. Writes the keys and values of a map into a caller-provided
+/// buffer, in the order of `maps:to_list/1`. Returns the size of the map, which
+/// can exceed `cap`, or `usize::MAX` if `t` is not a map.
+#[no_mangle]
+pub extern "C" fn mana_rt_native_map_pairs(t: u64, out: *mut [u64; 2], cap: usize) -> usize {
+    let Some(map) = MapRef::of(t) else {
+        return usize::MAX;
+    };
+    for (i, (key, value)) in map.entries(SlotOrder::Down).take(cap).enumerate() {
+        unsafe { *out.add(i) = [key, value] };
+    }
+    map.size()
+}

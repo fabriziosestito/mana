@@ -58,9 +58,17 @@ A term is one 64-bit word. The low 3 bits are the tag:
 | 0b110 | pid or reference (immediate) |
 | 0b111 | GC forwarding marker, never a term |
 
-A boxed object starts with a header word. The low 8 bits of the header give the kind: tuple (0), float (1), fun (2), bignum (3), map (4), binary (5), sub-binary view (13). A header must never have 0b111 in its low 3 bits, because the collector overwrites the header of a moved object with a forwarding pointer that carries this tag. This rules out kind 7.
+A boxed object starts with a header word. The low 8 bits of the header give the kind: tuple (0), float (1), fun (2), bignum (3), map (4), binary (5), node of a large map (6), root of a large map (12), sub-binary view (13). A header must never have 0b111 in its low 3 bits, because the collector overwrites the header of a moved object with a forwarding pointer that carries this tag. This rules out kind 7.
 
-A map is a flat array of keys in term order followed by the values. Lookup and update cost grows with the size of the map.
+A map of at most 32 keys is a flat array of keys in term order followed by the values. An update copies it.
+
+A map of more keys is a tree (`map_tree.rs`). Each node has 16 slots, and each 4 bits of the hash of a key select the slot one level further down. A slot is empty, holds a pair, or holds a child node for two keys or more. Two bitmaps in the header tell which. Keys with the same hash are in a flat map below the last level. An update copies only the nodes on the path to the key.
+
+The keys alone decide the form of a map and the nodes of its tree. So a removal that leaves 32 keys makes the map flat again, and a removal that leaves one pair in a node moves the pair up. Equality compares the words of the nodes and skips the nodes that both maps share.
+
+A small map literal with constant keys and values is a constant of the program. manac cannot hash a key, so the program builds the tree of a larger literal when it first needs it, and keeps it.
+
+The hash is that of BEAM (`map_hash.rs`), because the order of the entries follows from it. Keys, values, `maps:to_list/1`, `inspect`, and `term_to_binary/1` show a large map from the last slot to the first, and an iterator from the first to the last.
 
 An atom in the source is a static global, and the linker keeps one copy per name. The runtime adds atoms created at run time to a table that starts with the static ones. Two atoms are equal when their pointers are equal. Atoms are never freed.
 
@@ -259,10 +267,10 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 
 ## Known divergences from BEAM
 
-- The keys of a map are always in term order. BEAM uses another order for atom keys and for maps of more than 32 keys.
-- A map is a flat array (see [Term representation](#term-representation)), so an update copies the whole map. To build a map key by key takes quadratic time: 100,000 calls of `Map.put` take 4 s, and 0.03 s on BEAM. `Map.new` and `:maps.from_list` do not have this cost.
+- The keys of a map with at most 32 keys are in term order. BEAM orders atom keys by their place in the atom table.
+- In a map of more than 32 keys, keys that are or contain an atom, a pid, a reference, a fun, or a map come in another order than on BEAM, which hashes an address or an index.
 - If several keys of a `:=` update are missing, `{badkey, K}` names the first one in the source. The key that BEAM names depends on its atom table.
-- `module_info(attributes)` has no `vsn`, unless the source gives one, and lacks an attribute with a map or a large integer. `module_info(md5)` raises `badarg`.
+- `module_info(attributes)` has no `vsn`, unless the source gives one, and lacks an attribute with a large integer, or with a map that has more than 32 keys or a key other than an atom, a small integer, or `[]`. `module_info(md5)` raises `badarg`.
 - A function of OTP or Elixir is missing if no rule of [Reachability](#reachability) finds it, for example when both its module and its name come from input. The call raises `undef`.
 - The message of an `ArgumentError` from a BIF is only `argument error`. BEAM adds which argument is wrong.
 - `MANA_SCHEDULERS` is 1 by default, so `System.schedulers_online/0` is 1 and `Task.async_stream` runs one task at a time unless the program sets `max_concurrency`.

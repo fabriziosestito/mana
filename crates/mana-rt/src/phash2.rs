@@ -175,10 +175,10 @@ fn hash_boxed(t: u64, hash: &mut u32, pairs: &mut u32, work: &mut Vec<Work>) {
             step(hash, elems.len() as u32, 0, 9);
             work.extend(elems.iter().rev().map(|&e| Work::Term(e)));
         }
-        KIND_MAP => {
-            let n = (header >> 8) as usize;
-            step(hash, n as u32, 0, 16);
-            if n == 0 {
+        KIND_MAP | KIND_MAP_TREE => {
+            let map = MapRef::of(t).expect("a map");
+            step(hash, map.size() as u32, 0, 16);
+            if map.size() == 0 {
                 return;
             }
             work.push(Work::EndMap {
@@ -186,8 +186,7 @@ fn hash_boxed(t: u64, hash: &mut u32, pairs: &mut u32, work: &mut Vec<Work>) {
                 pairs: *pairs,
             });
             (*hash, *pairs) = (0, 0);
-            for i in 0..n {
-                let (key, value) = unsafe { (*p.add(1 + i), *p.add(1 + n + i)) };
+            for (key, value) in map.entries(SlotOrder::Up) {
                 work.extend([Work::EndPair, Work::Term(value), Work::Term(key)]);
             }
         }

@@ -33,11 +33,8 @@ impl HeapLimit {
     pub(crate) fn parse(t: u64) -> Option<HeapLimit> {
         let mut flags = HeapLimit::of_system().flags();
         let mut size = t;
-        if let Some((map, n)) = map_parts(t) {
-            let value = |key: &[u8]| {
-                let i = map_index(map, n, atom_intern(key)).ok()?;
-                Some(unsafe { *map.add(1 + n + i) })
-            };
+        if let Some(map) = MapRef::of(t) {
+            let value = |key: &[u8]| map.get(atom_intern(key));
             size = value(b"size")?;
             for (key, flag) in [
                 (&b"kill"[..], KILL),

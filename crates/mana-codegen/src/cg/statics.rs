@@ -31,8 +31,31 @@ pub(crate) fn is_static_term(e: &Expr) -> bool {
         Expr::Lit(l) => !matches!(l, Literal::Big(_)),
         Expr::Binary(segs) => binary_all_const(segs),
         Expr::Tuple(items) => items.iter().all(is_static_term),
+        Expr::Map {
+            pairs,
+            update: None,
+        } => {
+            pairs.iter().all(|(_, _, v)| is_static_term(v))
+                && flat_literal_keys(pairs).is_some_and(|(_, sorted)| sorted.len() <= MAP_FLAT_MAX)
+        }
         _ => false,
     }
+}
+
+/// The keys of a map literal as they are written, and sorted without duplicates.
+/// `None` if the order of a key is not known here.
+pub(crate) fn flat_literal_keys(
+    pairs: &[(Expr, MapAssoc, Expr)],
+) -> Option<(Vec<&Literal>, Vec<&Literal>)> {
+    let keys = pairs.iter().map(|(k, _, _)| match k {
+        Expr::Lit(l @ (Literal::Int(_) | Literal::Atom(_) | Literal::Nil)) => Some(l),
+        _ => None,
+    });
+    let keys: Vec<&Literal> = keys.collect::<Option<_>>()?;
+    let mut sorted = keys.clone();
+    sorted.sort_by(|a, b| lit_key_ord(a, b));
+    sorted.dedup();
+    Some((keys, sorted))
 }
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
@@ -136,6 +159,25 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                     words.push(self.static_term(f, it)?);
                 }
                 self.const_boxed("mana_tup", &words, 0)
+            }
+            Expr::Map {
+                pairs,
+                update: None,
+            } => {
+                let (keys, sorted) = flat_literal_keys(pairs).expect("the keys of a static map");
+                let n = sorted.len();
+                let mut words = vec![self.i64t.const_int(((n as u64) << 8) | KIND_MAP, false)];
+                for key in &sorted {
+                    words.push(self.compile_literal(key)?);
+                }
+                words.resize(1 + 2 * n, self.nil());
+                // The last of equal keys wins.
+                for (key, (_, _, v)) in keys.iter().zip(pairs) {
+                    let at = sorted.binary_search_by(|s| lit_key_ord(s, key));
+                    let at = at.expect("literal key in sorted set");
+                    words[1 + n + at] = self.static_term(f, v)?;
+                }
+                self.const_boxed("mana_map", &words, 0)
             }
             // A loop, because a literal list can be too long for the stack.
             Expr::Cons(..) => {
