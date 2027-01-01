@@ -161,7 +161,7 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         p.saved_roots = 0;
         ctx.free_stacks.give(coro);
     }
-    ets_owner_died(ctx, pid);
+    ets_owner_died(ctx.into(), pid);
     if p.fixes_tables.load(Ordering::Acquire) {
         unfix_tables(pid);
     }

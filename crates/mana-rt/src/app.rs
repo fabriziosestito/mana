@@ -28,16 +28,18 @@ fn embedded(ctx: &mut ProcCtx, function: &[u8]) -> Option<u64> {
         buf: &bytes,
         pos: 1,
     };
-    Some(etf_decode(ctx, &mut dec, false).expect("the generated module has valid data"))
+    let (mut heap, []) = Heap::enter(ctx.into(), []);
+    let term = etf_decode(&mut heap, &mut dec, false).expect("the generated module has valid data");
+    Some(unsafe { heap.ret(term).raw() })
 }
 
 /// Creates the table of the controller. `application:get_env` reads it in a
 /// program that has no controller too.
 pub(crate) fn seed_ac_tab(ctx: &mut ProcCtx) {
     let tab = atom_intern(b"ac_tab");
-    add_public_table(tab);
+    add_public_table(Term::atom(b"ac_tab"));
     if let Some(rows) = embedded(ctx, b"rows") {
-        mana_rt_ets_insert(ctx, tab, rows, 0);
+        ets_insert_raw(ctx, tab, rows);
     }
 }
 

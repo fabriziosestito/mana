@@ -5,7 +5,14 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use super::*;
+use parking_lot::Mutex;
+
+use super::apply::exports;
+use super::atomics::ARRAY_REF;
+use super::bigint::mag_from_bytes_le;
+use super::heap::{Arg, Ctx, Heap, Map, Mark, Ret, Root, Term, View};
+use super::term::{atom_exists, ATOM_MAX_CHARS};
+use super::{MAX_ARITY, REF_TAG4};
 
 // Names from the "External Term Format" chapter of the ERTS manual.
 const VERSION_MAGIC: u8 = 131;
@@ -33,208 +40,220 @@ const SMALL_ATOM_UTF8_EXT: u8 = 119;
 const CREATION: u32 = 0;
 
 /// The terms that the encoder still has to write.
-enum Rest {
-    Term(u64),
+enum Rest<'h> {
     /// The rest of a list. The tail that ends it is a term.
-    List(u64),
-    Words(*const u64, usize),
-    /// The words of the keys, the number of pairs, and the next pair.
-    Pairs(*const u64, usize, usize),
+    List(Term<'h>),
+    Items(&'h [Term<'h>]),
+    /// The keys and the values. With one key less, the next term is a value.
+    Pairs(&'h [Term<'h>], &'h [Term<'h>]),
+    /// The keys and the values of a large map in turn.
+    Tree(std::vec::IntoIter<Term<'h>>),
 }
 
-fn encode_atom(t: u64, out: &mut Vec<u8>) {
-    let b = atom_bytes(t);
-    if b.len() <= 255 {
-        out.push(SMALL_ATOM_UTF8_EXT);
-        out.push(b.len() as u8);
+fn encode_atom(name: &[u8], out: &mut Vec<u8>) {
+    if name.len() <= 255 {
+        out.extend_from_slice(&[SMALL_ATOM_UTF8_EXT, name.len() as u8]);
     } else {
         out.push(ATOM_UTF8_EXT);
-        out.extend_from_slice(&(b.len() as u16).to_be_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_be_bytes());
     }
-    out.extend_from_slice(b);
+    out.extend_from_slice(name);
+}
+
+fn encode_small(v: i64, out: &mut Vec<u8>) {
+    if (0..=255).contains(&v) {
+        out.extend_from_slice(&[SMALL_INTEGER_EXT, v as u8]);
+    } else if let Ok(v) = i32::try_from(v) {
+        out.push(INTEGER_EXT);
+        out.extend_from_slice(&v.to_be_bytes());
+    } else {
+        let bytes = v.unsigned_abs().to_le_bytes();
+        let n = bytes.iter().rposition(|&b| b != 0).map_or(1, |i| i + 1);
+        out.extend_from_slice(&[SMALL_BIG_EXT, n as u8, (v < 0) as u8]);
+        out.extend_from_slice(&bytes[..n]);
+    }
+}
+
+fn encode_node(out: &mut Vec<u8>) {
+    encode_atom(Term::this_node().as_atom().expect("an atom"), out);
+}
+
+impl<'h> Rest<'h> {
+    #[inline(always)]
+    fn next(&mut self) -> Option<Term<'h>> {
+        match self {
+            Rest::List(list) => {
+                let t = *list;
+                match t.as_cons() {
+                    Some((head, tail)) => {
+                        *list = tail;
+                        Some(head)
+                    }
+                    None => {
+                        *self = Rest::Items(&[]);
+                        Some(t)
+                    }
+                }
+            }
+            Rest::Items(items) => {
+                let (first, others) = items.split_first()?;
+                *items = others;
+                Some(*first)
+            }
+            Rest::Pairs(keys, values) => {
+                let next = if keys.len() == values.len() {
+                    keys
+                } else {
+                    values
+                };
+                let (first, others) = next.split_first()?;
+                *next = others;
+                Some(*first)
+            }
+            Rest::Tree(items) => items.next(),
+        }
+    }
 }
 
 /// The error is the local fun that has no encoding.
 ///
 /// BEAM writes a large map in the order of its slots, downwards. `sorted` is the
 /// option `deterministic`: the order of the keys.
-pub(crate) fn etf_encode(
-    ctx: &ProcCtx,
-    t: u64,
+fn etf_encode<'h>(t: Term<'h>, sorted: bool, out: &mut Vec<u8>) -> Result<(), Term<'h>> {
+    let mut outer = Vec::new();
+    let mut rest = Rest::Items(&[]);
+    let mut next = Some(t);
+    loop {
+        if let Some(t) = next {
+            if let Some(inner) = encode_one(t, sorted, out)? {
+                outer.push(std::mem::replace(&mut rest, inner));
+            }
+        } else if let Some(last) = outer.pop() {
+            rest = last;
+        } else {
+            return Ok(());
+        }
+        next = rest.next();
+    }
+}
+
+#[inline(never)]
+fn tree_items(map: Map, sorted: bool) -> Rest {
+    let mut pairs: Vec<_> = map.pairs().collect();
+    if sorted {
+        pairs.sort_unstable_by(|a, b| a.0.compare_keys(b.0));
+    }
+    let items: Vec<_> = pairs.into_iter().flat_map(|(k, v)| [k, v]).collect();
+    Rest::Tree(items.into_iter())
+}
+
+/// Writes `t` without the terms in it, and returns them.
+#[inline(always)] // The call costs more than most terms.
+fn encode_one<'h>(
+    t: Term<'h>,
     sorted: bool,
     out: &mut Vec<u8>,
-) -> Result<(), u64> {
-    let mut rest = vec![Rest::Term(t)];
-    while let Some(next) = rest.pop() {
-        let t = match next {
-            Rest::Term(t) => t,
-            Rest::List(cell) if cell & TAG_MASK == TAG_CONS => {
-                let p = (cell & !TAG_MASK) as *const u64;
-                rest.push(Rest::List(unsafe { *p.add(1) }));
-                unsafe { *p }
-            }
-            Rest::List(tail) => tail,
-            Rest::Words(_, 0) => continue,
-            Rest::Words(p, n) => {
-                rest.push(Rest::Words(unsafe { p.add(1) }, n - 1));
-                unsafe { *p }
-            }
-            Rest::Pairs(_, n, i) if i == n => continue,
-            Rest::Pairs(p, n, i) => {
-                rest.push(Rest::Pairs(p, n, i + 1));
-                rest.push(Rest::Term(unsafe { *p.add(n + i) }));
-                unsafe { *p.add(i) }
-            }
-        };
-        match MapRef::of(t) {
-            Some(map @ MapRef::Tree(_)) => encode_tree(map, sorted, out, &mut rest),
-            _ => encode_one(ctx, t, out, &mut rest)?,
-        }
-    }
-    Ok(())
-}
-
-fn encode_tree(map: MapRef, sorted: bool, out: &mut Vec<u8>, rest: &mut Vec<Rest>) {
-    out.push(MAP_EXT);
-    out.extend_from_slice(&(map.size() as u32).to_be_bytes());
-    // The last one that goes to `rest` is the first one in the output.
-    let mut pairs: Vec<_> = map.entries(SlotOrder::Up).collect();
-    if sorted {
-        pairs.sort_unstable_by(|a, b| map_key_cmp(b.0, a.0));
-    }
-    rest.extend((pairs.iter()).flat_map(|&(k, v)| [Rest::Term(v), Rest::Term(k)]));
-}
-
-/// Writes `t` without the terms in it, which go to `rest`. `t` is no large map.
-fn encode_one(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>, rest: &mut Vec<Rest>) -> Result<(), u64> {
-    match t & TAG_MASK {
-        TAG_SMALL => {
-            let v = t as i64 >> 3;
-            if (0..=255).contains(&v) {
-                out.push(SMALL_INTEGER_EXT);
-                out.push(v as u8);
-            } else if (i32::MIN as i64..=i32::MAX as i64).contains(&v) {
-                out.push(INTEGER_EXT);
-                out.extend_from_slice(&(v as i32).to_be_bytes());
-            } else {
-                let (sign, mag) = if v < 0 {
-                    (1u8, (-(v as i128)) as u64)
-                } else {
-                    (0, v as u64)
-                };
-                let bytes = mag.to_le_bytes();
-                let n = bytes.iter().rposition(|&b| b != 0).map_or(1, |i| i + 1);
-                out.push(SMALL_BIG_EXT);
-                out.push(n as u8);
-                out.push(sign);
-                out.extend_from_slice(&bytes[..n]);
-            }
-        }
-        TAG_ATOM => encode_atom(t, out),
-        _ if t == NIL => out.push(NIL_EXT),
-        TAG_CONS => {
+) -> Result<Option<Rest<'h>>, Term<'h>> {
+    match t.view() {
+        View::Small(v) => encode_small(v, out),
+        View::Atom(name) => encode_atom(name, out),
+        View::Nil => out.push(NIL_EXT),
+        View::Cons(..) => {
             // A proper byte list of length ≤ 65535 encodes as STRING_EXT, as on
-            // the BEAM.
-            let mut bytes: Vec<u8> = Vec::new();
+            // the BEAM. The bytes go to the output at once, and another list takes
+            // them back.
+            let start = out.len();
+            out.extend_from_slice(&[STRING_EXT, 0, 0]);
             let mut cur = t;
             let mut is_string = true;
             let mut len = 0usize;
-            while cur & TAG_MASK == TAG_CONS {
-                let p = (cur & !TAG_MASK) as *const u64;
-                let h = unsafe { *p };
+            while let Some((head, tail)) = cur.as_cons() {
                 len += 1;
-                if is_string && h & TAG_MASK == TAG_SMALL && (0..=255).contains(&(h as i64 >> 3)) {
-                    bytes.push((h as i64 >> 3) as u8);
-                } else {
-                    is_string = false;
+                match head.as_small().map(u8::try_from) {
+                    Some(Ok(byte)) if is_string => out.push(byte),
+                    _ => is_string = false,
                 }
-                cur = unsafe { *p.add(1) };
+                cur = tail;
             }
-            if is_string && cur == NIL && len <= 65535 {
-                out.push(STRING_EXT);
-                out.extend_from_slice(&(len as u16).to_be_bytes());
-                out.extend_from_slice(&bytes);
-                return Ok(());
+            if is_string && cur.is_nil() && len <= 65535 {
+                out[start + 1..start + 3].copy_from_slice(&(len as u16).to_be_bytes());
+                return Ok(None);
             }
+            out.truncate(start);
             out.push(LIST_EXT);
             out.extend_from_slice(&(len as u32).to_be_bytes());
-            rest.push(Rest::List(t));
+            return Ok(Some(Rest::List(t)));
         }
-        TAG_BOXED if t != 0 => unsafe {
-            let p = t as *const u64;
-            match *p & 0xff {
-                KIND_TUPLE => {
-                    let n = (*p >> 8) as usize;
-                    if n <= 255 {
-                        out.push(SMALL_TUPLE_EXT);
-                        out.push(n as u8);
-                    } else {
-                        out.push(LARGE_TUPLE_EXT);
-                        out.extend_from_slice(&(n as u32).to_be_bytes());
-                    }
-                    rest.push(Rest::Words(p.add(1), n));
-                }
-                KIND_MAP => {
-                    let n = (*p >> 8) as usize;
-                    out.push(MAP_EXT);
-                    out.extend_from_slice(&(n as u32).to_be_bytes());
-                    rest.push(Rest::Pairs(p.add(1), n, 0));
-                }
-                KIND_FLOAT => {
-                    out.push(NEW_FLOAT_EXT);
-                    let bits = *p.add(1);
-                    out.extend_from_slice(&bits.to_be_bytes());
-                }
-                KIND_BIGNUM => {
-                    let (neg, mag) = bignum_parts(t).unwrap();
-                    let bytes = bigint::mag_to_bytes_le(mag);
-                    if bytes.len() <= 255 {
-                        out.push(SMALL_BIG_EXT);
-                        out.push(bytes.len() as u8);
-                    } else {
-                        out.push(LARGE_BIG_EXT);
-                        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-                    }
-                    out.push(neg as u8);
-                    out.extend_from_slice(&bytes);
-                }
-                KIND_BIN | KIND_SUBBIN => {
-                    let bytes = bin_bytes(ctx, t);
-                    out.push(BINARY_EXT);
-                    out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-                    out.extend_from_slice(bytes);
-                }
-                KIND_FUN => {
-                    let (module, name) = external_fun(t).ok_or(t)?;
-                    out.push(EXPORT_EXT);
-                    encode_atom(module, out);
-                    encode_atom(name, out);
-                    out.push(SMALL_INTEGER_EXT);
-                    out.push((*p >> 8) as u8);
-                }
-                kind => unreachable!("heap object of kind {kind}"),
-            }
-        },
-        _ => {
-            let (id, high) = ((t >> 4) as u32, (t >> 36) as u32);
-            if t & 0xF == PID_TAG4 {
-                out.push(NEW_PID_EXT);
-                encode_atom(node_name(), out);
-                for word in [id, high, CREATION] {
-                    out.extend_from_slice(&word.to_be_bytes());
-                }
+        View::Tuple(fields) => {
+            if fields.len() <= 255 {
+                out.extend_from_slice(&[SMALL_TUPLE_EXT, fields.len() as u8]);
             } else {
-                let (creation, words) = reference_words(t);
-                out.push(NEWER_REFERENCE_EXT);
-                out.extend_from_slice(&(words.len() as u16).to_be_bytes());
-                encode_atom(node_name(), out);
-                for word in [creation].iter().chain(&words) {
-                    out.extend_from_slice(&word.to_be_bytes());
-                }
+                out.push(LARGE_TUPLE_EXT);
+                out.extend_from_slice(&(fields.len() as u32).to_be_bytes());
+            }
+            return Ok(Some(Rest::Items(fields)));
+        }
+        View::Map(map) => {
+            out.push(MAP_EXT);
+            out.extend_from_slice(&(map.size() as u32).to_be_bytes());
+            return Ok(Some(match map.as_flat() {
+                Some((keys, values)) => Rest::Pairs(keys, values),
+                None => tree_items(map, sorted),
+            }));
+        }
+        View::Float(value) => {
+            out.push(NEW_FLOAT_EXT);
+            out.extend_from_slice(&value.to_bits().to_be_bytes());
+        }
+        View::Big(negative, limbs) => {
+            // The limbs are normalized, so the last one is not 0.
+            let zeros = limbs.last().map_or(0, |limb| limb.leading_zeros() / 8);
+            let len = limbs.len() * 8 - zeros as usize;
+            if len <= 255 {
+                out.extend_from_slice(&[SMALL_BIG_EXT, len as u8]);
+            } else {
+                out.push(LARGE_BIG_EXT);
+                out.extend_from_slice(&(len as u32).to_be_bytes());
+            }
+            out.push(negative as u8);
+            let end = out.len() + len;
+            for limb in limbs {
+                out.extend_from_slice(&limb.to_le_bytes());
+            }
+            out.truncate(end);
+        }
+        View::Binary(bytes) => {
+            out.push(BINARY_EXT);
+            out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        View::Fun(arity) => {
+            let (module, name) = t.external_fun().ok_or(t)?;
+            out.push(EXPORT_EXT);
+            for atom in [module, name] {
+                encode_atom(atom.as_atom().expect("an atom"), out);
+            }
+            out.push(SMALL_INTEGER_EXT);
+            out.push(arity);
+        }
+        View::Pid(id) => {
+            out.push(NEW_PID_EXT);
+            encode_node(out);
+            for word in [id as u32, (id >> 32) as u32, CREATION] {
+                out.extend_from_slice(&word.to_be_bytes());
+            }
+        }
+        View::Reference(t) => {
+            let (creation, words) = reference_words(t);
+            out.push(NEWER_REFERENCE_EXT);
+            out.extend_from_slice(&(words.len() as u16).to_be_bytes());
+            encode_node(out);
+            for word in [creation].iter().chain(&words) {
+                out.extend_from_slice(&word.to_be_bytes());
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) struct EtfDec<'a> {
@@ -265,13 +284,13 @@ impl<'a> EtfDec<'a> {
 /// A term whose items are not complete. They are the last terms of the roots.
 struct Open {
     kind: u8,
-    first: usize,
+    first: Mark,
     items: usize,
 }
 
 impl Open {
     /// `None` for a term without other terms in it. An empty list has a tail.
-    fn read(d: &mut EtfDec, first: usize) -> Result<Option<Open>, ()> {
+    fn read(d: &mut EtfDec, first: Mark) -> Result<Option<Open>, ()> {
         let kind = d.u8()?;
         let items = match kind {
             LIST_EXT => d.u32()? as usize + 1,
@@ -286,68 +305,35 @@ impl Open {
         Ok(Some(Open { kind, first, items }))
     }
 
-    /// Takes the items out of the roots.
-    fn close(&self, roots: &mut Roots) -> u64 {
-        let (first, n) = (self.first, self.items);
-        if self.kind == LIST_EXT {
-            let list = first + n - 1;
-            for i in (first..list).rev() {
-                let cell = roots.cons(i, list);
-                roots.set(list, cell);
-            }
-            let out = roots.get(list);
-            roots.truncate(first);
-            return out;
-        }
-        let p = alloc_nursery(roots.ctx, 1 + n);
-        let is_map = self.kind == MAP_EXT;
-        unsafe {
-            if is_map {
-                let pairs = n / 2;
-                *p = ((pairs as u64) << 8) | KIND_MAP;
-                for i in 0..pairs {
-                    *p.add(1 + i) = roots.get(first + 2 * i);
-                    *p.add(1 + pairs + i) = roots.get(first + 2 * i + 1);
-                }
-            } else {
-                *p = ((n as u64) << 8) | KIND_TUPLE;
-                for i in 0..n {
-                    *p.add(1 + i) = roots.get(first + i);
-                }
-            }
-        }
-        roots.truncate(first);
-        if is_map {
-            mana_rt_map_norm(roots.ctx, p as u64)
-        } else {
-            p as u64
+    /// Replaces the items with the term.
+    fn close(&self, heap: &mut Heap) -> Root {
+        match self.kind {
+            LIST_EXT => heap.list_onto(self.first),
+            MAP_EXT => heap.map_from(self.first),
+            _ => heap.tuple_from(self.first),
         }
     }
 }
 
 /// The input decides how deep the term is, so the stack of the process must not.
-pub(crate) fn etf_decode(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()> {
-    let mut roots = Roots::new(ctx);
+pub(crate) fn etf_decode(heap: &mut Heap, d: &mut EtfDec, safe: bool) -> Result<Root, ()> {
     let mut open: Vec<Open> = Vec::new();
     loop {
-        match Open::read(d, roots.len())? {
-            Some(term) => open.push(term),
-            None => {
-                let term = decode_flat(roots.ctx, d, safe)?;
-                roots.push(term);
-            }
+        let mut term = None;
+        match Open::read(d, heap.mark())? {
+            Some(new) => open.push(new),
+            None => term = Some(decode_flat(heap, d, safe)?),
         }
-        while let Some(last) = open.pop_if(|o| roots.len() == o.first + o.items) {
-            let term = last.close(&mut roots);
-            roots.push(term);
+        while let Some(last) = open.pop_if(|o| heap.count(o.first) == o.items) {
+            term = Some(last.close(heap));
         }
-        if open.is_empty() {
-            return Ok(roots.get(0));
+        if let (true, Some(term)) = (open.is_empty(), term) {
+            return Ok(term);
         }
     }
 }
 
-fn decode_atom(d: &mut EtfDec, tag: u8, safe: bool) -> Result<u64, ()> {
+fn decode_atom(d: &mut EtfDec, tag: u8, safe: bool) -> Result<Term<'static>, ()> {
     let n = match tag {
         SMALL_ATOM_UTF8_EXT | SMALL_ATOM_EXT => d.u8()? as usize,
         ATOM_UTF8_EXT | ATOM_EXT => d.u16()? as usize,
@@ -362,37 +348,32 @@ fn decode_atom(d: &mut EtfDec, tag: u8, safe: bool) -> Result<u64, ()> {
     if name.chars().count() > ATOM_MAX_CHARS || safe && !atom_exists(name.as_bytes()) {
         return Err(());
     }
-    Ok(atom_intern(name.as_bytes()))
+    Ok(Term::atom(name.as_bytes()))
 }
 
 /// A term without other terms in it.
-fn decode_flat(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()> {
+fn decode_flat(heap: &mut Heap, d: &mut EtfDec, safe: bool) -> Result<Root, ()> {
     let tag = d.u8()?;
-    match tag {
-        SMALL_INTEGER_EXT => Ok(((d.u8()? as i64) << 3) as u64 | TAG_SMALL),
-        INTEGER_EXT => {
-            let v = i32::from_be_bytes(d.take(4)?.try_into().unwrap()) as i64;
-            Ok(((v << 3) as u64) | TAG_SMALL)
-        }
+    let term = match tag {
+        SMALL_INTEGER_EXT => Term::small(d.u8()? as i64),
+        INTEGER_EXT => Term::small(d.u32()? as i32 as i64),
         SMALL_BIG_EXT | LARGE_BIG_EXT => {
             let n = if tag == SMALL_BIG_EXT {
                 d.u8()? as usize
             } else {
-                u32::from_be_bytes(d.take(4)?.try_into().unwrap()) as usize
+                d.u32()? as usize
             };
             let sign = d.u8()?;
-            let mag_bytes = d.take(n)?.to_vec();
-            let mag = bigint::mag_from_bytes_le(&mag_bytes);
-            Ok(make_int_mag(ctx, sign != 0 && !mag.is_empty(), &mag))
+            let mag = mag_from_bytes_le(d.take(n)?);
+            heap.integer(sign != 0 && !mag.is_empty(), &mag)
         }
         ATOM_UTF8_EXT | SMALL_ATOM_UTF8_EXT | ATOM_EXT | SMALL_ATOM_EXT => {
-            decode_atom(d, tag, safe)
+            decode_atom(d, tag, safe)?
         }
-        NIL_EXT => Ok(NIL),
+        NIL_EXT => Term::NIL,
         STRING_EXT => {
             let n = d.u16()? as usize;
-            let bytes = d.take(n)?.to_vec();
-            Ok(bytes_to_byte_list(ctx, &bytes))
+            return Ok(heap.byte_list(d.take(n)?));
         }
         NEW_FLOAT_EXT => {
             let bits = u64::from_be_bytes(d.take(8)?.try_into().unwrap());
@@ -400,12 +381,11 @@ fn decode_flat(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()>
             if !f.is_finite() {
                 return Err(());
             }
-            Ok(box_float(ctx, f))
+            heap.float(f)
         }
         BINARY_EXT => {
             let n = d.u32()? as usize;
-            let bytes = d.take(n)?.to_vec();
-            Ok(bytes_to_new_bin(ctx, &bytes))
+            return Ok(heap.binary(d.take(n)?));
         }
         NEW_PID_EXT => {
             local_node(d)?;
@@ -413,7 +393,7 @@ fn decode_flat(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()>
             if d.u32()? != CREATION || high >> 28 != 0 {
                 return Err(());
             }
-            Ok(((high as u64) << 36) | ((id as u64) << 4) | PID_TAG4)
+            Term::pid(((high as usize) << 32) | id as usize)
         }
         NEWER_REFERENCE_EXT => {
             let words = d.u16()? as usize;
@@ -423,7 +403,7 @@ fn decode_flat(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()>
                 return Err(());
             }
             let words = (0..words).map(|_| d.u32()).collect::<Result<_, _>>()?;
-            reference(creation, words)
+            reference(creation, words)?
         }
         EXPORT_EXT => {
             let mut atom = || {
@@ -436,22 +416,21 @@ fn decode_flat(ctx: &mut ProcCtx, d: &mut EtfDec, safe: bool) -> Result<u64, ()>
                 INTEGER_EXT => d.u32()?,
                 _ => return Err(()),
             };
-            let arity = ((arity as u64) << 3) | TAG_SMALL;
-            if arity >> 3 > MAX_ARITY as u64
-                || safe && !exports().contains_key(&(module, name, arity >> 3))
-            {
+            let export = (module.word(), name.word(), arity as u64);
+            if arity as usize > MAX_ARITY || safe && !exports().contains_key(&export) {
                 return Err(());
             }
-            Ok(mana_rt_make_fun(ctx, module, name, arity))
+            return Ok(heap.external_fun(module, name, arity as usize));
         }
-        _ => Err(()),
-    }
+        _ => return Err(()),
+    };
+    Ok(heap.root(term))
 }
 
 /// There is no distribution, so a pid of another node has no meaning here.
 fn local_node(d: &mut EtfDec) -> Result<(), ()> {
     let tag = d.u8()?;
-    if decode_atom(d, tag, false)? == node_name() {
+    if decode_atom(d, tag, false)?.is(Term::this_node()) {
         Ok(())
     } else {
         Err(())
@@ -472,7 +451,8 @@ static FOREIGN_REFS: LazyLock<Mutex<(Vec<Reference>, HashMap<Reference, usize>)>
     LazyLock::new(Default::default);
 
 /// The creation and the words of a reference in the external format.
-pub(crate) fn reference_words(t: u64) -> Reference {
+pub(crate) fn reference_words(t: Term<'static>) -> Reference {
+    let t = t.word();
     let id = t >> 4;
     if t & FOREIGN_REF != 0 && t & ARRAY_REF == 0 {
         return FOREIGN_REFS.lock().0[(id & u32::MAX as u64) as usize].clone();
@@ -495,7 +475,7 @@ static RUN: LazyLock<u32> = LazyLock::new(|| {
     (u32::from_ne_bytes(bytes) >> THIRD_WORD_BITS).max(1)
 });
 
-fn reference(creation: u32, words: Vec<u32>) -> Result<u64, ()> {
+fn reference(creation: u32, words: Vec<u32>) -> Result<Term<'static>, ()> {
     if words[0] >> FIRST_WORD_BITS != 0 {
         return Err(());
     }
@@ -509,7 +489,7 @@ fn reference(creation: u32, words: Vec<u32>) -> Result<u64, ()> {
             _ => run == *RUN,
         };
         if ours {
-            return Ok(t);
+            return Ok(Term::reference(t));
         }
     }
     let mut refs = FOREIGN_REFS.lock();
@@ -520,90 +500,85 @@ fn reference(creation: u32, words: Vec<u32>) -> Result<u64, ()> {
         list.len() - 1
     });
     let place = u32::try_from(place).map_err(|_| ())?;
-    Ok(FOREIGN_REF | ((place as u64) << 4) | REF_TAG4)
+    Ok(Term::reference(
+        FOREIGN_REF | ((place as u64) << 4) | REF_TAG4,
+    ))
+}
+
+/// `t` in the external format, or an error if it has a local fun.
+fn external_format<'h>(heap: &'h Heap, t: Root, sorted: bool) -> Result<Vec<u8>, Term<'h>> {
+    let mut out = vec![VERSION_MAGIC];
+    etf_encode(heap.get(t), sorted, &mut out)?;
+    Ok(out)
+}
+
+fn to_binary(heap: &mut Heap, t: Root, sorted: bool) -> Result<Root, Ret<'static>> {
+    let bytes = external_format(heap, t, sorted)
+        .map_err(|fun| heap.raise_pair(b"unsupported_local_fun", fun))?;
+    Ok(heap.binary(&bytes))
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_term_to_binary(ctx: *mut ProcCtx, t: u64, opts: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let sorted = (list_elems(opts).iter().flatten())
-        .any(|&o| o & TAG_MASK == TAG_ATOM && atom_bytes(o) == b"deterministic");
-    let mut out = vec![VERSION_MAGIC];
-    if let Err(fun) = etf_encode(ctx, t, sorted, &mut out) {
-        return raise_pair(ctx, atom_intern(b"unsupported_local_fun"), fun);
+pub extern "C" fn mana_rt_term_to_binary(ctx: Ctx, t: Arg, opts: Arg) -> Ret {
+    let (mut heap, [t, opts]) = Heap::enter(ctx, [t, opts]);
+    let opts = heap.get(opts).as_list().unwrap_or_default();
+    let sorted = opts.iter().any(|o| o.as_atom() == Some(b"deterministic"));
+    match to_binary(&mut heap, t, sorted) {
+        Ok(bin) => heap.ret(bin),
+        Err(raised) => raised,
     }
-    bytes_to_new_bin(ctx, &out)
 }
 
 /// BEAM puts each large binary in an element of its own.
 #[no_mangle]
-pub extern "C" fn mana_rt_term_to_iovec(ctx: *mut ProcCtx, t: u64) -> u64 {
-    let bin = mana_rt_term_to_binary(ctx, t, NIL);
-    if bin == EXC_SENTINEL {
-        return bin;
+pub extern "C" fn mana_rt_term_to_iovec(ctx: Ctx, t: Arg) -> Ret {
+    let (mut heap, [t]) = Heap::enter(ctx, [t]);
+    let list = heap.root(Term::NIL);
+    match to_binary(&mut heap, t, false) {
+        Ok(bin) => heap.prepend(list, bin),
+        Err(raised) => return raised,
     }
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    let list = roots.push(NIL);
-    roots.prepend(list, bin);
-    roots.get(list)
+    heap.ret(list)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_external_size(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let mut out = vec![VERSION_MAGIC];
-    if etf_encode(ctx, t, false, &mut out).is_err() {
-        return raise_badarg(ctx);
+pub extern "C" fn mana_rt_external_size(ctx: Ctx, t: Arg, _opts: Arg) -> Ret {
+    let (heap, [t]) = Heap::enter(ctx, [t]);
+    let size = external_format(&heap, t, false).map(|bytes| bytes.len());
+    match size {
+        Ok(size) => Term::size(size).into(),
+        Err(_) => heap.badarg(),
     }
-    ((out.len() as u64) << 3) | TAG_SMALL
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_binary_to_term(ctx: *mut ProcCtx, bin: u64, opts: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let Some((bp, blen)) = bin_parts(bin) else {
-        return raise_badarg(ctx);
+pub extern "C" fn mana_rt_binary_to_term(ctx: Ctx, bin: Arg, opts: Arg) -> Ret {
+    let (mut heap, [bin, opts]) = Heap::enter(ctx, [bin, opts]);
+    // A copy, because a collection can move the binary.
+    let bytes = heap.get(bin).as_bytes().map(<[u8]>::to_vec);
+    let Some(bytes) = bytes.filter(|bytes| bytes.first() == Some(&VERSION_MAGIC)) else {
+        return heap.badarg();
     };
-    let bytes: Vec<u8> = unsafe { std::slice::from_raw_parts(bp, blen) }.to_vec();
     let mut safe = false;
     let mut used = false;
-    let mut cur = opts;
-    while cur & TAG_MASK == TAG_CONS {
-        let p = (cur & !TAG_MASK) as *const u64;
-        let o = unsafe { *p };
-        if o & TAG_MASK == TAG_ATOM {
-            match atom_bytes(o) {
-                b"safe" => safe = true,
-                b"used" => used = true,
-                _ => {}
-            }
+    let mut cur = heap.get(opts);
+    while let Some((option, rest)) = cur.as_cons() {
+        match option.as_atom() {
+            Some(b"safe") => safe = true,
+            Some(b"used") => used = true,
+            _ => {}
         }
-        cur = unsafe { *p.add(1) };
-    }
-    if bytes.first() != Some(&VERSION_MAGIC) {
-        return raise_badarg(ctx);
+        cur = rest;
     }
     let mut d = EtfDec {
         buf: &bytes,
         pos: 1,
     };
-    let r = etf_decode(ctx, &mut d, safe);
-    let Ok(term) = r else {
-        return raise_badarg(ctx);
+    let Ok(mut term) = etf_decode(&mut heap, &mut d, safe) else {
+        return heap.badarg();
     };
     if used {
-        let saved = ctx.roots_head;
-        let mut fr = [0u64, 1, term];
-        fr[0] = saved;
-        ctx.roots_head = fr.as_mut_ptr() as u64;
-        let t = alloc_nursery(ctx, 3);
-        unsafe {
-            *t = (2 << 8) | KIND_TUPLE;
-            *t.add(1) = fr[2];
-            *t.add(2) = ((d.pos as i64) << 3) as u64 | TAG_SMALL;
-        }
-        ctx.roots_head = saved;
-        return t as u64;
+        term = heap.tuple(&[term.into(), Term::size(d.pos).into()]);
     }
-    term
+    heap.ret(term)
 }

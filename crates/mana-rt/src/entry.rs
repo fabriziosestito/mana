@@ -86,7 +86,10 @@ pub(crate) fn start_servers(ctx: &mut ProcCtx) {
     seed_ac_tab(ctx);
     // `kernel` sets this at its start, for `os:cmd`.
     let shell = os_text_to_list(ctx, b"/bin/sh");
-    mana_rt_pt_put(ctx, atom_intern(b"kernel_os_cmd_shell"), shell);
+    let key = atom_intern(b"kernel_os_cmd_shell");
+    unsafe {
+        let _ = mana_rt_pt_put(ctx.into(), Arg::from_raw(key), Arg::from_raw(shell));
+    }
     for server in servers {
         let Server {
             name, module, arg, ..
@@ -282,9 +285,20 @@ fn exit_status(ctx: &ProcCtx, v: u64) -> Option<i64> {
     }
 }
 
+/// Inserts a row, or a list of rows. It never collects.
+pub(crate) fn ets_insert_raw(ctx: &mut ProcCtx, tab: u64, row: u64) {
+    unsafe {
+        let _ = mana_rt_ets_insert(ctx.into(), Arg::from_raw(tab), Arg::from_raw(row), 0);
+    }
+}
+
 /// The value of a setting in the table `elixir_config`.
 fn elixir_setting(ctx: &mut ProcCtx, key: &[u8]) -> Option<u64> {
-    let rows = mana_rt_ets_lookup(ctx, atom_intern(b"elixir_config"), atom_intern(key));
+    let rows = unsafe {
+        let tab = Arg::from_raw(atom_intern(b"elixir_config"));
+        let key = Arg::from_raw(atom_intern(key));
+        mana_rt_ets_lookup(ctx.into(), tab, key).raw()
+    };
     match tuple_elems(*list_elems(rows)?.first()?) {
         Some([_, value]) => Some(*value),
         _ => None,
@@ -312,7 +326,7 @@ pub(crate) fn finish_entry(ctx: &mut ProcCtx, v: u64) -> u64 {
         roots.set(hooks, set);
         let row = [(2 << 8) | KIND_TUPLE, atom_intern(b"at_exit"), NIL];
         let tab = atom_intern(b"elixir_config");
-        mana_rt_ets_insert(roots.ctx, tab, row.as_ptr() as u64, 0);
+        ets_insert_raw(roots.ctx, tab, row.as_ptr() as u64);
         while roots.get(hooks) & TAG_MASK == TAG_CONS {
             let args = alloc_nursery(roots.ctx, 2);
             let cell = (roots.get(hooks) & !TAG_MASK) as *const u64;

@@ -1,117 +1,88 @@
-use std::collections::btree_map::{Entry, OccupiedEntry, VacantEntry};
-use std::collections::BTreeMap;
-use std::ops::Bound;
+//! ets and persistent_term. All access to terms goes through `heap.rs`.
 
-use super::*;
+use std::ops::Bound;
+use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use parking_lot::{Mutex, RwLock};
+use rustc_hash::FxHashMap;
+
+use super::blocks::{Block, Pin, TermMap};
+use super::heap::{Arg, Ctx, Heap, Hold, Ret, Root, Shared, Term};
+use super::match_spec::{
+    compiled_spec, ground_key, keeps_key, may_match, parse_match_spec, run_match_spec, Clause,
+    COMPILED,
+};
+use super::rows::{Key, Place, Rows};
+use super::system::monotonic_epoch;
+use super::AR_ADD;
 
 pub(crate) static PERSISTENT_TERMS: Mutex<TermMap> = Mutex::new(TermMap::new());
 
-fn put_persistent_term(ctx: &mut ProcCtx, key: u64, val: u64, replace: bool) -> bool {
+fn put_persistent_term(heap: &Heap, key: Term, value: Term, replace: bool) -> bool {
     let mut terms = PERSISTENT_TERMS.lock();
-    match terms.get_mut(key) {
-        Some(old) if mana_rt_eq_exact(old.term(), val) == 1 => return true,
+    match terms.get(key) {
+        Some(old) if old.read(heap).eq_exact(value) => return true,
         Some(_) if !replace => return false,
-        Some(old) => *old = Block::copy(val),
-        None => terms.insert(key, Block::copy(val)),
-    }
-    yield_if_full(ctx);
+        _ => terms.insert(key, Block::of(value)),
+    };
+    heap.yield_if_full();
     true
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_pt_put(ctx: *mut ProcCtx, key: u64, val: u64) -> u64 {
-    put_persistent_term(unsafe { &mut *ctx }, key, val, true);
-    known().ok
+pub extern "C" fn mana_rt_pt_put(ctx: Ctx, key: Arg, val: Arg) -> Ret {
+    let (heap, [key, val]) = Heap::enter(ctx, [key, val]);
+    put_persistent_term(&heap, heap.get(key), heap.get(val), true);
+    Term::atom(b"ok").into()
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_pt_put_new(ctx: *mut ProcCtx, key: u64, val: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    if put_persistent_term(ctx, key, val, false) {
-        known().ok
+pub extern "C" fn mana_rt_pt_put_new(ctx: Ctx, key: Arg, val: Arg) -> Ret {
+    let (heap, [key, val]) = Heap::enter(ctx, [key, val]);
+    if put_persistent_term(&heap, heap.get(key), heap.get(val), false) {
+        Term::atom(b"ok").into()
     } else {
-        raise_badarg(ctx)
+        heap.badarg()
     }
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_pt_erase(_ctx: *mut ProcCtx, key: u64) -> u64 {
-    bool_term(PERSISTENT_TERMS.lock().remove(key))
+pub extern "C" fn mana_rt_pt_erase(ctx: Ctx, key: Arg) -> Ret {
+    let (heap, [key]) = Heap::enter(ctx, [key]);
+    Term::bool(PERSISTENT_TERMS.lock().remove(heap.get(key))).into()
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_pt_get_all(ctx: *mut ProcCtx) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let _pin = Pin::new(ctx);
-    let all: Vec<(u64, u64)> = PERSISTENT_TERMS.lock().iter().collect();
-    let mut roots = Roots::new(ctx);
-    let list = roots.push(NIL);
+pub extern "C" fn mana_rt_pt_get_all(ctx: Ctx) -> Ret {
+    let (mut heap, []) = Heap::enter(ctx, []);
+    let pin = heap.pin();
+    let all: Vec<(Term, Term)> = (PERSISTENT_TERMS.lock().iter())
+        .map(|(key, value)| (key.read(&pin), value.read(&pin)))
+        .collect();
+    let list = heap.root(Term::NIL);
     for (key, value) in all {
-        let pair = tuple_term(roots.ctx, &[key, value]);
-        roots.prepend(list, pair);
+        let mark = heap.mark();
+        heap.root(key);
+        heap.root(value);
+        let pair = heap.tuple_from(mark);
+        heap.prepend(list, pair);
+        heap.truncate(mark);
     }
-    roots.get(list)
+    heap.ret(list)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_pt_get(
-    ctx: *mut ProcCtx,
-    key: u64,
-    default: u64,
-    has_default: u64,
-) -> u64 {
-    let found = PERSISTENT_TERMS.lock().get(key);
+pub extern "C" fn mana_rt_pt_get(ctx: Ctx, key: Arg, default: Arg, has_default: u64) -> Ret {
+    let (heap, [key, default]) = Heap::enter(ctx, [key, default]);
+    let found =
+        (PERSISTENT_TERMS.lock().get(heap.get(key))).map(|value| heap.root(value.read(&heap)));
     match found {
-        Some(v) => v,
-        None if has_default != 0 => default,
-        None => raise_badarg(unsafe { &mut *ctx }),
+        Some(value) => heap.ret(value),
+        None if has_default != 0 => heap.ret(default),
+        None => heap.badarg(),
     }
 }
-
-/// A key in a runtime table. With `exact`, 1 and 1.0 are two keys.
-pub(crate) struct Key {
-    /// An atomic, so that the key of a table can move to another row.
-    term: AtomicU64,
-    /// Compared before the terms, so that few keys need a comparison of terms. It
-    /// is 0 where the order of the keys must be that of the terms.
-    hash: u32,
-    exact: bool,
-}
-
-impl Key {
-    pub(crate) fn exact(term: u64) -> Key {
-        Key {
-            term: AtomicU64::new(term),
-            hash: 0,
-            exact: true,
-        }
-    }
-
-    pub(crate) fn term(&self) -> u64 {
-        self.term.load(Ordering::Relaxed)
-    }
-}
-
-impl Ord for Key {
-    fn cmp(&self, other: &Key) -> std::cmp::Ordering {
-        (self.hash.cmp(&other.hash))
-            .then_with(|| compare_terms(self.term(), other.term(), self.exact))
-    }
-}
-
-impl PartialOrd for Key {
-    fn partial_cmp(&self, other: &Key) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Key) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-impl Eq for Key {}
 
 const SET: u8 = 0;
 const ORDERED_SET: u8 = 1;
@@ -131,26 +102,6 @@ struct Heir {
     data: Option<Block>,
 }
 
-/// The rows of each key, in insertion order. The key in the map points into the
-/// first row.
-#[derive(Default)]
-struct Rows {
-    map: BTreeMap<Key, Vec<Block>>,
-    size: usize,
-}
-
-impl Rows {
-    fn get(&self, key: &Key) -> &[Block] {
-        self.map.get(key).map_or(&[], Vec::as_slice)
-    }
-
-    fn take(&mut self, key: &Key) -> Vec<Block> {
-        let rows = self.map.remove(key).unwrap_or_default();
-        self.size -= rows.len();
-        rows
-    }
-}
-
 /// The process that called `ets:safe_fixtable/2`, and how many times.
 struct Fixation {
     pid: usize,
@@ -158,14 +109,14 @@ struct Fixation {
 }
 
 struct Fixed {
-    since: std::time::SystemTime,
+    since: SystemTime,
     by: Vec<Fixation>,
 }
 
 /// A lookup returns a pointer to the row.
 struct Table {
-    id: u64,
-    name: u64,
+    id: Term<'static>,
+    name: Term<'static>,
     named: bool,
     kind: u8,
     keypos: usize,
@@ -175,9 +126,9 @@ struct Table {
     /// What a process that is not the owner may do.
     others: Access,
     compressed: bool,
-    read_concurrency: u64,
-    write_concurrency: u64,
-    decentralized_counters: u64,
+    read_concurrency: Term<'static>,
+    write_concurrency: Term<'static>,
+    decentralized_counters: Term<'static>,
     fixed: Mutex<Option<Fixed>>,
     rows: RwLock<Rows>,
 }
@@ -200,29 +151,30 @@ impl Fixed {
     }
 }
 
-/// A row that a scan found, with its key and its place under that key.
-struct Hit {
-    row: u64,
-    at: Position,
+/// A row that a scan found, with its key and its place under that key. The pin of
+/// the scan keeps them.
+struct Hit<'p> {
+    row: Term<'p>,
+    at: Position<'p>,
 }
 
 /// The rows up to number `taken` of `key` are done.
 #[derive(Clone, Copy)]
-struct Position {
-    key: u64,
+struct Position<'h> {
+    key: Term<'h>,
     taken: usize,
 }
 
-struct Scan {
+struct Scan<'h> {
     /// The only key to look at.
-    key: Option<u64>,
-    from: Option<Position>,
+    key: Option<Term<'h>>,
+    from: Option<Position<'h>>,
     back: bool,
     max: usize,
 }
 
 impl Table {
-    fn handle(&self) -> u64 {
+    fn handle(&self) -> Term<'static> {
         if self.named {
             self.name
         } else {
@@ -230,12 +182,11 @@ impl Table {
         }
     }
 
-    fn key(&self, term: u64) -> Key {
-        let exact = self.kind != ORDERED_SET;
-        Key {
-            term: AtomicU64::new(term),
-            hash: if exact { phash2_term(term) } else { 0 },
-            exact,
+    fn key<'h>(&self, term: Term<'h>) -> Key<'h> {
+        if self.kind == ORDERED_SET {
+            Key::ordered(term, false)
+        } else {
+            Key::hashed(term)
         }
     }
 
@@ -244,94 +195,57 @@ impl Table {
     }
 
     /// The key of `obj`, or None if `obj` cannot be a row.
-    fn key_of(&self, obj: u64) -> Option<u64> {
-        tuple_elems(obj)?.get(self.keypos - 1).copied()
+    fn key_of<'h>(&self, obj: Term<'h>) -> Option<Term<'h>> {
+        obj.as_tuple()?.get(self.keypos - 1).copied()
     }
 
     /// Inserts every object or none. With `only_new`, a key that exists
     /// rejects them all, and the result is false.
-    fn insert(&self, objs: &[u64], only_new: bool) -> Option<bool> {
-        let keys: Vec<u64> = objs
+    fn insert(&self, heap: &Heap, objs: &[Term], only_new: bool) -> Option<bool> {
+        let keys: Vec<Term> = objs
             .iter()
             .map(|&o| self.key_of(o))
             .collect::<Option<_>>()?;
         let mut rows = self.rows.write();
-        if only_new && keys.iter().any(|&k| rows.map.contains_key(&self.key(k))) {
+        if only_new && keys.iter().any(|&k| rows.contains(&self.key(k))) {
             return Some(false);
         }
-        let Rows { map, size } = &mut *rows;
         for (&obj, &key) in objs.iter().zip(&keys) {
-            match map.entry(self.key(key)) {
-                Entry::Occupied(same)
+            match rows.place(self.key(key)) {
+                Place::Taken(same)
                     if self.kind == BAG
-                        && (same.get().iter())
-                            .any(|row| mana_rt_eq_exact(row.term(), obj) == 1) => {}
-                Entry::Occupied(mut same) if self.is_bag() => {
-                    same.get_mut().push(Block::copy(obj));
-                    *size += 1;
-                }
-                Entry::Occupied(same) => self.replace(same, 0, Block::copy(obj)),
-                Entry::Vacant(place) => {
-                    self.fill(place, Block::copy(obj));
-                    *size += 1;
-                }
+                        && (same.rows().iter()).any(|row| row.read(heap).eq_exact(obj)) => {}
+                Place::Taken(same) if self.is_bag() => same.push(Block::of(obj)),
+                Place::Taken(same) => same.replace(0, Block::of(obj)),
+                Place::Free(place) => place.fill(Block::of(obj)),
             }
         }
         Some(true)
     }
 
-    /// Makes the key in the map point into `first`, the first row of the key.
-    fn move_key(&self, key: &Key, first: &Block) {
-        let term = self.key_of(first.term()).expect("a row has a key");
-        key.term.store(term, Ordering::Relaxed);
-    }
-
-    fn fill(&self, place: VacantEntry<Key, Vec<Block>>, row: Block) {
-        self.move_key(place.key(), &row);
-        place.insert(vec![row]);
-    }
-
-    fn replace(&self, mut place: OccupiedEntry<Key, Vec<Block>>, i: usize, row: Block) {
-        if i == 0 {
-            self.move_key(place.key(), &row);
-        }
-        place.get_mut()[i] = row;
-    }
-
     /// Removes the rows of `key` for which `gone` holds. Returns their number.
-    fn remove(&self, rows: &mut Rows, key: u64, gone: impl Fn(u64) -> bool) -> usize {
-        let Entry::Occupied(mut place) = rows.map.entry(self.key(key)) else {
-            return 0;
-        };
-        let before = place.get().len();
-        place.get_mut().retain(|row| !gone(row.term()));
-        let left = place.get().len();
-        match place.get().first() {
-            Some(first) => self.move_key(place.key(), first),
-            None => {
-                place.remove();
-            }
+    fn remove(&self, rows: &mut Rows, key: Term, gone: impl Fn(&Block) -> bool) -> usize {
+        match rows.place(self.key(key)) {
+            Place::Taken(same) => same.retain(|row| !gone(row)),
+            Place::Free(_) => 0,
         }
-        rows.size -= before - left;
-        before - left
     }
 
-    /// The next rows for which `keep` holds. It must not allocate from the
-    /// nursery.
-    fn scan(&self, scan: &Scan, keep: impl Fn(u64) -> bool) -> Vec<Hit> {
+    /// The next rows for which `keep` holds.
+    fn scan<'p>(&self, pin: &'p Pin, scan: &Scan, keep: impl Fn(Term) -> bool) -> Vec<Hit<'p>> {
         let rows = self.rows.read();
         let mut hits = Vec::new();
         let start = scan.from.map(|from| (self.key(from.key), from.taken));
-        let mut visit = |key: &Key, same: &[Block]| {
+        let mut visit = |key: &Key<'static>, same: &[Block]| {
             let done = match &start {
                 Some((from, taken)) if from == key => *taken,
                 _ => 0,
             };
             for i in done..same.len() {
-                let row = same[if scan.back { same.len() - 1 - i } else { i }].term();
+                let row = same[if scan.back { same.len() - 1 - i } else { i }].read(pin);
                 if keep(row) {
                     let at = Position {
-                        key: key.term(),
+                        key: key.read(pin),
                         taken: i + 1,
                     };
                     hits.push(Hit { row, at });
@@ -343,57 +257,61 @@ impl Table {
             false
         };
         if let Some(key) = scan.key {
-            let key = self.key(key);
-            if let Some((key, same)) = rows.map.get_key_value(&key) {
+            if let Some((key, same)) = rows.get_key_value(&self.key(key)) {
                 visit(key, same);
             }
             return hits;
         }
         let from = scan.from.map(|from| self.key(from.key));
-        let from = from.map_or(Bound::Unbounded, Bound::Included);
+        let from = from.as_ref().map_or(Bound::Unbounded, Bound::Included);
         if scan.back {
-            let mut range = rows.map.range((Bound::Unbounded, from)).rev();
-            range.any(|(key, same)| visit(key, same));
+            rows.backward(from).any(|(key, same)| visit(key, same));
         } else {
-            let mut range = rows.map.range((from, Bound::Unbounded));
-            range.any(|(key, same)| visit(key, same));
+            rows.forward(from).any(|(key, same)| visit(key, same));
         }
         hits
     }
 }
 
+/// The keys are the words of immediate terms.
 #[derive(Default)]
 struct Tables {
-    by_id: rustc_hash::FxHashMap<u64, Table>,
+    by_id: FxHashMap<u64, Table>,
     /// Atoms are interned, so equal names are equal words.
-    ids: rustc_hash::FxHashMap<u64, u64>,
+    ids: FxHashMap<u64, Term<'static>>,
 }
 
 impl Tables {
-    fn id(&self, tab: u64) -> u64 {
-        self.ids.get(&tab).copied().unwrap_or(tab)
+    fn id(&self, tab: Term) -> Option<u64> {
+        let tab = tab.as_immediate()?;
+        Some(self.ids.get(&tab.word()).copied().unwrap_or(tab).word())
     }
 
-    fn get(&self, tab: u64) -> Option<&Table> {
-        self.by_id.get(&self.id(tab))
+    fn get(&self, tab: Term) -> Option<&Table> {
+        self.by_id.get(&self.id(tab)?)
     }
 
-    fn open(&self, ctx: &ProcCtx, tab: u64, access: Access) -> Option<&Table> {
-        self.get(tab)
-            .filter(|t| t.owner == Some(ctx.current) || access <= t.others)
+    fn open(&self, heap: &Heap, tab: Root, access: Access) -> Option<&Table> {
+        self.get(heap.get(tab))
+            .filter(|t| t.owner == Some(heap.current()) || access <= t.others)
     }
 
-    fn add(&mut self, name: u64, owner: Option<usize>, options: TableOptions) -> Option<u64> {
-        if options.named && self.ids.contains_key(&name) {
+    fn add(
+        &mut self,
+        name: Term<'static>,
+        owner: Option<usize>,
+        options: TableOptions,
+    ) -> Option<Term<'static>> {
+        if options.named && self.ids.contains_key(&name.word()) {
             return None;
         }
-        let id = make_ref_term();
+        let id = Term::new_reference();
         if options.named {
-            self.ids.insert(name, id);
+            self.ids.insert(name.word(), id);
         }
         // BEAM ignores these options for a table that has one user.
         let private = options.others == Access::None;
-        let shared = |option| if private { known().false_a } else { option };
+        let shared = |option| if private { Term::bool(false) } else { option };
         let table = Table {
             id,
             name,
@@ -408,16 +326,16 @@ impl Tables {
             write_concurrency: shared(options.write_concurrency),
             decentralized_counters: options.decentralized_counters,
             fixed: Mutex::default(),
-            rows: RwLock::default(),
+            rows: RwLock::new(Rows::new(options.keypos)),
         };
         let handle = table.handle();
-        self.by_id.insert(id, table);
+        self.by_id.insert(id.word(), table);
         Some(handle)
     }
 
-    fn remove(&mut self, tab: u64) -> Option<Table> {
-        let table = self.by_id.remove(&self.id(tab))?;
-        self.ids.remove(&table.handle());
+    fn remove(&mut self, tab: Term) -> Option<Table> {
+        let table = self.by_id.remove(&self.id(tab)?)?;
+        self.ids.remove(&table.handle().word());
         Some(table)
     }
 }
@@ -425,18 +343,20 @@ impl Tables {
 /// A thread that holds this lock must not allocate from the nursery: a
 /// collection waits for every other thread, and one of them can wait for the
 /// lock. Lock `Table::rows` after it.
-static TABLES: std::sync::LazyLock<RwLock<Tables>> = std::sync::LazyLock::new(Default::default);
+static TABLES: LazyLock<RwLock<Tables>> = LazyLock::new(Default::default);
 
-/// The terms in the tables and the persistent terms.
-pub(crate) fn stored_terms(out: &mut Vec<u64>) {
+/// Visits the terms in the tables and the persistent terms.
+pub(crate) fn stored_terms<'h>(hold: &'h impl Hold, mut visit: impl FnMut(Term<'h>)) {
     for table in TABLES.read().by_id.values() {
-        for (key, rows) in &table.rows.read().map {
-            out.push(key.term());
-            out.extend(rows.iter().map(Block::term));
+        for (key, rows) in table.rows.read().iter() {
+            visit(key.read(hold));
+            rows.iter().for_each(|row| visit(row.read(hold)));
         }
     }
-    let terms = PERSISTENT_TERMS.lock();
-    out.extend(terms.iter().flat_map(|(key, value)| [key, value]));
+    for (key, value) in PERSISTENT_TERMS.lock().iter() {
+        visit(key.read(hold));
+        visit(value.read(hold));
+    }
 }
 
 pub(crate) fn table_count() -> usize {
@@ -451,9 +371,9 @@ struct TableOptions {
     heir: Option<Heir>,
     compressed: bool,
     // Atoms, for ets:info/1,2 only.
-    read_concurrency: u64,
-    write_concurrency: u64,
-    decentralized_counters: u64,
+    read_concurrency: Term<'static>,
+    write_concurrency: Term<'static>,
+    decentralized_counters: Term<'static>,
 }
 
 impl Default for TableOptions {
@@ -465,9 +385,9 @@ impl Default for TableOptions {
             others: Access::Read,
             heir: None,
             compressed: false,
-            read_concurrency: known().false_a,
-            write_concurrency: known().false_a,
-            decentralized_counters: known().false_a,
+            read_concurrency: Term::bool(false),
+            write_concurrency: Term::bool(false),
+            decentralized_counters: Term::bool(false),
         }
     }
 }
@@ -482,25 +402,24 @@ fn access(name: &[u8]) -> Option<Access> {
 }
 
 /// Reads `{heir, none}`, `{heir, Pid}` or `{heir, Pid, Data}`.
-fn parse_heir(opt: u64) -> Option<Option<Heir>> {
-    let elems = tuple_elems(opt)?;
-    if elems.first() != Some(&atom_intern(b"heir")) {
+fn parse_heir(opt: Term) -> Option<Option<Heir>> {
+    let (&tag, heir) = opt.as_tuple()?.split_first()?;
+    if tag.as_atom() != Some(b"heir") {
         return None;
     }
-    let (pid, data) = match elems[1..] {
-        [none] if none == atom_intern(b"none") => return Some(None),
-        [pid] => (pid_id(pid)?, None),
-        [pid, data] => (pid_id(pid)?, Some(Block::copy(data))),
+    let (pid, data) = match *heir {
+        [none] if none.as_atom() == Some(b"none") => return Some(None),
+        [pid] => (pid.as_pid()?, None),
+        [pid, data] => (pid.as_pid()?, Some(Block::of(data))),
         _ => return None,
     };
     Some(Some(Heir { pid, data }))
 }
 
-fn parse_table_options(opts: u64) -> Option<TableOptions> {
-    let atom = |t: u64| (t & TAG_MASK == TAG_ATOM).then(|| atom_bytes(t));
+fn parse_table_options(opts: Term) -> Option<TableOptions> {
     let mut out = TableOptions::default();
-    for opt in list_elems(opts)? {
-        if let Some(name) = atom(opt) {
+    for opt in opts.as_list()? {
+        if let Some(name) = opt.as_atom() {
             match name {
                 b"set" => out.kind = SET,
                 b"ordered_set" => out.kind = ORDERED_SET,
@@ -512,17 +431,16 @@ fn parse_table_options(opts: u64) -> Option<TableOptions> {
             }
             continue;
         }
-        let (name, value) = match *tuple_elems(opt)? {
-            [name, value] if atom(name)? != b"heir" => (atom(name)?, value),
+        let (name, value) = match *opt.as_tuple()? {
+            [name, value] if name.as_atom()? != b"heir" => (name.as_atom()?, value),
             _ => {
                 out.heir = parse_heir(opt)?;
                 continue;
             }
         };
-        match (name, atom(value)) {
-            (b"keypos", None) if value & TAG_MASK == TAG_SMALL && value as i64 >> 3 > 0 => {
-                out.keypos = value as usize >> 3;
-            }
+        let value = value.as_immediate()?;
+        match (name, value.as_atom()) {
+            (b"keypos", None) if value.as_size()? > 0 => out.keypos = value.as_size()?,
             (b"read_concurrency", Some(b"true" | b"false")) => out.read_concurrency = value,
             (b"write_concurrency", Some(b"true" | b"false" | b"auto")) => {
                 out.write_concurrency = value;
@@ -536,96 +454,79 @@ fn parse_table_options(opts: u64) -> Option<TableOptions> {
     Some(out)
 }
 
-/// The elements of a proper list.
-pub(crate) fn list_elems(list: u64) -> Option<Vec<u64>> {
-    let mut out = Vec::new();
-    let mut cur = list;
-    while cur != NIL {
-        if cur & TAG_MASK != TAG_CONS {
-            return None;
-        }
-        let p = (cur & !TAG_MASK) as *const u64;
-        out.push(unsafe { *p });
-        cur = unsafe { *p.add(1) };
-    }
-    Some(out)
-}
-
-fn list_of(ctx: &mut ProcCtx, terms: &[u64]) -> u64 {
-    let mut roots = Roots::new(ctx);
-    roots.extend(terms.iter().copied());
-    roots.list_from(0)
-}
-
-pub(crate) fn bool_term(v: bool) -> u64 {
-    if v {
-        known().true_a
-    } else {
-        known().false_a
-    }
-}
-
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_new(ctx: *mut ProcCtx, name: u64, opts: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let options = parse_table_options(opts).filter(|_| name & TAG_MASK == TAG_ATOM);
-    let owner = Some(ctx.current);
-    let handle = options.and_then(|o| TABLES.write().add(name, owner, o));
-    handle.unwrap_or_else(|| raise_badarg(ctx))
+pub extern "C" fn mana_rt_ets_new(ctx: Ctx, name: Arg, opts: Arg) -> Ret {
+    let (heap, [name, opts]) = Heap::enter(ctx, [name, opts]);
+    let options = parse_table_options(heap.get(opts));
+    let owner = Some(heap.current());
+    let handle = atom_at(&heap, name)
+        .zip(options)
+        .and_then(|(name, options)| TABLES.write().add(name, owner, options));
+    handle.map_or_else(|| heap.badarg(), Ret::from)
+}
+
+fn atom_at(heap: &Heap, root: Root) -> Option<Term<'static>> {
+    let t = heap.get(root).as_immediate()?;
+    t.as_atom().is_some().then_some(t)
+}
+
+fn is_true(done: bool, heap: &Heap) -> Ret<'static> {
+    if done {
+        Term::bool(true).into()
+    } else {
+        heap.badarg()
+    }
 }
 
 /// `ets:delete/1`
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_drop(ctx: *mut ProcCtx, tab: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
+pub extern "C" fn mana_rt_ets_drop(ctx: Ctx, tab: Arg) -> Ret {
+    let (heap, [tab]) = Heap::enter(ctx, [tab]);
     let table = {
         let mut tables = TABLES.write();
-        let allowed = tables.open(ctx, tab, Access::Write).is_some();
-        allowed.then(|| tables.remove(tab))
+        let allowed = tables.open(&heap, tab, Access::Write).is_some();
+        allowed.then(|| tables.remove(heap.get(tab)))
     };
-    match table {
-        Some(_) => known().true_a,
-        None => raise_badarg(ctx),
-    }
+    is_true(table.is_some(), &heap)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_give_away(ctx: *mut ProcCtx, tab: u64, pid: u64, data: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let (me, global) = (ctx.current, ctx.global);
+pub extern "C" fn mana_rt_ets_give_away(ctx: Ctx, tab: Arg, pid: Arg, data: Arg) -> Ret {
+    let (heap, [tab, pid, data]) = Heap::enter(ctx, [tab, pid, data]);
+    let me = heap.current();
     // A process that is open under the lock has yet to run ets_owner_died.
     let given = {
         let mut tables = TABLES.write();
-        let id = tables.id(tab);
-        let table = tables.by_id.get_mut(&id).filter(|t| t.owner == Some(me));
-        let to = pid_id(pid).filter(|&to| to != me && is_open(global, to));
+        let id = tables.id(heap.get(tab));
+        let table = id.and_then(|id| tables.by_id.get_mut(&id));
+        let table = table.filter(|t| t.owner == Some(me));
+        let to = (heap.get(pid).as_pid()).filter(|&to| to != me && heap.is_open(to));
         table.zip(to).map(|(table, to)| {
             table.owner = Some(to);
             (table.handle(), to)
         })
     };
     let Some((handle, to)) = given else {
-        return raise_badarg(ctx);
+        return heap.badarg();
     };
-    let data = promote_term(ctx, data);
-    send_transfer(ctx, to, handle, me, data);
-    known().true_a
+    send_transfer(&heap, to, handle, me, heap.share(heap.get(data)));
+    Term::bool(true).into()
 }
 
-fn send_transfer(ctx: &mut ProcCtx, to: usize, handle: u64, from: usize, data: Promoted) {
-    let fields = [atom_intern(b"ETS-TRANSFER"), handle, make_pid(from)].map(Promoted::immediate);
-    let msg = shared_tuple(ctx, &[fields[0], fields[1], fields[2], data]);
-    push_and_wake(ctx, to, msg);
+fn send_transfer(heap: &Heap, to: usize, handle: Term<'static>, from: usize, data: Shared) {
+    let tag = Term::atom(b"ETS-TRANSFER");
+    let msg = heap.shared_tuple(&[tag.into(), handle.into(), Term::pid(from).into(), data]);
+    heap.send(to, msg);
 }
 
 /// Gives the tables of a dead process to their heirs, or deletes them. `pid`
 /// must be closing, so that no table can still be given to it.
-pub(crate) fn ets_owner_died(ctx: &mut ProcCtx, pid: usize) {
+pub(crate) fn ets_owner_died(ctx: Ctx, pid: usize) {
     let is_owner = |t: &Table| t.owner == Some(pid);
     if !TABLES.read().by_id.values().any(is_owner) {
         return;
     }
-    let global = ctx.global;
+    let (heap, []) = Heap::enter(ctx, []);
     let mut transfers = Vec::new();
     {
         let mut tables = TABLES.write();
@@ -635,28 +536,29 @@ pub(crate) fn ets_owner_died(ctx: &mut ProcCtx, pid: usize) {
                 return true;
             }
             let heir = table.heir.as_ref();
-            let Some(heir) = heir.filter(|h| is_open(global, h.pid)) else {
-                ids.remove(&table.handle());
+            let Some(heir) = heir.filter(|h| heap.is_open(h.pid)) else {
+                ids.remove(&table.handle().word());
                 return false;
             };
             table.owner = Some(heir.pid);
-            let data = heir.data.as_ref().map(Promoted::from);
+            let data = (heir.data.as_ref()).map(|data| Shared::of_block(data, &heap));
             transfers.extend(data.map(|data| (heir.pid, table.handle(), data)));
             true
         });
     }
     for (heir, handle, data) in transfers {
-        send_transfer(ctx, heir, handle, pid, data);
+        send_transfer(&heap, heir, handle, pid, data);
     }
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_whereis(ctx: *mut ProcCtx, name: u64) -> u64 {
-    if name & TAG_MASK != TAG_ATOM {
-        return raise_badarg(unsafe { &mut *ctx });
-    }
-    let id = TABLES.read().ids.get(&name).copied();
-    id.unwrap_or(known().undefined)
+pub extern "C" fn mana_rt_ets_whereis(ctx: Ctx, name: Arg) -> Ret {
+    let (heap, [name]) = Heap::enter(ctx, [name]);
+    let Some(name) = atom_at(&heap, name) else {
+        return heap.badarg();
+    };
+    let id = TABLES.read().ids.get(&name.word()).copied();
+    id.unwrap_or_else(|| Term::atom(b"undefined")).into()
 }
 
 /// The items of `ets:info/1`, in its order, and then the items that only
@@ -688,157 +590,163 @@ const LISTED_ITEMS: usize = 15;
 /// The words of an empty table on BEAM.
 const TABLE_WORDS: usize = 305;
 
-fn info_value(ctx: &mut ProcCtx, table: &Table, item: &[u8]) -> Promoted {
-    let int = |n: usize| Promoted::immediate(((n as u64) << 3) | TAG_SMALL);
-    let atom = |name: &[u8]| Promoted::immediate(atom_intern(name));
-    let pid = |id: Option<usize>| id.map_or(atom(b"none"), |id| Promoted::immediate(make_pid(id)));
-    Promoted::immediate(match item {
+fn info_value<'h>(heap: &'h Heap, table: &Table, item: &[u8]) -> Shared<'h> {
+    let pid = |id: Option<usize>| id.map_or_else(|| Term::atom(b"none"), Term::pid);
+    let value = match item {
         b"id" => table.id,
         b"decentralized_counters" => table.decentralized_counters,
         b"read_concurrency" => table.read_concurrency,
         b"write_concurrency" => table.write_concurrency,
-        b"compressed" => bool_term(table.compressed),
+        b"compressed" => Term::bool(table.compressed),
         b"memory" => {
             let rows = table.rows.read();
-            let rows: usize = rows.map.values().flatten().map(Block::words).sum();
-            return int(TABLE_WORDS + rows);
+            let rows: usize = rows
+                .iter()
+                .flat_map(|(_, same)| same)
+                .map(Block::words)
+                .sum();
+            Term::size(TABLE_WORDS + rows)
         }
-        b"owner" => return pid(table.owner),
-        b"heir" => return pid(table.heir.as_ref().map(|heir| heir.pid)),
+        b"owner" => pid(table.owner),
+        b"heir" => pid(table.heir.as_ref().map(|heir| heir.pid)),
         b"name" => table.name,
-        b"size" => return int(table.rows.read().size),
-        b"node" => node_name(),
-        b"named_table" => bool_term(table.named),
-        b"type" => {
-            return atom(match table.kind {
-                ORDERED_SET => b"ordered_set",
-                BAG => b"bag",
-                DUPLICATE_BAG => b"duplicate_bag",
-                _ => b"set",
-            })
-        }
-        b"keypos" => return int(table.keypos),
-        b"protection" => {
-            return atom(match table.others {
-                Access::Write => b"public",
-                Access::Read => b"protected",
-                Access::None => b"private",
-            })
-        }
-        b"binary" => NIL,
-        b"fixed" => bool_term(table.fixed.lock().is_some()),
-        _ => {
-            let fixed = table.fixed.lock();
-            let Some(Fixed { since, by }) = &*fixed else {
-                return atom(b"false");
-            };
-            let time = if item == b"safe_fixed" {
-                let since = since.duration_since(std::time::UNIX_EPOCH);
-                let micros = since.map_or(0, |d| d.as_micros()) as usize;
-                let secs = micros / 1_000_000;
-                let parts = [secs / 1_000_000, secs % 1_000_000, micros % 1_000_000];
-                shared_tuple(ctx, &parts.map(int))
-            } else {
-                let elapsed = since.elapsed().unwrap_or_default();
-                let since = monotonic_epoch().elapsed().saturating_sub(elapsed);
-                int(since.as_nanos() as usize)
-            };
-            let by: Vec<Promoted> = (by.iter())
-                .map(|f| shared_tuple(ctx, &[pid(Some(f.pid)), int(f.count)]))
-                .collect();
-            let by = shared_list(ctx, &by);
-            return shared_tuple(ctx, &[time, by]);
-        }
-    })
+        b"size" => Term::size(table.rows.read().len()),
+        b"node" => Term::this_node(),
+        b"named_table" => Term::bool(table.named),
+        b"type" => Term::atom(match table.kind {
+            ORDERED_SET => b"ordered_set",
+            BAG => b"bag",
+            DUPLICATE_BAG => b"duplicate_bag",
+            _ => b"set",
+        }),
+        b"keypos" => Term::size(table.keypos),
+        b"protection" => Term::atom(match table.others {
+            Access::Write => b"public",
+            Access::Read => b"protected",
+            Access::None => b"private",
+        }),
+        b"binary" => Term::NIL,
+        b"fixed" => Term::bool(table.fixed.lock().is_some()),
+        _ => return fixed_value(heap, table, item == b"safe_fixed"),
+    };
+    value.into()
+}
+
+/// `{Time, [{Pid, Count}]}`, or `false` for a table that is not fixed.
+fn fixed_value<'h>(heap: &'h Heap, table: &Table, wall_clock: bool) -> Shared<'h> {
+    let fixed = table.fixed.lock();
+    let Some(Fixed { since, by }) = &*fixed else {
+        return Term::bool(false).into();
+    };
+    let time = if wall_clock {
+        let since = since.duration_since(UNIX_EPOCH);
+        let micros = since.map_or(0, |d| d.as_micros()) as usize;
+        let secs = micros / 1_000_000;
+        let parts = [secs / 1_000_000, secs % 1_000_000, micros % 1_000_000];
+        heap.shared_tuple(&parts.map(|part| Term::size(part).into()))
+    } else {
+        let elapsed = since.elapsed().unwrap_or_default();
+        let since = monotonic_epoch().elapsed().saturating_sub(elapsed);
+        Term::size(since.as_nanos() as usize).into()
+    };
+    let by: Vec<Shared> = (by.iter())
+        .map(|f| heap.shared_tuple(&[Term::pid(f.pid).into(), Term::size(f.count).into()]))
+        .collect();
+    heap.shared_tuple(&[time, heap.shared_list(&by)])
 }
 
 /// BEAM also raises for a reference that was never a table.
-fn info(ctx: &mut ProcCtx, tab: u64, item: Option<&[u8]>) -> u64 {
-    if tab & TAG_MASK != TAG_ATOM && tab & 0xF != REF_TAG4 {
-        return raise_badarg(ctx);
+fn info<'c>(heap: Heap<'c>, tab: Root, item: Option<&[u8]>) -> Ret<'c> {
+    let handle = heap.get(tab);
+    if handle.as_atom().is_none() && !handle.is_reference() {
+        return heap.badarg();
     }
     let tables = TABLES.read();
-    let Some(table) = tables.get(tab) else {
-        return known().undefined;
+    let Some(table) = tables.get(handle) else {
+        return Term::atom(b"undefined").into();
     };
-    if let Some(item) = item {
-        return info_value(ctx, table, item).term();
-    }
-    let pairs: Vec<Promoted> = (INFO_ITEMS[..LISTED_ITEMS].iter())
-        .map(|&item| {
-            let value = info_value(ctx, table, item);
-            shared_tuple(ctx, &[Promoted::immediate(atom_intern(item)), value])
-        })
-        .collect();
-    shared_list(ctx, &pairs).term()
+    let info = match item {
+        Some(item) => info_value(&heap, table, item),
+        None => {
+            let pairs: Vec<Shared> = (INFO_ITEMS[..LISTED_ITEMS].iter())
+                .map(|&item| {
+                    let value = info_value(&heap, table, item);
+                    heap.shared_tuple(&[Term::atom(item).into(), value])
+                })
+                .collect();
+            heap.shared_list(&pairs)
+        }
+    };
+    let info = heap.root(info.as_term());
+    heap.ret(info)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_info(ctx: *mut ProcCtx, tab: u64) -> u64 {
-    info(unsafe { &mut *ctx }, tab, None)
+pub extern "C" fn mana_rt_ets_info(ctx: Ctx, tab: Arg) -> Ret {
+    let (heap, [tab]) = Heap::enter(ctx, [tab]);
+    info(heap, tab, None)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_info2(ctx: *mut ProcCtx, tab: u64, item: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let name = (item & TAG_MASK == TAG_ATOM).then(|| atom_bytes(item));
+pub extern "C" fn mana_rt_ets_info2(ctx: Ctx, tab: Arg, item: Arg) -> Ret {
+    let (heap, [tab, item]) = Heap::enter(ctx, [tab, item]);
+    let name = heap.get(item).as_atom();
     match name.filter(|name| INFO_ITEMS.contains(name)) {
         // The state of the hash table of BEAM.
-        Some(b"stats") => raise_pair(ctx, atom_intern(b"unsupported_ets_info"), item),
-        Some(name) => info(ctx, tab, Some(name)),
-        None => raise_badarg(ctx),
+        Some(b"stats") => heap.raise_pair(b"unsupported_ets_info", heap.get(item)),
+        Some(name) => info(heap, tab, Some(name)),
+        None => heap.badarg(),
     }
 }
 
 /// `ets:internal_request_all/0`: the caller waits for one message from each
 /// scheduler.
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_request_all(ctx: *mut ProcCtx) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let request = make_ref_term();
-    let handles: Vec<Promoted> = {
+pub extern "C" fn mana_rt_ets_request_all(ctx: Ctx) -> Ret {
+    let (heap, []) = Heap::enter(ctx, []);
+    let request = Term::new_reference();
+    let handles: Vec<Shared> = {
         let tables = TABLES.read();
         let handles = tables.by_id.values().map(Table::handle);
-        handles.map(Promoted::immediate).collect()
+        handles.map(Shared::from).collect()
     };
-    let mut all = shared_list(ctx, &handles);
-    for _ in 0..ctx.global.scheds.len() {
-        let msg = shared_tuple(ctx, &[Promoted::immediate(request), all]);
-        push_and_wake(ctx, ctx.current, msg);
-        all = Promoted::immediate(NIL);
+    let mut all = heap.shared_list(&handles);
+    for _ in 0..heap.scheduler_count() {
+        heap.send(heap.current(), heap.shared_tuple(&[request.into(), all]));
+        all = Term::NIL.into();
     }
-    request
+    request.into()
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_rename(ctx: *mut ProcCtx, tab: u64, name: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
+pub extern "C" fn mana_rt_ets_rename(ctx: Ctx, tab: Arg, name: Arg) -> Ret {
+    let (heap, [tab, name]) = Heap::enter(ctx, [tab, name]);
     let mut tables = TABLES.write();
-    let id = tables.id(tab);
-    let allowed = tables.open(ctx, tab, Access::Write).is_some();
+    let id = (tables.open(&heap, tab, Access::Write)).map(|table| table.id);
+    let (Some(id), Some(name)) = (id, atom_at(&heap, name)) else {
+        return heap.badarg();
+    };
     let Tables { by_id, ids } = &mut *tables;
-    let table = by_id.get_mut(&id).filter(|_| allowed);
-    let Some(table) =
-        table.filter(|t| name & TAG_MASK == TAG_ATOM && !(t.named && ids.contains_key(&name)))
-    else {
-        return raise_badarg(ctx);
+    let table = by_id.get_mut(&id.word());
+    let Some(table) = table.filter(|t| !(t.named && ids.contains_key(&name.word()))) else {
+        return heap.badarg();
     };
     if table.named {
-        ids.remove(&table.name);
-        ids.insert(name, id);
+        ids.remove(&table.name.word());
+        ids.insert(name.word(), id);
     }
     table.name = name;
-    table.handle()
+    table.handle().into()
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_setopts(ctx: *mut ProcCtx, tab: u64, opts: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
+pub extern "C" fn mana_rt_ets_setopts(ctx: Ctx, tab: Arg, opts: Arg) -> Ret {
+    let (heap, [tab, opts]) = Heap::enter(ctx, [tab, opts]);
     let mut others = None;
     let mut heir = None;
-    let mut read = |opt: u64| match option_pair(opt) {
-        Some((b"protection", value)) if value & TAG_MASK == TAG_ATOM => {
-            others = Some(access(atom_bytes(value))?);
+    let mut read = |opt: Term| match opt.as_option() {
+        Some((b"protection", value)) if value.as_atom().is_some() => {
+            others = Some(access(value.as_atom()?)?);
             Some(())
         }
         _ => {
@@ -846,46 +754,51 @@ pub extern "C" fn mana_rt_ets_setopts(ctx: *mut ProcCtx, tab: u64, opts: u64) ->
             Some(())
         }
     };
-    let opts = list_elems(opts).unwrap_or_else(|| vec![opts]);
+    let opts = one_or_list(heap.get(opts));
     let valid = opts.into_iter().try_for_each(&mut read).is_some();
-    let me = ctx.current;
+    let me = heap.current();
     let mut tables = TABLES.write();
-    let id = tables.id(tab);
-    let table = tables.by_id.get_mut(&id);
+    let id = tables.id(heap.get(tab));
+    let table = id.and_then(|id| tables.by_id.get_mut(&id));
     let Some(table) = table.filter(|t| valid && t.owner == Some(me)) else {
-        return raise_badarg(ctx);
+        return heap.badarg();
     };
     table.others = others.unwrap_or(table.others);
     if let Some(heir) = heir {
         table.heir = heir;
     }
-    known().true_a
+    Term::bool(true).into()
+}
+
+/// The elements of a proper list, or `t` itself.
+fn one_or_list(t: Term) -> Vec<Term> {
+    t.as_list().unwrap_or_else(|| vec![t])
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_safe_fixtable(ctx: *mut ProcCtx, tab: u64, fix: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let me = ctx.current;
+pub extern "C" fn mana_rt_ets_safe_fixtable(ctx: Ctx, tab: Arg, fix: Arg) -> Ret {
+    let (heap, [tab, fix]) = Heap::enter(ctx, [tab, fix]);
+    let me = heap.current();
     let tables = TABLES.read();
-    let table = tables.open(ctx, tab, Access::Read);
-    let (Some(table), Some(fix)) = (table, as_bool(fix)) else {
-        return raise_badarg(ctx);
+    let table = tables.open(&heap, tab, Access::Read);
+    let (Some(table), Some(fix)) = (table, heap.get(fix).as_bool()) else {
+        return heap.badarg();
     };
     let mut fixed = table.fixed.lock();
     if !fix {
         Fixed::unfix(&mut fixed, me, 1);
-        return known().true_a;
+        return Term::bool(true).into();
     }
-    cur_proc(ctx).fixes_tables.store(true, Ordering::Release);
+    heap.note_fixed_table();
     let fixed = fixed.get_or_insert_with(|| Fixed {
-        since: std::time::SystemTime::now(),
+        since: SystemTime::now(),
         by: Vec::new(),
     });
     match fixed.by.iter_mut().find(|f| f.pid == me) {
         Some(mine) => mine.count += 1,
         None => fixed.by.push(Fixation { pid: me, count: 1 }),
     }
-    known().true_a
+    Term::bool(true).into()
 }
 
 /// Releases the fixations of a dead process.
@@ -895,316 +808,334 @@ pub(crate) fn unfix_tables(pid: usize) {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn mana_rt_ets_insert(ctx: *mut ProcCtx, tab: u64, obj: u64, new: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let objs = list_elems(obj).unwrap_or_else(|| vec![obj]);
+/// `ets:insert/2`, or `ets:insert_new/2` with `only_new`. None is a badarg.
+fn insert(heap: &Heap, tab: Root, obj: Root, only_new: bool) -> Option<bool> {
+    let objs = one_or_list(heap.get(obj));
     let tables = TABLES.read();
-    let done = tables
-        .open(ctx, tab, Access::Write)
-        .and_then(|t| t.insert(&objs, new != 0));
-    yield_if_full(ctx);
-    done.map_or_else(|| raise_badarg(ctx), bool_term)
+    let table = tables.open(heap, tab, Access::Write)?;
+    let done = table.insert(heap, &objs, only_new);
+    heap.yield_if_full();
+    done
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_lookup(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let mut roots = Roots::new(ctx);
-    let found = TABLES
-        .read()
-        .open(roots.ctx, tab, Access::Read)
-        .map(|t| roots.extend(t.rows.read().get(&t.key(key)).iter().map(Block::term)));
-    match found {
-        Some(()) => roots.list_from(0),
-        None => raise_badarg(roots.ctx),
+pub extern "C" fn mana_rt_ets_insert(ctx: Ctx, tab: Arg, obj: Arg, new: u64) -> Ret {
+    let (heap, [tab, obj]) = Heap::enter(ctx, [tab, obj]);
+    match insert(&heap, tab, obj, new != 0) {
+        Some(done) => Term::bool(done).into(),
+        None => heap.badarg(),
     }
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_lookup_element(
-    ctx: *mut ProcCtx,
-    tab: u64,
-    key: u64,
-    pos: u64,
-) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    match lookup_element(ctx, tab, key, pos) {
-        Some(Some(v)) => v,
-        _ => raise_badarg(ctx),
+pub extern "C" fn mana_rt_ets_lookup(ctx: Ctx, tab: Arg, key: Arg) -> Ret {
+    let (mut heap, [tab, key]) = Heap::enter(ctx, [tab, key]);
+    let mark = heap.mark();
+    let found = (TABLES.read().open(&heap, tab, Access::Read))
+        .map(|t| root_rows(&heap, t.rows.read().get(&t.key(heap.get(key)))));
+    if found.is_none() {
+        return heap.badarg();
+    }
+    let rows = heap.list_from(mark);
+    heap.ret(rows)
+}
+
+fn root_rows(heap: &Heap, rows: &[Block]) {
+    for row in rows {
+        heap.root(row.read(heap));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mana_rt_ets_lookup_element(ctx: Ctx, tab: Arg, key: Arg, pos: Arg) -> Ret {
+    let (mut heap, [tab, key, pos]) = Heap::enter(ctx, [tab, key, pos]);
+    match lookup_element(&mut heap, tab, key, pos) {
+        Some(Some(v)) => heap.ret(v),
+        _ => heap.badarg(),
     }
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_lookup_element4(
-    ctx: *mut ProcCtx,
-    tab: u64,
-    key: u64,
-    pos: u64,
-    default: u64,
-) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    match lookup_element(ctx, tab, key, pos) {
-        Some(found) => found.unwrap_or(default),
-        None => raise_badarg(ctx),
+    ctx: Ctx,
+    tab: Arg,
+    key: Arg,
+    pos: Arg,
+    default: Arg,
+) -> Ret {
+    let (mut heap, [tab, key, pos, default]) = Heap::enter(ctx, [tab, key, pos, default]);
+    match lookup_element(&mut heap, tab, key, pos) {
+        Some(found) => heap.ret(found.unwrap_or(default)),
+        None => heap.badarg(),
     }
 }
 
 /// None is a badarg, and Some(None) is a key that is not in the table.
-fn lookup_element(ctx: &mut ProcCtx, tab: u64, key: u64, pos: u64) -> Option<Option<u64>> {
-    let tables = TABLES.read();
-    let table = tables.open(ctx, tab, Access::Read)?;
-    let index = usize::try_from(small_int(pos)? - 1).ok()?;
-    let elems: Vec<u64> = (table.rows.read().get(&table.key(key)).iter())
-        .map(|row| tuple_elems(row.term())?.get(index).copied())
-        .collect::<Option<_>>()?;
-    let is_bag = table.is_bag();
-    drop(tables);
-    Some(match elems.first() {
-        Some(_) if is_bag => Some(list_of(ctx, &elems)),
-        first => first.copied(),
+fn lookup_element(heap: &mut Heap, tab: Root, key: Root, pos: Root) -> Option<Option<Root>> {
+    let mark = heap.mark();
+    let is_bag = {
+        let tables = TABLES.read();
+        let table = tables.open(heap, tab, Access::Read)?;
+        let index = usize::try_from(heap.get(pos).as_small()? - 1).ok()?;
+        for row in table.rows.read().get(&table.key(heap.get(key))) {
+            heap.root(*row.read(heap).as_tuple()?.get(index)?);
+        }
+        table.is_bag()
+    };
+    Some(match heap.count(mark) {
+        0 => None,
+        _ if is_bag => Some(heap.list_from(mark)),
+        _ => Some(mark.root(0)),
     })
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_member(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    match TABLES.read().open(ctx, tab, Access::Read) {
-        Some(t) => bool_term(t.rows.read().map.contains_key(&t.key(key))),
-        None => raise_badarg(ctx),
+pub extern "C" fn mana_rt_ets_member(ctx: Ctx, tab: Arg, key: Arg) -> Ret {
+    let (heap, [tab, key]) = Heap::enter(ctx, [tab, key]);
+    let tables = TABLES.read();
+    match tables.open(&heap, tab, Access::Read) {
+        Some(t) => Term::bool(t.rows.read().contains(&t.key(heap.get(key)))).into(),
+        None => heap.badarg(),
     }
 }
 
-/// The key after `from`, or the first one, and its rows. Only an `ordered_set`
-/// has a direction. Another table must have `from` or be fixed.
-type Step = Option<(u64, Vec<u64>)>;
-
-fn step(ctx: &ProcCtx, tab: u64, from: Option<u64>, back: bool) -> Result<Step, ()> {
+/// Roots the key after `from`, or the first one, and with `lookup` also its rows
+/// after it. The result is false at the end of the table. Only an `ordered_set` has
+/// a direction. Another table must have `from` or be fixed.
+fn step(heap: &Heap, tab: Root, from: Option<Root>, back: bool, lookup: bool) -> Result<bool, ()> {
     let tables = TABLES.read();
-    let table = tables.open(ctx, tab, Access::Read).ok_or(())?;
+    let table = tables.open(heap, tab, Access::Read).ok_or(())?;
     let ordered = table.kind == ORDERED_SET;
-    let from = from.map(|key| table.key(key));
+    let from = from.map(|key| table.key(heap.get(key)));
     let rows = table.rows.read();
-    let known = |key: &Key| rows.map.contains_key(key) || table.fixed.lock().is_some();
+    let known = |key: &Key| rows.contains(key) || table.fixed.lock().is_some();
     if !ordered && !from.as_ref().is_none_or(known) {
         return Err(());
     }
-    let start = from.map_or(Bound::Unbounded, Bound::Excluded);
+    let start = from.as_ref().map_or(Bound::Unbounded, Bound::Excluded);
     let found = if ordered && back {
-        rows.map.range((Bound::Unbounded, start)).next_back()
+        rows.backward(start).next()
     } else {
-        rows.map.range((start, Bound::Unbounded)).next()
+        rows.forward(start).next()
     };
-    Ok(found.map(|(key, same)| (key.term(), same.iter().map(Block::term).collect())))
+    let Some((key, same)) = found else {
+        return Ok(false);
+    };
+    heap.root(key.read(heap));
+    if lookup {
+        root_rows(heap, same);
+    }
+    Ok(true)
 }
 
-fn step_key(ctx: *mut ProcCtx, tab: u64, from: Option<u64>, back: bool) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    match step(ctx, tab, from, back) {
-        Ok(Some((key, _))) => key,
-        Ok(None) => end_of_table(),
-        Err(()) => raise_badarg(ctx),
+fn step_key<'c>(heap: Heap<'c>, tab: Root, from: Option<Root>, back: bool) -> Ret<'c> {
+    let mark = heap.mark();
+    match step(&heap, tab, from, back, false) {
+        Ok(true) => heap.ret(mark.root(0)),
+        Ok(false) => end_of_table().into(),
+        Err(()) => heap.badarg(),
     }
 }
 
 /// `{Key, Rows}`
-fn step_lookup(ctx: *mut ProcCtx, tab: u64, from: Option<u64>, back: bool) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let (key, rows) = match step(ctx, tab, from, back) {
-        Ok(Some(found)) => found,
-        Ok(None) => return end_of_table(),
-        Err(()) => return raise_badarg(ctx),
-    };
-    let mut roots = Roots::new(ctx);
-    let key = roots.push(key);
-    let rows = list_of(roots.ctx, &rows);
-    let key = roots.get(key);
-    tuple2(&mut roots, key, rows)
-}
-
-fn end_of_table() -> u64 {
-    atom_intern(b"$end_of_table")
-}
-
-fn tuple2(roots: &mut Roots, a: u64, b: u64) -> u64 {
-    let base = roots.push(a);
-    roots.push(b);
-    let t = alloc_nursery(roots.ctx, 3);
-    unsafe {
-        *t = (2 << 8) | KIND_TUPLE;
-        *t.add(1) = roots.get(base);
-        *t.add(2) = roots.get(base + 1);
+fn step_lookup<'c>(mut heap: Heap<'c>, tab: Root, from: Option<Root>, back: bool) -> Ret<'c> {
+    let mark = heap.mark();
+    match step(&heap, tab, from, back, true) {
+        Ok(true) => {}
+        Ok(false) => return end_of_table().into(),
+        Err(()) => return heap.badarg(),
     }
-    roots.truncate(base);
-    t as u64
+    heap.list_from(mark.after(1));
+    let found = heap.tuple_from(mark);
+    heap.ret(found)
+}
+
+fn end_of_table() -> Term<'static> {
+    Term::atom(b"$end_of_table")
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_first(ctx: *mut ProcCtx, tab: u64) -> u64 {
-    step_key(ctx, tab, None, false)
+pub extern "C" fn mana_rt_ets_first(ctx: Ctx, tab: Arg) -> Ret {
+    let (heap, [tab]) = Heap::enter(ctx, [tab]);
+    step_key(heap, tab, None, false)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_last(ctx: *mut ProcCtx, tab: u64) -> u64 {
-    step_key(ctx, tab, None, true)
+pub extern "C" fn mana_rt_ets_last(ctx: Ctx, tab: Arg) -> Ret {
+    let (heap, [tab]) = Heap::enter(ctx, [tab]);
+    step_key(heap, tab, None, true)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_next(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    step_key(ctx, tab, Some(key), false)
+pub extern "C" fn mana_rt_ets_next(ctx: Ctx, tab: Arg, key: Arg) -> Ret {
+    let (heap, [tab, key]) = Heap::enter(ctx, [tab, key]);
+    step_key(heap, tab, Some(key), false)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_prev(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    step_key(ctx, tab, Some(key), true)
+pub extern "C" fn mana_rt_ets_prev(ctx: Ctx, tab: Arg, key: Arg) -> Ret {
+    let (heap, [tab, key]) = Heap::enter(ctx, [tab, key]);
+    step_key(heap, tab, Some(key), true)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_first_lookup(ctx: *mut ProcCtx, tab: u64) -> u64 {
-    step_lookup(ctx, tab, None, false)
+pub extern "C" fn mana_rt_ets_first_lookup(ctx: Ctx, tab: Arg) -> Ret {
+    let (heap, [tab]) = Heap::enter(ctx, [tab]);
+    step_lookup(heap, tab, None, false)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_last_lookup(ctx: *mut ProcCtx, tab: u64) -> u64 {
-    step_lookup(ctx, tab, None, true)
+pub extern "C" fn mana_rt_ets_last_lookup(ctx: Ctx, tab: Arg) -> Ret {
+    let (heap, [tab]) = Heap::enter(ctx, [tab]);
+    step_lookup(heap, tab, None, true)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_next_lookup(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    step_lookup(ctx, tab, Some(key), false)
+pub extern "C" fn mana_rt_ets_next_lookup(ctx: Ctx, tab: Arg, key: Arg) -> Ret {
+    let (heap, [tab, key]) = Heap::enter(ctx, [tab, key]);
+    step_lookup(heap, tab, Some(key), false)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_prev_lookup(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    step_lookup(ctx, tab, Some(key), true)
+pub extern "C" fn mana_rt_ets_prev_lookup(ctx: Ctx, tab: Arg, key: Arg) -> Ret {
+    let (heap, [tab, key]) = Heap::enter(ctx, [tab, key]);
+    step_lookup(heap, tab, Some(key), true)
 }
 
 /// The rows of key number `i`, from 0 on.
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_slot(ctx: *mut ProcCtx, tab: u64, i: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let i = small_int(i).and_then(|i| usize::try_from(i).ok());
-    let found = i.and_then(|i| {
+pub extern "C" fn mana_rt_ets_slot(ctx: Ctx, tab: Arg, i: Arg) -> Ret {
+    let (mut heap, [tab, i]) = Heap::enter(ctx, [tab, i]);
+    let mark = heap.mark();
+    let found = heap.get(i).as_size().and_then(|i| {
         let tables = TABLES.read();
-        let rows = tables.open(ctx, tab, Access::Read)?.rows.read();
-        let terms = |same: &Vec<Block>| same.iter().map(Block::term).collect();
-        (i <= rows.map.len()).then(|| rows.map.values().nth(i).map(terms))
+        let rows = tables.open(&heap, tab, Access::Read)?.rows.read();
+        if i > rows.key_count() {
+            return None;
+        }
+        let same = rows.iter().nth(i).map(|(_, same)| root_rows(&heap, same));
+        Some(same.is_some())
     });
     match found {
-        Some(Some(rows)) => {
-            let rows: Vec<u64> = rows;
-            list_of(ctx, &rows)
+        Some(true) => {
+            let rows = heap.list_from(mark);
+            heap.ret(rows)
         }
-        Some(None) => end_of_table(),
-        None => raise_badarg(ctx),
+        Some(false) => end_of_table().into(),
+        None => heap.badarg(),
     }
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_take(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let taken = TABLES
-        .read()
-        .open(ctx, tab, Access::Write)
-        .map(|t| t.rows.write().take(&t.key(key)));
-    match taken {
-        Some(rows) => {
-            let rows: Vec<u64> = rows.iter().map(Block::term).collect();
-            list_of(ctx, &rows)
-        }
-        None => raise_badarg(ctx),
+pub extern "C" fn mana_rt_ets_take(ctx: Ctx, tab: Arg, key: Arg) -> Ret {
+    let (mut heap, [tab, key]) = Heap::enter(ctx, [tab, key]);
+    let mark = heap.mark();
+    let taken = (TABLES.read().open(&heap, tab, Access::Write))
+        .map(|t| root_rows(&heap, &t.rows.write().take(&t.key(heap.get(key)))));
+    if taken.is_none() {
+        return heap.badarg();
     }
+    let rows = heap.list_from(mark);
+    heap.ret(rows)
 }
 
 /// `ets:internal_delete_all/2`: the number of rows that were there.
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_delete_all(ctx: *mut ProcCtx, tab: u64, _: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let gone = TABLES
-        .read()
-        .open(ctx, tab, Access::Write)
-        .map(|t| std::mem::take(&mut *t.rows.write()).size);
-    match gone {
-        Some(n) => ((n as u64) << 3) | TAG_SMALL,
-        None => raise_badarg(ctx),
+pub extern "C" fn mana_rt_ets_delete_all(ctx: Ctx, tab: Arg, _: Arg) -> Ret {
+    let (heap, [tab]) = Heap::enter(ctx, [tab]);
+    let gone = (TABLES.read().open(&heap, tab, Access::Write)).map(|t| t.rows.write().clear());
+    count_or_badarg(&heap, gone.map(|rows| rows.len()))
+}
+
+fn count_or_badarg(heap: &Heap, count: Option<usize>) -> Ret<'static> {
+    match count {
+        Some(n) => Term::size(n).into(),
+        None => heap.badarg(),
     }
 }
 
 /// `ets:delete/2`
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_delete(ctx: *mut ProcCtx, tab: u64, key: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    match TABLES.read().open(ctx, tab, Access::Write) {
-        Some(t) => {
-            t.rows.write().take(&t.key(key));
-            known().true_a
-        }
-        None => raise_badarg(ctx),
-    }
+pub extern "C" fn mana_rt_ets_delete(ctx: Ctx, tab: Arg, key: Arg) -> Ret {
+    let (heap, [tab, key]) = Heap::enter(ctx, [tab, key]);
+    let tables = TABLES.read();
+    let Some(t) = tables.open(&heap, tab, Access::Write) else {
+        return heap.badarg();
+    };
+    t.rows.write().take(&t.key(heap.get(key)));
+    Term::bool(true).into()
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_delete_object(ctx: *mut ProcCtx, tab: u64, obj: u64) -> u64 {
-    let ctx = unsafe { &mut *ctx };
+pub extern "C" fn mana_rt_ets_delete_object(ctx: Ctx, tab: Arg, obj: Arg) -> Ret {
+    let (heap, [tab, obj]) = Heap::enter(ctx, [tab, obj]);
+    let obj = heap.get(obj);
     let tables = TABLES.read();
     let target = tables
-        .open(ctx, tab, Access::Write)
+        .open(&heap, tab, Access::Write)
         .and_then(|t| Some((t, t.key_of(obj)?)));
     let Some((table, key)) = target else {
-        return raise_badarg(ctx);
+        return heap.badarg();
     };
-    let same_row = |row| mana_rt_eq_exact(row, obj) == 1;
+    let same_row = |row: &Block| row.read(&heap).eq_exact(obj);
     table.remove(&mut table.rows.write(), key, same_row);
-    known().true_a
+    Term::bool(true).into()
 }
 
-/// The next rows that a match spec can take. The spec itself runs without the
-/// lock, because it can collect. The pin keeps the rows and the keys of the
-/// result alive, so this is a snapshot.
-fn scan(
-    _pin: &Pin,
-    roots: &Roots,
-    tab: u64,
-    clauses: &[Clause],
+/// The rows that a match spec can take.
+struct Query<'q> {
+    tab: Root,
+    clauses: &'q [Clause],
     access: Access,
-    from: Option<Position>,
     back: bool,
-    max: usize,
-) -> Option<Vec<Hit>> {
-    let tables = TABLES.read();
-    let table = tables.open(roots.ctx, tab, access)?;
-    let scan = Scan {
-        key: ground_key(roots, clauses, table.keypos),
-        from,
-        back: back && table.kind == ORDERED_SET,
-        max,
-    };
-    Some(table.scan(&scan, |row| may_match(roots, clauses, row)))
 }
 
-fn run_on_row(roots: &mut Roots, clauses: &[Clause], row: u64) -> Option<u64> {
-    let object = roots.push(row);
-    let result = run_match_spec(roots, clauses, object);
-    roots.truncate(object);
-    result
+impl Query<'_> {
+    /// The next rows that the spec can take. The spec itself runs without the
+    /// lock, because it can collect. The pin keeps the rows and the keys of the
+    /// result alive, so this is a snapshot.
+    fn scan<'p>(
+        &self,
+        pin: &'p Pin,
+        heap: &Heap,
+        from: Option<Position>,
+        max: usize,
+    ) -> Option<Vec<Hit<'p>>> {
+        let tables = TABLES.read();
+        let table = tables.open(heap, self.tab, self.access)?;
+        let scan = Scan {
+            key: ground_key(heap, self.clauses, table.keypos),
+            from,
+            back: self.back && table.kind == ORDERED_SET,
+            max,
+        };
+        Some(table.scan(pin, &scan, |row| may_match(heap, self.clauses, row)))
+    }
+
+    fn all<'p>(&self, pin: &'p Pin, heap: &Heap) -> Option<Vec<Hit<'p>>> {
+        self.scan(pin, heap, None, usize::MAX)
+    }
+}
+
+/// The result of the spec for a row is the only root that this adds.
+fn run_on_row(heap: &mut Heap, clauses: &[Clause], row: Term) -> Option<Root> {
+    let mark = heap.mark();
+    let object = heap.root(row);
+    let result = run_match_spec(heap, clauses, object);
+    if result.is_none() {
+        heap.truncate(mark);
+    }
+    result.map(|result| heap.keep(mark, heap.get(result)))
 }
 
 /// `[{Pattern, [], [Result]}]`
-fn pattern_spec(ctx: &mut ProcCtx, pattern: u64, result: &[u8]) -> u64 {
-    let mut roots = Roots::new(ctx);
-    let pattern = roots.push(pattern);
-    let p = alloc_nursery(roots.ctx, 8);
-    unsafe {
-        *p = atom_intern(result);
-        *p.add(1) = NIL;
-        *p.add(2) = (3 << 8) | KIND_TUPLE;
-        *p.add(3) = roots.get(pattern);
-        *p.add(4) = NIL;
-        *p.add(5) = p as u64 | TAG_CONS;
-        *p.add(6) = p.add(2) as u64;
-        *p.add(7) = NIL;
-        p.add(6) as u64 | TAG_CONS
-    }
+fn pattern_spec(heap: &mut Heap, pattern: Root, result: &[u8]) -> Root {
+    let body = heap.root(Term::NIL);
+    heap.prepend(body, Term::atom(result));
+    let clause = heap.tuple(&[pattern.into(), Term::NIL.into(), body.into()]);
+    let spec = heap.root(Term::NIL);
+    heap.prepend(spec, clause);
+    spec
 }
 
 /// The result of `match` and of `match_object`.
@@ -1217,268 +1148,286 @@ fn match_result(whole: u64) -> &'static [u8] {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_match(ctx: *mut ProcCtx, tab: u64, pattern: u64, whole: u64) -> u64 {
-    let spec = pattern_spec(unsafe { &mut *ctx }, pattern, match_result(whole));
-    mana_rt_ets_select(ctx, tab, spec, 0)
+pub extern "C" fn mana_rt_ets_match(ctx: Ctx, tab: Arg, pattern: Arg, whole: u64) -> Ret {
+    let (mut heap, [tab, pattern]) = Heap::enter(ctx, [tab, pattern]);
+    let spec = pattern_spec(&mut heap, pattern, match_result(whole));
+    select(heap, tab, spec, false)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_match_limit(
-    ctx: *mut ProcCtx,
-    tab: u64,
-    pattern: u64,
-    limit: u64,
+    ctx: Ctx,
+    tab: Arg,
+    pattern: Arg,
+    limit: Arg,
     whole: u64,
-) -> u64 {
-    let spec = pattern_spec(unsafe { &mut *ctx }, pattern, match_result(whole));
-    mana_rt_ets_select_limit(ctx, tab, spec, limit, 0)
+) -> Ret {
+    let (mut heap, [tab, pattern, limit]) = Heap::enter(ctx, [tab, pattern, limit]);
+    let spec = pattern_spec(&mut heap, pattern, match_result(whole));
+    select_limit(heap, tab, spec, limit, false)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_select(ctx: *mut ProcCtx, tab: u64, spec: u64, back: u64) -> u64 {
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    let Ok(clauses) = parse_match_spec(&mut roots, spec) else {
-        return raise_badarg(roots.ctx);
+pub extern "C" fn mana_rt_ets_select(ctx: Ctx, tab: Arg, spec: Arg, back: u64) -> Ret {
+    let (heap, [tab, spec]) = Heap::enter(ctx, [tab, spec]);
+    select(heap, tab, spec, back != 0)
+}
+
+fn select<'c>(mut heap: Heap<'c>, tab: Root, spec: Root, back: bool) -> Ret<'c> {
+    let Ok(clauses) = parse_match_spec(&heap, heap.get(spec)) else {
+        return heap.badarg();
     };
-    let all = usize::MAX;
-    let pin = Pin::new(roots.ctx);
-    let Some(hits) = scan(
-        &pin,
-        &roots,
+    let query = Query {
         tab,
-        &clauses,
-        Access::Read,
-        None,
-        back != 0,
-        all,
-    ) else {
-        return raise_badarg(roots.ctx);
+        clauses: &clauses,
+        access: Access::Read,
+        back,
     };
-    let out = roots.push(NIL);
+    let pin = heap.pin();
+    let Some(hits) = query.all(&pin, &heap) else {
+        return heap.badarg();
+    };
+    let out = heap.root(Term::NIL);
+    let mark = heap.mark();
     for hit in hits.iter().rev() {
-        if let Some(v) = run_on_row(&mut roots, &clauses, hit.row) {
-            roots.prepend(out, v);
+        let object = heap.root(hit.row);
+        if let Some(v) = run_match_spec(&mut heap, &clauses, object) {
+            heap.prepend(out, v);
         }
+        heap.truncate(mark);
     }
-    roots.get(out)
+    heap.ret(out)
 }
 
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_select_limit(
-    ctx: *mut ProcCtx,
-    tab: u64,
-    spec: u64,
-    limit: u64,
+    ctx: Ctx,
+    tab: Arg,
+    spec: Arg,
+    limit: Arg,
     back: u64,
-) -> u64 {
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    let spec = roots.push(spec);
-    match small_int(limit).and_then(|n| usize::try_from(n).ok()) {
-        Some(limit) if limit > 0 => select_chunk(roots, tab, spec, limit, None, back != 0),
-        _ => raise_badarg(roots.ctx),
+) -> Ret {
+    let (heap, [tab, spec, limit]) = Heap::enter(ctx, [tab, spec, limit]);
+    select_limit(heap, tab, spec, limit, back != 0)
+}
+
+fn select_limit<'c>(heap: Heap<'c>, tab: Root, spec: Root, limit: Root, back: bool) -> Ret<'c> {
+    match heap.get(limit).as_size() {
+        Some(limit) if limit > 0 => select_chunk(heap, tab, spec, limit, None, back),
+        _ => heap.badarg(),
     }
 }
 
 /// The next chunk of `select`, `select_reverse`, `match` or `match_object`.
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_select_next(ctx: *mut ProcCtx, continuation: u64) -> u64 {
-    if continuation == end_of_table() {
-        return continuation;
+pub extern "C" fn mana_rt_ets_select_next(ctx: Ctx, continuation: Arg) -> Ret {
+    let (heap, [continuation]) = Heap::enter(ctx, [continuation]);
+    if heap.get(continuation).is(end_of_table()) {
+        return end_of_table().into();
     }
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    let parts = tuple_elems(continuation).and_then(|elems| {
+    let parts = heap.get(continuation).as_tuple().and_then(|elems| {
         let &[tab, key, _, limit, compiled, _, taken, back] = elems else {
             return None;
         };
-        let count = |t: u64| usize::try_from(small_int(t)?).ok();
-        let taken = count(taken)?;
-        let limit = count(limit).filter(|&n| n > 0)?;
-        let spec = roots.push(compiled_spec(compiled)?);
-        Some((tab, Position { key, taken }, spec, limit, count(back)? != 0))
+        let from = Resume {
+            key: heap.root(key),
+            taken: taken.as_size()?,
+        };
+        let limit = limit.as_size().filter(|&n| n > 0)?;
+        let spec = heap.root(compiled_spec(compiled)?);
+        Some((heap.root(tab), from, spec, limit, back.as_size()? != 0))
     });
     match parts {
         Some((tab, from, spec, limit, back)) => {
-            select_chunk(roots, tab, spec, limit, Some(from), back)
+            select_chunk(heap, tab, spec, limit, Some(from), back)
         }
-        None => raise_badarg(roots.ctx),
+        None => heap.badarg(),
     }
+}
+
+/// A `Position` that stays valid in a collection.
+struct Resume {
+    key: Root,
+    taken: usize,
 }
 
 /// The result is `{Results, Continuation}` with `limit` results. At the end of
 /// the table it has fewer, and the continuation is `'$end_of_table'`. The
 /// continuation has the layout that `ets:repair_continuation/2` knows from
 /// BEAM: `{Table, Key, [], Limit, CompiledSpec, [], Taken, Back}`.
-fn select_chunk(
-    mut roots: Roots,
-    tab: u64,
-    spec: usize,
+fn select_chunk<'c>(
+    mut heap: Heap<'c>,
+    tab: Root,
+    spec: Root,
     limit: usize,
-    from: Option<Position>,
+    mut from: Option<Resume>,
     back: bool,
-) -> u64 {
+) -> Ret<'c> {
     // Most specs take most rows that match the pattern.
     const MIN_BATCH: usize = 32;
-    let term = roots.get(spec);
-    let Ok(clauses) = parse_match_spec(&mut roots, term) else {
-        return raise_badarg(roots.ctx);
+    let Ok(clauses) = parse_match_spec(&heap, heap.get(spec)) else {
+        return heap.badarg();
     };
-    let from_key = roots.push(from.map_or(NIL, |from| from.key));
-    let mut taken = from.map(|from| from.taken);
-    let first = roots.len();
-    let pin = Pin::new(roots.ctx);
+    let query = Query {
+        tab,
+        clauses: &clauses,
+        access: Access::Read,
+        back,
+    };
+    let next_key = heap.root(Term::NIL);
+    let results = heap.mark();
+    let pin = heap.pin();
     let mut last = None;
     'scan: loop {
-        let max = (limit - (roots.len() - first)).clamp(MIN_BATCH, MIN_BATCH.max(limit));
-        let key = roots.get(from_key);
-        let from = taken.map(|taken| Position { key, taken });
-        let Some(hits) = scan(&pin, &roots, tab, &clauses, Access::Read, from, back, max) else {
-            return raise_badarg(roots.ctx);
+        let max = (limit - heap.count(results)).clamp(MIN_BATCH, MIN_BATCH.max(limit));
+        let position = from.as_ref().map(|from| Position {
+            key: heap.get(from.key),
+            taken: from.taken,
+        });
+        let Some(hits) = query.scan(&pin, &heap, position, max) else {
+            return heap.badarg();
         };
         for hit in &hits {
-            if let Some(v) = run_on_row(&mut roots, &clauses, hit.row) {
-                roots.push(v);
-                if roots.len() - first == limit {
-                    last = Some(hit.at);
-                    break 'scan;
-                }
+            if run_on_row(&mut heap, &clauses, hit.row).is_some() && heap.count(results) == limit {
+                last = Some(hit.at);
+                break 'scan;
             }
         }
         match hits.last() {
             Some(hit) if hits.len() == max => {
-                roots.set(from_key, hit.at.key);
-                taken = Some(hit.at.taken);
+                heap.set(next_key, hit.at.key);
+                from = Some(Resume {
+                    key: next_key,
+                    taken: hit.at.taken,
+                });
             }
             _ => break,
         }
     }
-    let end = roots.len();
-    if end == first {
-        return end_of_table();
+    if heap.count(results) == 0 {
+        return end_of_table().into();
     }
-    let list = roots.list_from(first);
-    let list = roots.push(list);
+    let list = heap.list_from(results);
     let Some(at) = last else {
-        let results = roots.get(list);
-        return tuple2(&mut roots, results, end_of_table());
+        let chunk = heap.tuple(&[list.into(), end_of_table().into()]);
+        return heap.ret(chunk);
     };
-    let term = roots.get(spec);
-    let compiled = pair_term(roots.ctx, COMPILED, term);
-    let compiled = roots.push(compiled);
-    let small = |n: usize| ((n as u64) << 3) | TAG_SMALL;
-    let p = alloc_nursery(roots.ctx, 9);
-    let fields = [
-        tab,
-        at.key,
-        NIL,
-        small(limit),
-        roots.get(compiled),
-        NIL,
-        small(at.taken),
-        small(back as usize),
-    ];
-    unsafe {
-        *p = (8 << 8) | KIND_TUPLE;
-        for (i, field) in fields.into_iter().enumerate() {
-            *p.add(1 + i) = field;
-        }
-    }
-    let results = roots.get(list);
-    tuple2(&mut roots, results, p as u64)
+    let key = heap.root(at.key);
+    let compiled = heap.tuple(&[Term::atom(COMPILED).into(), spec.into()]);
+    let continuation = heap.tuple(&[
+        tab.into(),
+        key.into(),
+        Term::NIL.into(),
+        Term::size(limit).into(),
+        compiled.into(),
+        Term::NIL.into(),
+        Term::size(at.taken).into(),
+        Term::size(back as usize).into(),
+    ]);
+    let chunk = heap.tuple(&[list.into(), continuation.into()]);
+    heap.ret(chunk)
 }
 
 /// `select_count` and `select_delete` take a row only if the result is `true`.
-fn true_hits(
-    pin: &Pin,
-    roots: &mut Roots,
-    tab: u64,
-    spec: u64,
+fn true_hits<'p>(
+    pin: &'p Pin,
+    heap: &mut Heap,
+    tab: Root,
+    spec: Root,
     access: Access,
-) -> Option<Vec<Hit>> {
-    let clauses = parse_match_spec(roots, spec).ok()?;
-    let mut hits = scan(pin, roots, tab, &clauses, access, None, false, usize::MAX)?;
-    hits.retain(|hit| run_on_row(roots, &clauses, hit.row) == Some(known().true_a));
+) -> Option<Vec<Hit<'p>>> {
+    let clauses = parse_match_spec(heap, heap.get(spec)).ok()?;
+    let query = Query {
+        tab,
+        clauses: &clauses,
+        access,
+        back: false,
+    };
+    let mut hits = query.all(pin, heap)?;
+    let mark = heap.mark();
+    hits.retain(|hit| {
+        let result = run_on_row(heap, &clauses, hit.row);
+        let is_true = result.and_then(|result| heap.get(result).as_bool()) == Some(true);
+        heap.truncate(mark);
+        is_true
+    });
     Some(hits)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_select_count(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    let pin = Pin::new(roots.ctx);
-    match true_hits(&pin, &mut roots, tab, spec, Access::Read) {
-        Some(hits) => ((hits.len() as u64) << 3) | TAG_SMALL,
-        None => raise_badarg(roots.ctx),
-    }
+pub extern "C" fn mana_rt_ets_select_count(ctx: Ctx, tab: Arg, spec: Arg) -> Ret {
+    let (mut heap, [tab, spec]) = Heap::enter(ctx, [tab, spec]);
+    let pin = heap.pin();
+    let hits = true_hits(&pin, &mut heap, tab, spec, Access::Read);
+    count_or_badarg(&heap, hits.map(|hits| hits.len()))
 }
 
 /// `ets:internal_select_delete/2`
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_select_delete(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    let pin = Pin::new(roots.ctx);
-    let hits = true_hits(&pin, &mut roots, tab, spec, Access::Write);
+pub extern "C" fn mana_rt_ets_select_delete(ctx: Ctx, tab: Arg, spec: Arg) -> Ret {
+    let (mut heap, [tab, spec]) = Heap::enter(ctx, [tab, spec]);
+    let pin = heap.pin();
+    let hits = true_hits(&pin, &mut heap, tab, spec, Access::Write);
     let gone = hits.and_then(|hits| {
         let tables = TABLES.read();
-        let table = tables.open(roots.ctx, tab, Access::Write)?;
+        let table = tables.open(&heap, tab, Access::Write)?;
         let mut rows = table.rows.write();
         // A row that another process replaced in the meantime stays.
-        let gone = |hit: &Hit| table.remove(&mut rows, hit.at.key, |row| row == hit.row);
+        let gone = |hit: &Hit| {
+            let is_hit = |row: &Block| row.read(&pin).is(hit.row);
+            table.remove(&mut rows, hit.at.key, is_hit)
+        };
         Some(hits.iter().map(gone).sum::<usize>())
     });
-    match gone {
-        Some(n) => ((n as u64) << 3) | TAG_SMALL,
-        None => raise_badarg(roots.ctx),
-    }
+    count_or_badarg(&heap, gone)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_ets_select_replace(ctx: *mut ProcCtx, tab: u64, spec: u64) -> u64 {
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    match select_replace(&mut roots, tab, spec) {
-        Some(n) => ((n as u64) << 3) | TAG_SMALL,
-        None => raise_badarg(roots.ctx),
-    }
+pub extern "C" fn mana_rt_ets_select_replace(ctx: Ctx, tab: Arg, spec: Arg) -> Ret {
+    let (mut heap, [tab, spec]) = Heap::enter(ctx, [tab, spec]);
+    let replaced = select_replace(&mut heap, tab, spec);
+    count_or_badarg(&heap, replaced)
 }
 
-fn select_replace(roots: &mut Roots, tab: u64, spec: u64) -> Option<usize> {
+fn select_replace(heap: &mut Heap, tab: Root, spec: Root) -> Option<usize> {
     let keypos = {
         let tables = TABLES.read();
-        let table = tables.open(roots.ctx, tab, Access::Write)?;
+        let table = tables.open(heap, tab, Access::Write)?;
         (table.kind != BAG).then_some(table.keypos)?
     };
-    if !keeps_key(spec, keypos)? {
+    if !keeps_key(heap.get(spec), keypos)? {
         return None;
     }
-    let clauses = parse_match_spec(roots, spec).ok()?;
-    let pin = Pin::new(roots.ctx);
-    let hits = scan(
-        &pin,
-        roots,
+    let clauses = parse_match_spec(heap, heap.get(spec)).ok()?;
+    let query = Query {
         tab,
-        &clauses,
-        Access::Write,
-        None,
-        false,
-        usize::MAX,
-    )?;
+        clauses: &clauses,
+        access: Access::Write,
+        back: false,
+    };
+    let pin = heap.pin();
+    let hits = query.all(&pin, heap)?;
+    let mark = heap.mark();
     let mut replaced = 0;
     for hit in hits {
-        let Some(new) = run_on_row(roots, &clauses, hit.row) else {
+        let Some(new) = run_on_row(heap, &clauses, hit.row) else {
             continue;
         };
-        let new = Block::copy(new);
+        let new = Block::of(heap.get(new));
+        heap.truncate(mark);
         let tables = TABLES.read();
-        let table = tables.open(roots.ctx, tab, Access::Write)?;
+        let table = tables.open(heap, tab, Access::Write)?;
         let mut rows = table.rows.write();
-        if let Entry::Occupied(place) = rows.map.entry(table.key(hit.at.key)) {
-            let new_key = table.key_of(new.term());
+        if let Place::Taken(place) = rows.place(table.key(hit.at.key)) {
+            let new_key = table.key_of(new.read(heap));
             let same_key = new_key.is_some_and(|k| table.key(k) == *place.key());
-            let is_hit = |row: &Block| row.term() == hit.row;
+            let is_hit = |row: &Block| row.read(&pin).is(hit.row);
             // Another process can have deleted a row before this one.
             let i = Some(hit.at.taken - 1)
-                .filter(|&i| place.get().get(i).is_some_and(is_hit))
-                .or_else(|| place.get().iter().position(is_hit));
+                .filter(|&i| place.rows().get(i).is_some_and(is_hit))
+                .or_else(|| place.rows().iter().position(is_hit));
             if let (true, Some(i)) = (same_key, i) {
-                table.replace(place, i, new);
+                place.replace(i, new);
                 replaced += 1;
             }
         }
@@ -1486,128 +1435,117 @@ fn select_replace(roots: &mut Roots, tab: u64, spec: u64) -> Option<usize> {
     Some(replaced)
 }
 
-/// Changes the first row of `key` with `change`, which gets the fields. The
-/// result is None if the table has no such key and there is no default. No step
-/// collects, so the terms can be young, and a row that another process replaces
-/// keeps its memory until the end.
-fn update_row<T>(
-    ctx: &mut ProcCtx,
-    tab: u64,
-    key: u64,
-    default: Option<u64>,
-    change: impl Fn(&mut ProcCtx, usize, &mut [u64]) -> Option<T>,
+/// Changes the first row of `key` with `change`, which gets the position of the key
+/// and the fields. The result is None if the table has no such key and there is no
+/// default. A row that another process replaces keeps its memory until the next
+/// collection.
+fn update_row<'h, T>(
+    heap: &'h Heap,
+    tab: Root,
+    key: Root,
+    default: Option<Root>,
+    change: impl Fn(usize, &mut [Term<'h>]) -> Option<T>,
 ) -> Result<Option<T>, ()> {
     let default = match default {
-        Some(row) => Some(tuple_elems(row).ok_or(())?),
+        Some(row) => Some(heap.get(row).as_tuple().ok_or(())?),
         None => None,
     };
+    let key = heap.get(key);
     loop {
         let (old, keypos) = {
             let tables = TABLES.read();
-            let table = tables.open(ctx, tab, Access::Write).ok_or(())?;
+            let table = tables.open(heap, tab, Access::Write).ok_or(())?;
             if table.is_bag() {
                 return Err(());
             }
-            let old = table
-                .rows
-                .read()
-                .get(&table.key(key))
-                .first()
-                .map(Block::term);
-            (old, table.keypos)
+            let rows = table.rows.read();
+            let old = rows.get(&table.key(key)).first();
+            (old.map(|row| row.read(heap)), table.keypos)
         };
-        let old_fields = old.and_then(tuple_elems);
-        let fields = old_fields.or(default);
-        let Some(fields) = fields else {
+        let old_fields = old.and_then(Term::as_tuple);
+        let Some(fields) = old_fields.or(default) else {
             return Ok(None);
         };
-        let mut row = Vec::with_capacity(1 + fields.len());
-        row.push(((fields.len() as u64) << 8) | KIND_TUPLE);
-        row.extend(fields);
-        let fields = &mut row[1..];
+        let mut fields = fields.to_vec();
         if old.is_none() {
             *fields.get_mut(keypos - 1).ok_or(())? = key;
         }
-        let result = change(ctx, keypos, fields).ok_or(())?;
-        if old_fields.is_some_and(|old| old == fields) {
+        let result = change(keypos, &mut fields).ok_or(())?;
+        if old_fields.is_some_and(|old| old.iter().zip(&fields).all(|(a, b)| a.is(*b))) {
             return Ok(Some(result));
         }
         let tables = TABLES.read();
-        let table = tables.open(ctx, tab, Access::Write).ok_or(())?;
+        let table = tables.open(heap, tab, Access::Write).ok_or(())?;
         let mut rows = table.rows.write();
-        let Rows { map, size } = &mut *rows;
-        let place = map.entry(table.key(key));
-        let current = match &place {
-            Entry::Occupied(same) => Some(same.get()[0].term()),
-            Entry::Vacant(_) => None,
-        };
-        if current != old {
-            continue;
-        }
-        let row = Block::copy(row.as_ptr() as u64);
-        match place {
-            Entry::Occupied(same) => table.replace(same, 0, row),
-            Entry::Vacant(place) => {
-                table.fill(place, row);
-                *size += 1;
+        match (rows.place(table.key(key)), old) {
+            (Place::Taken(same), Some(old)) if same.rows()[0].read(heap).is(old) => {
+                same.replace(0, Block::of_tuple(&fields));
             }
+            (Place::Free(place), None) => place.fill(Block::of_tuple(&fields)),
+            // Another process changed the row.
+            _ => continue,
         }
-        yield_if_full(ctx);
+        heap.yield_if_full();
         return Ok(Some(result));
     }
 }
 
 /// The field at a position that is not the key.
-fn field_at(fields: &mut [u64], keypos: usize, pos: u64) -> Option<&mut u64> {
-    let pos = usize::try_from(small_int(pos)?).ok()?;
+fn field_at<'f, 'h>(
+    fields: &'f mut [Term<'h>],
+    keypos: usize,
+    pos: Term,
+) -> Option<&'f mut Term<'h>> {
+    let pos = pos.as_size()?;
     fields
         .get_mut(pos.checked_sub(1)?)
         .filter(|_| pos != keypos)
 }
 
-/// `default` is 0 for `update_element/3`.
+/// `default` is missing for `update_element/3`.
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_update_element(
-    ctx: *mut ProcCtx,
-    tab: u64,
-    key: u64,
-    spec: u64,
-    default: u64,
-) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let specs = list_elems(spec).unwrap_or_else(|| vec![spec]);
-    let pairs = specs.into_iter().map(|t| match tuple_elems(t) {
-        Some(&[pos, value]) if small_int(pos).is_some() => Some((pos, value)),
+    ctx: Ctx,
+    tab: Arg,
+    key: Arg,
+    spec: Arg,
+    default: Arg,
+) -> Ret {
+    let has_default = !default.is_missing();
+    let (heap, [tab, key, spec, default]) = Heap::enter(ctx, [tab, key, spec, default]);
+    let specs = one_or_list(heap.get(spec));
+    let pairs = specs.into_iter().map(|t| match t.as_tuple() {
+        Some(&[pos, value]) if pos.as_small().is_some() => Some((pos, value)),
         _ => None,
     });
     let Some(pairs) = pairs.collect::<Option<Vec<_>>>() else {
-        return raise_badarg(ctx);
+        return heap.badarg();
     };
-    let default = (default != 0).then_some(default);
-    let done = update_row(ctx, tab, key, default, |_, keypos, fields| {
+    let default = has_default.then_some(default);
+    let done = update_row(&heap, tab, key, default, |keypos, fields| {
         for &(pos, value) in &pairs {
             *field_at(fields, keypos, pos)? = value;
         }
         Some(())
     });
     match done {
-        Ok(found) => bool_term(found.is_some()),
-        Err(()) => raise_badarg(ctx),
+        Ok(found) => Term::bool(found.is_some()).into(),
+        Err(()) => heap.badarg(),
     }
 }
 
 /// `{Pos, Incr}` or `{Pos, Incr, Threshold, SetValue}`
-struct CounterOp {
+struct CounterOp<'h> {
     /// None is the field after the key.
-    pos: Option<u64>,
-    incr: u64,
-    limit: Option<(u64, u64)>,
+    pos: Option<Term<'h>>,
+    incr: Term<'h>,
+    limit: Option<(Term<'h>, Term<'h>)>,
 }
 
-impl CounterOp {
-    fn read(t: u64) -> Option<CounterOp> {
-        let int = |t: u64| is_int_term(t).then_some(t);
-        let (pos, incr, limit) = match *tuple_elems(t)? {
+impl<'h> CounterOp<'h> {
+    fn read(t: Term<'h>) -> Option<CounterOp<'h>> {
+        let int = |t: Term<'h>| t.is_integer().then_some(t);
+        let (pos, incr, limit) = match *t.as_tuple()? {
             [pos, incr] => (pos, incr, None),
             [pos, incr, threshold, value] => (pos, incr, Some((int(threshold)?, int(value)?))),
             _ => return None,
@@ -1619,16 +1557,16 @@ impl CounterOp {
         })
     }
 
-    fn apply(&self, ctx: &mut ProcCtx, keypos: usize, fields: &mut [u64]) -> Option<u64> {
-        let next = (((keypos + 1) as u64) << 3) | TAG_SMALL;
+    fn apply(&self, heap: &'h Heap, keypos: usize, fields: &mut [Term<'h>]) -> Option<Term<'h>> {
+        let next = Term::size(keypos + 1);
         let field = field_at(fields, keypos, self.pos.unwrap_or(next))?;
-        if !is_int_term(*field) {
+        if !field.is_integer() {
             return None;
         }
-        let mut value = mana_rt_arith(ctx, AR_ADD, *field, self.incr);
+        let mut value = heap.arith(AR_ADD, *field, self.incr)?;
         if let Some((threshold, reset)) = self.limit {
-            let up = compare_terms(self.incr, TAG_SMALL, true).is_ge();
-            let over = compare_terms(value, threshold, true);
+            let up = self.incr.compare(Term::size(0), true).is_ge();
+            let over = value.compare(threshold, true);
             if if up { over.is_gt() } else { over.is_lt() } {
                 value = reset;
             }
@@ -1638,55 +1576,64 @@ impl CounterOp {
     }
 }
 
-/// `default` is 0 for `update_counter/3`.
+/// `default` is missing for `update_counter/3`.
 #[no_mangle]
 pub extern "C" fn mana_rt_ets_update_counter(
-    ctx: *mut ProcCtx,
-    tab: u64,
-    key: u64,
-    op: u64,
-    default: u64,
-) -> u64 {
-    let ctx = unsafe { &mut *ctx };
-    let list = list_elems(op);
-    let ops = match &list {
-        Some(ops) => ops.iter().map(|&op| CounterOp::read(op)).collect(),
-        None if is_int_term(op) => Some(vec![CounterOp {
+    ctx: Ctx,
+    tab: Arg,
+    key: Arg,
+    op: Arg,
+    default: Arg,
+) -> Ret {
+    let has_default = !default.is_missing();
+    let (mut heap, [tab, key, op, default]) = Heap::enter(ctx, [tab, key, op, default]);
+    let default = has_default.then_some(default);
+    let results = heap.mark();
+    let Some(is_list) = update_counter(&heap, tab, key, op, default) else {
+        return heap.badarg();
+    };
+    let result = if is_list {
+        heap.list_from(results)
+    } else {
+        results.root(0)
+    };
+    heap.ret(result)
+}
+
+/// Roots the new values. Returns whether `op` is a list. None is a badarg.
+fn update_counter(
+    heap: &Heap,
+    tab: Root,
+    key: Root,
+    op: Root,
+    default: Option<Root>,
+) -> Option<bool> {
+    let op = heap.get(op);
+    let list = op.as_list();
+    let ops: Vec<CounterOp> = match &list {
+        Some(ops) => {
+            let ops = ops.iter().map(|&op| CounterOp::read(op));
+            ops.collect::<Option<_>>()?
+        }
+        None if op.is_integer() => vec![CounterOp {
             pos: None,
             incr: op,
             limit: None,
-        }]),
-        None => CounterOp::read(op).map(|op| vec![op]),
+        }],
+        None => vec![CounterOp::read(op)?],
     };
-    let Some(ops) = ops else {
-        return raise_badarg(ctx);
-    };
-    let default = (default != 0).then_some(default);
-    let done = update_row(ctx, tab, key, default, |ctx, keypos, fields| {
-        let values = ops.iter().map(|op| op.apply(ctx, keypos, fields));
-        values.collect::<Option<Vec<u64>>>()
+    let done = update_row(heap, tab, key, default, |keypos, fields| {
+        let values = ops.iter().map(|op| op.apply(heap, keypos, fields));
+        values.collect::<Option<Vec<Term>>>()
     });
-    let Ok(Some(values)) = done else {
-        return raise_badarg(ctx);
-    };
-    if list.is_none() {
-        return values[0];
+    for value in done.ok()?? {
+        heap.root(value);
     }
-    list_of(ctx, &values)
-}
-
-pub(crate) fn tuple_elems(t: u64) -> Option<&'static [u64]> {
-    if t & TAG_MASK != TAG_BOXED || t == 0 {
-        return None;
-    }
-    let p = t as *const u64;
-    let header = unsafe { *p };
-    (header & 0xff == KIND_TUPLE)
-        .then(|| unsafe { std::slice::from_raw_parts(p.add(1), (header >> 8) as usize) })
+    Some(list.is_some())
 }
 
 /// Creates a named table that no process owns.
-pub(crate) fn add_public_table(name: u64) {
+pub(crate) fn add_public_table(name: Term<'static>) {
     let options = TableOptions {
         named: true,
         others: Access::Write,
@@ -1699,10 +1646,10 @@ pub(crate) fn add_public_table(name: u64) {
 /// the command line insert on BEAM. The closed world never boots the :elixir
 /// application, and `URI.default_port/1` and `System.argv/0` read this table.
 #[no_mangle]
-pub extern "C" fn mana_rt_seed_elixir_config(ctx: *mut ProcCtx) {
-    let ctx = unsafe { &mut *ctx };
-    let uri = atom_intern(b"uri");
-    let defaults: &[(&[u8], i64)] = &[
+pub extern "C" fn mana_rt_seed_elixir_config(ctx: Ctx) {
+    let (mut heap, []) = Heap::enter(ctx, []);
+    let uri = Term::atom(b"uri");
+    let defaults: &[(&[u8], usize)] = &[
         (b"ftp", 21),
         (b"sftp", 22),
         (b"tftp", 69),
@@ -1712,28 +1659,27 @@ pub extern "C" fn mana_rt_seed_elixir_config(ctx: *mut ProcCtx) {
         (b"ws", 80),
         (b"wss", 443),
     ];
-    let tab = atom_intern(b"elixir_config");
-    add_public_table(tab);
+    let name = Term::atom(b"elixir_config");
+    add_public_table(name);
+    let tab = heap.root(name);
     for &(scheme, port) in defaults {
-        let scheme = bytes_to_new_bin(ctx, scheme);
-        let key = [(2 << 8) | KIND_TUPLE, uri, scheme];
-        let port = ((port << 3) as u64) | TAG_SMALL;
-        let row = [(2 << 8) | KIND_TUPLE, key.as_ptr() as u64, port];
-        mana_rt_ets_insert(ctx, tab, row.as_ptr() as u64, 0);
+        let scheme = heap.binary(scheme);
+        let key = heap.tuple(&[uri.into(), scheme.into()]);
+        let row = heap.tuple(&[key.into(), Term::size(port).into()]);
+        insert(&heap, tab, row, false);
     }
-    let mut roots = Roots::new(ctx);
-    let argv = roots.push(NIL);
-    for arg in std::env::args_os().skip(1).collect::<Vec<_>>().iter().rev() {
-        let arg = bytes_to_new_bin(roots.ctx, arg.as_encoded_bytes());
-        roots.prepend(argv, arg);
+    let args = heap.mark();
+    for arg in std::env::args_os().skip(1) {
+        heap.binary(arg.as_encoded_bytes());
     }
-    let settings: [(&[u8], u64); 3] = [
-        (b"argv", roots.get(argv)),
-        (b"no_halt", known().false_a),
-        (b"at_exit", NIL),
+    let argv = heap.list_from(args);
+    let settings: [(&[u8], Root); 3] = [
+        (b"argv", argv),
+        (b"no_halt", heap.root(Term::bool(false))),
+        (b"at_exit", heap.root(Term::NIL)),
     ];
     for (key, value) in settings {
-        let row = [(2 << 8) | KIND_TUPLE, atom_intern(key), value];
-        mana_rt_ets_insert(roots.ctx, tab, row.as_ptr() as u64, 0);
+        let row = heap.tuple(&[Term::atom(key).into(), value.into()]);
+        insert(&heap, tab, row, false);
     }
 }

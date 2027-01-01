@@ -13,6 +13,11 @@ impl Forbidden<'_> {
     }
 }
 
+/// The schedulers are parked, and no block is freed before the end of the walk.
+struct Stopped;
+
+unsafe impl Hold for Stopped {}
+
 unsafe fn verify_reachable(
     phase: &str,
     roots: Vec<u64>,
@@ -149,7 +154,7 @@ pub(crate) fn verify_after_major(ctx: &mut ProcCtx, old: &OldSpace, suspects: &S
             proc_roots(unsafe { proc_mut(cell) }, running.contains(&id), &mut roots);
         }
     }
-    stored_terms(&mut roots);
+    stored_terms(&Stopped, |t| roots.push(unsafe { t.raw() }));
     let forbidden = Forbidden {
         nurseries,
         suspects: Some(suspects),

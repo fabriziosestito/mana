@@ -143,7 +143,7 @@ The analysis runs on the per-function summaries. `MANA_CHECK_ANALYSIS=1` compare
 
 ### Heap checks
 
-Compiled code tests the kind and the bounds before each indexed access. The runtime handles raw tagged words, and the Rust compiler cannot check that a term is rooted. Three checks cover this gap:
+Compiled code tests the kind and the bounds before each indexed access. The interface in `crates/mana-rt/src/heap.rs` lets the Rust compiler check that a term is rooted. A raw term borrows the heap, and an operation that can collect needs the heap mutably. So a raw term that is held across an allocation does not compile. `ets.rs`, `match_spec.rs`, `etf.rs`, and `decode_packet.rs` have no other access to terms, and a unit test checks their source for other ways. The other files of the runtime still handle raw words, which the compiler cannot check (`TODO(rooted-type)`). Three checks cover this gap:
 
 - The collector always checks the objects that it copies. The kind must be valid, the object must end inside its space, and the tag must be a term tag. On failure the process prints the phase, the address, and the word, and exits with code 70.
 - `MANA_GC_POISON=1` fills evacuated memory and freed blocks with an invalid word after each collection. A stale pointer then reads the poison, and the next collection that reaches it aborts. Debug builds of the runtime always do this.

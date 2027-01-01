@@ -47,7 +47,7 @@ make example-elixir    # prints 832040
 
 ## Runtime and GC rules
 
-- A term in a Rust local is not a GC root. Root it before the next allocation.
+- A term in a Rust local is not a GC root. Root it before the next allocation. In code on the interface of `heap.rs`, the compiler checks this. Use it for new code, and do not go around it in the files that are converted.
 - There is no remembered set. Call `promote_term` before you store a term into old space or another process.
 - Never mutate a heap term after construction.
 - The low 3 bits of a heap header are never `0b111`. That rules out kind 7.

@@ -6,7 +6,7 @@
 //! the memory if it finds no pointer into it.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -32,8 +32,34 @@ impl Block {
         }
     }
 
+    /// The copy of a tuple with these fields.
+    pub(crate) fn of_tuple(fields: &[Term]) -> Block {
+        let words = |field: &Term| copied_words(unsafe { field.raw() });
+        let words = 1 + fields.len() + fields.iter().map(words).sum::<usize>();
+        let base = alloc_space(1 + words);
+        unsafe {
+            *base = words as u64;
+            let tuple = base.add(1);
+            *tuple = ((fields.len() as u64) << 8) | KIND_TUPLE;
+            let mut top = tuple.add(1 + fields.len());
+            for (i, field) in fields.iter().enumerate() {
+                *tuple.add(1 + i) = copy_to(field.raw(), &mut top);
+            }
+            Block(tuple as u64)
+        }
+    }
+
+    pub(crate) fn of(t: Term) -> Block {
+        Block::copy(unsafe { t.raw() })
+    }
+
     pub(crate) fn term(&self) -> u64 {
         self.0
+    }
+
+    /// The term, which stays valid without its owner while `hold` is borrowed.
+    pub(crate) fn read<'h>(&self, _hold: &'h impl Hold) -> Term<'h> {
+        unsafe { Term::from_raw(self.0) }
     }
 
     /// The first word of the block is the number of the others, and the term
@@ -245,6 +271,8 @@ impl Drop for Pin {
     }
 }
 
+unsafe impl Hold for Pin {}
+
 /// The retired blocks during one major collection.
 pub(crate) struct Suspects {
     /// By address.
@@ -297,7 +325,7 @@ impl Suspects {
     }
 
     pub(crate) fn mark_pinned(&mut self, g: &Global) {
-        let pins = g.scheds.iter().map(|s| s.pins.epoch.load(Ordering::SeqCst));
+        let pins = (g.scheds.iter()).map(|s| s.pins.epoch.load(Ordering::SeqCst));
         let oldest = pins.min().unwrap_or(NO_PIN);
         for i in 0..self.blocks.len() {
             if self.blocks[i].epoch >= oldest {
@@ -347,7 +375,7 @@ impl Garbage {
 }
 
 /// A map that owns its keys and values.
-pub(crate) struct TermMap(BTreeMap<Key, (Block, Block)>);
+pub(crate) struct TermMap(BTreeMap<Key<'static>, (Block, Block)>);
 
 impl TermMap {
     pub(crate) const fn new() -> TermMap {
@@ -358,28 +386,40 @@ impl TermMap {
         self.0.len()
     }
 
-    pub(crate) fn get(&self, key: u64) -> Option<u64> {
-        let (_, value) = self.0.get(&Key::exact(key))?;
-        Some(value.term())
-    }
-
-    pub(crate) fn get_mut(&mut self, key: u64) -> Option<&mut Block> {
-        let (_, value) = self.0.get_mut(&Key::exact(key))?;
+    pub(crate) fn get(&self, key: Term) -> Option<&Block> {
+        // Only for the comparison.
+        let key = unsafe { Key::ordered(key, true).into_stored() };
+        let (_, value) = self.0.get(&key)?;
         Some(value)
     }
 
-    pub(crate) fn insert(&mut self, key: u64, value: Block) {
-        let key = Block::copy(key);
-        self.0.insert(Key::exact(key.term()), (key, value));
+    /// Whether the key was not there.
+    pub(crate) fn insert(&mut self, key: Term, value: Block) -> bool {
+        let key = Block::of(key);
+        // The map owns the block of the key. An equal key that is there stays, with
+        // its own block, so this must not replace the pair.
+        let stored = unsafe { Key::ordered(Term::from_raw(key.term()), true).into_stored() };
+        match self.0.entry(stored) {
+            Entry::Vacant(place) => {
+                place.insert((key, value));
+                true
+            }
+            Entry::Occupied(mut same) => {
+                same.get_mut().1 = value;
+                false
+            }
+        }
     }
 
     /// Whether the key was there.
-    pub(crate) fn remove(&mut self, key: u64) -> bool {
-        self.0.remove(&Key::exact(key)).is_some()
+    pub(crate) fn remove(&mut self, key: Term) -> bool {
+        // Only for the comparison.
+        let key = unsafe { Key::ordered(key, true).into_stored() };
+        self.0.remove(&key).is_some()
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.0.values().map(|(k, v)| (k.term(), v.term()))
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Block, &Block)> + '_ {
+        self.0.values().map(|(key, value)| (key, value))
     }
 }
 
