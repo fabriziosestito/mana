@@ -10,6 +10,7 @@ defmodule Conf.MatchSpec do
     guards()
     bodies()
     errors()
+    variables()
     operators()
     invalid()
     limits()
@@ -253,6 +254,23 @@ defmodule Conf.MatchSpec do
     :ets.insert(t, {1, :x, 0})
     spec = [{{:"$1", :"$2", :"$3"}, [], [{{:"$1", bad, {:hd, :"$3"}}}]}]
     show(:replace, fn -> {:ets.select_replace(t, spec), :ets.tab2list(t)} end)
+  end
+
+  # Which atoms are variables, and which of them are the same one.
+  defp variables do
+    for name <- [:"$0", :"$1", :"$01", :"$00", :"$+1", :"$1a", :"$", :"$100000000", :"$2147483648",
+                 :"$4294967295", :"$4294967296", :"$4294967297", :"$99999999999999999999"] do
+      t = :ets.new(:conf_ms, [])
+      :ets.insert(t, [{1, 2}, {3, 3}, {name, name}])
+
+      show(name, fn ->
+        {Enum.sort(:ets.match(t, {name, :_})), Enum.sort(:ets.match(t, {name, name})),
+         Enum.sort(:ets.match(t, {:"$1", name})), Enum.sort(:ets.match(t, {:"$0", name}))}
+      end)
+
+      show(name, fn -> Enum.sort(:ets.select(t, [{{name, :_}, [], [{{name}}]}])) end)
+      show(name, fn -> length(:ets.select(t, [{:_, [], [{{name}}]}])) end)
+    end
   end
 
   defp invalid do

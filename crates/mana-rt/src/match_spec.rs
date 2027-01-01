@@ -195,13 +195,21 @@ pub(crate) fn parse_match_spec(heap: &Heap, spec: Term) -> Result<Vec<Clause>, (
     Ok(clauses)
 }
 
-/// The number of a match variable such as '$1'.
+/// The number of a match variable such as '$1'. '$01' is not one. BEAM keeps the low
+/// 32 bits of the number, and a negative result is not a variable.
 fn match_var(t: Term) -> Option<i64> {
     let digits = t.as_atom()?.strip_prefix(b"$")?;
-    if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
+    if digits.is_empty() || (digits[0] == b'0' && digits.len() > 1) {
         return None;
     }
-    std::str::from_utf8(digits).unwrap().parse().ok()
+    let mut number = 0i32;
+    for digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        number = (number.wrapping_mul(10)).wrapping_add((digit - b'0') as i32);
+    }
+    (number >= 0).then_some(number as i64)
 }
 
 fn is_any(t: Term) -> bool {
