@@ -564,16 +564,16 @@ fn dp_absolute_uri(heap: &mut Heap, scheme: &[u8], after: &[u8]) -> Root {
     } else {
         &after[path_at..]
     };
-    // The address of IPv6 has colons too.
-    let address = match hostport.first() {
-        Some(b'[') => hostport.iter().position(|&b| b == b']').unwrap_or(0),
-        _ => 0,
+    // The address of IPv6 has colons too. BEAM ignores other text after it, but
+    // without a colon, all of the text is the host.
+    let find = |wanted: u8| hostport.iter().position(|&b| b == wanted);
+    let host_end = match (find(b':'), find(b']')) {
+        (Some(_), Some(bracket)) if hostport[0] == b'[' => bracket + 1,
+        (Some(colon), _) => colon,
+        (None, _) => hostport.len(),
     };
-    let colon = hostport[address..].iter().position(|&b| b == b':');
-    let (host, port) = match colon.map(|c| address + c) {
-        Some(c) => (&hostport[..c], uri_port(&hostport[c + 1..])),
-        None => (hostport, None),
-    };
+    let (host, rest) = hostport.split_at(host_end);
+    let port = rest.strip_prefix(b":").and_then(uri_port);
     let host = heap.binary(host);
     let path = heap.binary(path);
     let port = port.map_or_else(|| Term::atom(b"undefined"), Term::small);
