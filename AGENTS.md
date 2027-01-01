@@ -26,11 +26,12 @@ make test
 make fmt
 make test-conformance
 make example-elixir    # prints 832040
+make test-miri         # needs nightly with the component miri
 ```
 
 - Codegen bugs only show when a compiled program runs. Run `make test-conformance` for every codegen or runtime change.
 - Every language or runtime feature needs a `Conf.*` module with `go/0` in `test/conformance/lib/`.
-- For scheduler, GC, or mailbox changes, run the suite with `MANA_NURSERY_WORDS=512` and `4096`, each with `MANA_SCHEDULERS=2` and `8`. Set `MANA_GC_VERIFY=1` on one run.
+- For scheduler, GC, or mailbox changes, run the suite with `MANA_NURSERY_WORDS=512` and `4096`, each with `MANA_SCHEDULERS=2` and `8`. Set `MANA_GC_VERIFY=1` on one run. Run `make test-miri` too.
 - For effect analysis changes, run the suite with `MANA_CHECK_ANALYSIS=1`.
 
 ## Codegen rules

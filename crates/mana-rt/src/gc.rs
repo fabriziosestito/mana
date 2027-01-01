@@ -640,4 +640,50 @@ mod tests {
             assert!(valid_kind(k));
         }
     }
+
+    /// Calls a runtime function whose first allocation collects.
+    fn collecting<T>(ctx: &mut ProcCtx, call: impl FnOnce(&mut ProcCtx) -> T) -> T {
+        ctx.heap_top = ctx.heap_end;
+        call(ctx)
+    }
+
+    /// These functions write their root frames by hand. The collector writes to a
+    /// frame, so its pointer must be mutable. `make test-miri` finds a pointer that
+    /// is not.
+    #[test]
+    fn frames_without_roots_follow_their_terms() {
+        let ctx = unsafe { &mut *mana_rt_init() };
+        let bytes = |t: u64| unsafe { bin_bytes_unguarded(t) }.to_vec();
+        let small = |n: i64| small_of(n);
+        let long = [7u8; 100];
+
+        let bin = bytes_to_new_bin(ctx, &long);
+        let part = collecting(ctx, |ctx| mana_rt_bin_slice(ctx, bin, 1, 4));
+        assert_eq!(bytes(part), long[1..5]);
+
+        let bin = bytes_to_new_bin(ctx, &long);
+        let part = collecting(ctx, |ctx| mana_rt_bin_slice(ctx, bin, 1, 90));
+        assert_eq!(bytes(part), long[1..91]);
+
+        let bin = bytes_to_new_bin(ctx, b"abcd");
+        let pair = collecting(ctx, |ctx| mana_rt_split_binary(ctx, bin, small(1)));
+        let halves: Vec<Vec<u8>> = tuple_elems(pair)
+            .unwrap()
+            .iter()
+            .map(|&t| bytes(t))
+            .collect();
+        assert_eq!(halves, [&b"a"[..], b"bcd"]);
+
+        let bin = bytes_to_new_bin(ctx, b"ab");
+        let list = collecting(ctx, |ctx| mana_rt_binary_to_list(ctx, bin));
+        let tuple = collecting(ctx, |ctx| mana_rt_list_to_tuple(ctx, list));
+        let list = collecting(ctx, |ctx| mana_rt_tuple_to_list(ctx, tuple));
+        let list = collecting(ctx, |ctx| mana_rt_append(ctx, list, list));
+        let tuple = collecting(ctx, |ctx| mana_rt_list_to_tuple(ctx, list));
+        let bin = bytes_to_new_bin(ctx, b"new");
+        let tuple = collecting(ctx, |ctx| mana_rt_setelement(ctx, small(1), tuple, bin));
+        let fields = tuple_elems(tuple).unwrap();
+        assert_eq!(bytes(fields[0]), b"new");
+        assert_eq!(&fields[1..], [b'b', b'a', b'b'].map(|b| small(b as i64)));
+    }
 }

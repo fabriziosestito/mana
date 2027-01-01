@@ -983,6 +983,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow, and no unsafe code")]
     fn converted_files_reach_terms_only_through_the_heap() {
         for (file, source, allowed) in CONVERTED {
             assert_eq!(violations(source, allowed), [""; 0], "{file}");
@@ -990,6 +991,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow, and no unsafe code")]
     fn the_scan_finds_other_ways_to_a_term() {
         let allowed = ["heap::{Heap,Root}"];
         assert_eq!(
