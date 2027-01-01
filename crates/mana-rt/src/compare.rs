@@ -1,6 +1,6 @@
 use super::*;
 
-/// `==` and `<`. An integer and a float compare by value.
+/// `<` and the like. An integer and a float compare by value.
 #[no_mangle]
 pub extern "C" fn mana_rt_compare(a: u64, b: u64) -> i64 {
     compare_terms(a, b, false) as i64
@@ -21,10 +21,13 @@ struct Pending {
 }
 
 /// The depth of a comparison is the depth of the terms, so it must not be on the
-/// stack of the process.
+/// stack of the process. The order of large maps is an exception: it compares the
+/// keys on the stack.
 struct Walk {
     now: Pending,
     later: smallvec::SmallVec<[Pending; 8]>,
+    /// Words to visit that are in no term.
+    lists: Vec<Box<[u64]>>,
 }
 
 impl Walk {
@@ -37,6 +40,7 @@ impl Walk {
                 exact,
             },
             later: smallvec::SmallVec::new(),
+            lists: Vec::new(),
         }
     }
 
@@ -44,14 +48,13 @@ impl Walk {
     #[inline]
     fn next(&mut self) -> Option<(u64, u64)> {
         loop {
-            while self.now.len > 0 {
-                let now = &mut self.now;
-                let (a, b) = unsafe { (*now.a, *now.b) };
-                (now.a, now.b) = unsafe { (now.a.add(1), now.b.add(1)) };
-                now.len -= 1;
-                if a != b {
-                    return Some((a, b));
-                }
+            let now = &mut self.now;
+            let (a, b, len) = (now.a, now.b, now.len);
+            let word = |p: *const u64, i: usize| unsafe { *p.add(i) };
+            if let Some(i) = (0..len).find(|&i| word(a, i) != word(b, i)) {
+                (now.a, now.b) = unsafe { (a.add(i + 1), b.add(i + 1)) };
+                now.len = len - i - 1;
+                return Some((word(a, i), word(b, i)));
             }
             self.now = self.later.pop()?;
         }
@@ -66,6 +69,19 @@ impl Walk {
         } else {
             self.now = next;
         }
+    }
+
+    /// Compares the keys of two trees of the same size, and lets the walk visit
+    /// the values that differ.
+    fn enter_trees(&mut self, a: *const u64, b: *const u64) -> std::cmp::Ordering {
+        let found = unsafe { Difference::of(a, b) };
+        let order = found.key_order();
+        if order.is_eq() {
+            let (x, y) = found.values();
+            self.enter(x.as_ptr(), y.as_ptr(), x.len(), self.now.exact);
+            self.lists.extend([x, y]);
+        }
+        order
     }
 }
 
@@ -96,6 +112,10 @@ fn compare_heads(a: u64, b: u64, walk: &mut Walk) -> std::cmp::Ordering {
         return ra.cmp(&rb);
     }
     let exact = walk.now.exact;
+    if ra == 6 && unsafe { *(a as *const u64) | *(b as *const u64) } & MAP_TREE_BIT != 0 {
+        let size = |t: u64| MapRef::of(t).expect("a map").size();
+        return (size(a).cmp(&size(b))).then_with(|| walk.enter_trees(a as _, b as _));
+    }
     let mut enter = |a: *const u64, b: *const u64, len: usize, exact: bool| {
         walk.enter(a, b, len, exact);
         Equal
@@ -168,21 +188,33 @@ fn compare_int_float(i: u64, f: f64) -> std::cmp::Ordering {
     }
 }
 
+/// `=:=`
 #[no_mangle]
 pub extern "C" fn mana_rt_eq_exact(a: u64, b: u64) -> i64 {
+    equal_terms(a, b, true) as i64
+}
+
+/// `==`. An integer and a float are equal by value, but not as keys of a map.
+#[no_mangle]
+pub extern "C" fn mana_rt_equal(a: u64, b: u64) -> i64 {
+    equal_terms(a, b, false) as i64
+}
+
+#[inline]
+fn equal_terms(a: u64, b: u64, exact: bool) -> bool {
     if a == b {
-        return 1;
+        return true;
     }
     if !may_hold_same(a, b) {
-        return 0;
+        return !exact && equal_numbers(a, b);
     }
-    let mut walk = Walk::new(&a, &b, true);
+    let mut walk = Walk::new(&a, &b, exact);
     while let Some((a, b)) = walk.next() {
         if !equal_heads(a, b, &mut walk) {
-            return 0;
+            return false;
         }
     }
-    1
+    true
 }
 
 /// False for two different words if one is an immediate or the tags differ.
@@ -192,23 +224,24 @@ fn may_hold_same(a: u64, b: u64) -> bool {
     tag == b & TAG_MASK && matches!(tag, TAG_CONS | TAG_BOXED)
 }
 
+fn equal_numbers(a: u64, b: u64) -> bool {
+    type_rank(a) == 0 && type_rank(b) == 0 && compare_numbers(a, b, false).is_eq()
+}
+
 /// Whether `a` and `b` hold the same themselves. `walk` gets the terms in them.
 fn equal_heads(a: u64, b: u64, walk: &mut Walk) -> bool {
+    let exact = walk.now.exact;
     if !may_hold_same(a, b) {
-        return false;
+        return !exact && equal_numbers(a, b);
     }
     let (pa, pb) = ((a & !TAG_MASK) as *const u64, (b & !TAG_MASK) as *const u64);
-    let mut enter = |first: usize, len: usize| {
-        walk.enter(
-            unsafe { pa.add(first) },
-            unsafe { pb.add(first) },
-            len,
-            true,
-        );
+    let mut enter = |first: usize, len: usize, exact: bool| {
+        let (a, b) = unsafe { (pa.add(first), pb.add(first)) };
+        walk.enter(a, b, len, exact);
         true
     };
     if a & TAG_MASK == TAG_CONS {
-        return enter(0, 2);
+        return enter(0, 2, exact);
     }
     unsafe {
         let (ha, hb) = (*pa, *pb);
@@ -219,14 +252,28 @@ fn equal_heads(a: u64, b: u64, walk: &mut Walk) -> bool {
                 && bin_bytes_unguarded(a) == bin_bytes_unguarded(b);
         }
         if ha != hb {
-            return false;
+            return !exact && equal_numbers(a, b);
         }
         match ha & 0xff {
-            KIND_FLOAT => *pa.add(1) == *pb.add(1),
-            KIND_TUPLE => enter(1, (ha >> 8) as usize),
-            KIND_MAP => enter(1, 2 * (ha >> 8) as usize),
+            KIND_FLOAT if exact => *pa.add(1) == *pb.add(1),
+            KIND_FLOAT => equal_numbers(a, b),
+            KIND_TUPLE => enter(1, (ha >> 8) as usize, exact),
+            // The keys decide the shape of a tree, so equal maps have the same nodes.
+            KIND_MAP | KIND_MAP_TREE | KIND_MAP_NODE => {
+                let end = 1 + payload_words(ha);
+                if exact {
+                    return enter(1, end - 1, true);
+                }
+                let values = match ha & 0xff {
+                    KIND_MAP => 1 + (ha >> 8) as usize,
+                    _ => first_value(pa),
+                };
+                enter(values, end - values, false);
+                enter(1, values - 1, true)
+            }
             KIND_FUN => {
-                (ha & FUN_EXTERNAL != 0 || *pa.add(1) == *pb.add(1)) && enter(2, fun_captures(ha))
+                (ha & FUN_EXTERNAL != 0 || *pa.add(1) == *pb.add(1))
+                    && enter(2, fun_captures(ha), exact)
             }
             KIND_BIGNUM => (1..=(ha >> 9) as usize).all(|i| *pa.add(i) == *pb.add(i)),
             _ => false,
@@ -447,7 +494,7 @@ pub extern "C" fn mana_rt_lists_keyfind(
             let header = unsafe { *hp };
             if header & 0xff == KIND_TUPLE && header >> 8 >= idx {
                 let el = unsafe { *hp.add(idx as usize) };
-                if mana_rt_compare(el, key) == 0 {
+                if mana_rt_equal(el, key) == 1 {
                     return match mode {
                         KEYFIND_MEMBER => known().true_a,
                         KEYFIND_SEARCH => {

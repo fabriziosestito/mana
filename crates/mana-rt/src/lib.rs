@@ -89,7 +89,9 @@
 //! * `arith.rs` holds numbers, and `bigint.rs` holds the limb math.
 //!   `compare.rs` holds term order, equality, and the list and tuple BIFs.
 //!   `segment.rs` holds the float and utf segments of a binary.
-//!   `maps.rs`, `binary.rs`, `convert.rs`, `io.rs`, `etf.rs`, `re.rs`,
+//!   `maps.rs` holds the map BIFs, `map_tree.rs` the form of a map with more
+//!   than 32 keys, and `map_hash.rs` the hash of its keys.
+//!   `binary.rs`, `convert.rs`, `io.rs`, `etf.rs`, `re.rs`,
 //!   `crypto.rs`, and `codec.rs` (zlib) hold the other data BIFs.
 //! * `reactor.rs` holds the mio thread. `tcp.rs`, `inet_opts.rs`, and
 //!   `sockaddr.rs` hold sockets, their options, and their addresses. `file.rs`, `prim_file.rs`, and
@@ -148,6 +150,8 @@ mod heap_limit;
 mod inet_opts;
 mod io;
 mod mailbox;
+mod map_hash;
+mod map_tree;
 mod maps;
 mod match_spec;
 mod native;
@@ -195,6 +199,8 @@ pub(crate) use heap_limit::*;
 pub(crate) use inet_opts::*;
 pub(crate) use io::*;
 pub(crate) use mailbox::*;
+pub(crate) use map_hash::*;
+pub(crate) use map_tree::*;
 pub(crate) use maps::*;
 pub(crate) use match_spec::*;
 pub(crate) use os_signal::*;

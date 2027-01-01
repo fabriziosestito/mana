@@ -55,7 +55,15 @@ fn encode_atom(t: u64, out: &mut Vec<u8>) {
 }
 
 /// The error is the local fun that has no encoding.
-pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(), u64> {
+///
+/// BEAM writes a large map in the order of its slots, downwards. `sorted` is the
+/// option `deterministic`: the order of the keys.
+pub(crate) fn etf_encode(
+    ctx: &ProcCtx,
+    t: u64,
+    sorted: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), u64> {
     let mut rest = vec![Rest::Term(t)];
     while let Some(next) = rest.pop() {
         let t = match next {
@@ -78,12 +86,26 @@ pub(crate) fn etf_encode(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>) -> Result<(),
                 unsafe { *p.add(i) }
             }
         };
-        encode_one(ctx, t, out, &mut rest)?;
+        match MapRef::of(t) {
+            Some(map @ MapRef::Tree(_)) => encode_tree(map, sorted, out, &mut rest),
+            _ => encode_one(ctx, t, out, &mut rest)?,
+        }
     }
     Ok(())
 }
 
-/// Writes `t` without the terms in it, which go to `rest`.
+fn encode_tree(map: MapRef, sorted: bool, out: &mut Vec<u8>, rest: &mut Vec<Rest>) {
+    out.push(MAP_EXT);
+    out.extend_from_slice(&(map.size() as u32).to_be_bytes());
+    // The last one that goes to `rest` is the first one in the output.
+    let mut pairs: Vec<_> = map.entries(SlotOrder::Up).collect();
+    if sorted {
+        pairs.sort_unstable_by(|a, b| map_key_cmp(b.0, a.0));
+    }
+    rest.extend((pairs.iter()).flat_map(|&(k, v)| [Rest::Term(v), Rest::Term(k)]));
+}
+
+/// Writes `t` without the terms in it, which go to `rest`. `t` is no large map.
 fn encode_one(ctx: &ProcCtx, t: u64, out: &mut Vec<u8>, rest: &mut Vec<Rest>) -> Result<(), u64> {
     match t & TAG_MASK {
         TAG_SMALL => {
@@ -296,7 +318,7 @@ impl Open {
         }
         roots.truncate(first);
         if is_map {
-            mana_rt_map_norm(p as u64)
+            mana_rt_map_norm(roots.ctx, p as u64)
         } else {
             p as u64
         }
@@ -502,10 +524,12 @@ fn reference(creation: u32, words: Vec<u32>) -> Result<u64, ()> {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_term_to_binary(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
+pub extern "C" fn mana_rt_term_to_binary(ctx: *mut ProcCtx, t: u64, opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
+    let sorted = (list_elems(opts).iter().flatten())
+        .any(|&o| o & TAG_MASK == TAG_ATOM && atom_bytes(o) == b"deterministic");
     let mut out = vec![VERSION_MAGIC];
-    if let Err(fun) = etf_encode(ctx, t, &mut out) {
+    if let Err(fun) = etf_encode(ctx, t, sorted, &mut out) {
         return raise_pair(ctx, atom_intern(b"unsupported_local_fun"), fun);
     }
     bytes_to_new_bin(ctx, &out)
@@ -528,7 +552,7 @@ pub extern "C" fn mana_rt_term_to_iovec(ctx: *mut ProcCtx, t: u64) -> u64 {
 pub extern "C" fn mana_rt_external_size(ctx: *mut ProcCtx, t: u64, _opts: u64) -> u64 {
     let ctx = unsafe { &mut *ctx };
     let mut out = vec![VERSION_MAGIC];
-    if etf_encode(ctx, t, &mut out).is_err() {
+    if etf_encode(ctx, t, false, &mut out).is_err() {
         return raise_badarg(ctx);
     }
     ((out.len() as u64) << 3) | TAG_SMALL

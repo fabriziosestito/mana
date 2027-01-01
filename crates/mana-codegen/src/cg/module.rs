@@ -41,7 +41,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             let pair = Expr::Tuple(vec![name, value.clone()]);
             if !is_static_term(&pair) {
                 self.warn(format!(
-                    "{}: module_info lacks an attribute with a map or a large integer",
+                    "{}: module_info lacks an attribute whose value is not a constant here",
                     self.module_name
                 ));
                 continue;

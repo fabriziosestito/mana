@@ -17,6 +17,135 @@ pub(crate) fn lit_key_ord(a: &Literal, b: &Literal) -> std::cmp::Ordering {
 }
 
 impl<'ctx, 'p> Cg<'ctx, 'p> {
+    /// A map literal above `MAP_FLAT_MAX` with constant keys and mostly constant
+    /// values. The program builds the tree of the constants once, because the hash
+    /// of a key is not known here, and then puts the other values in it.
+    pub(crate) fn large_literal_map(
+        &self,
+        f: FunctionValue<'ctx>,
+        pairs: &[(Expr, MapAssoc, Expr)],
+        scope: &mut Scope<'ctx>,
+    ) -> CgResult<Option<IntValue<'ctx>>> {
+        let n = pairs.len();
+        let others: Vec<_> = pairs.iter().filter(|p| !is_static_term(&p.2)).collect();
+        // The put of a pair costs about as much as four pairs of a new map.
+        if n <= MAP_FLAT_MAX
+            || 4 * others.len() > n
+            || !pairs.iter().all(|(k, _, _)| is_static_term(k))
+        {
+            return Ok(None);
+        }
+        let constant = |e| self.const_term(f, e);
+        let mut words = vec![self.i64t.const_int(((n as u64) << 8) | KIND_MAP, false)];
+        for (k, _, _) in pairs {
+            words.push(constant(k)?.expect("a static key"));
+        }
+        // Equal constants are the same global.
+        if words[1..].iter().collect::<HashSet<_>>().len() != n {
+            return Ok(None);
+        }
+        for (_, _, v) in pairs {
+            words.push(constant(v)?.unwrap_or_else(|| self.nil()));
+        }
+        let flat = self.const_boxed("mana_map_pairs", &words, 0);
+        let mut map = self.map_built_once(f, flat)?;
+        let values: Vec<&Expr> = others.iter().map(|(_, _, v)| v).collect();
+        let slots = self.eval_all_rooted(f, &values, scope)?;
+        for ((k, _, _), slot) in others.iter().zip(&slots) {
+            let key = constant(k)?.expect("a static key");
+            let value = self.rooted_get(slot)?;
+            let word = BasicMetadataTypeEnum::IntType(self.i64t);
+            let put = self.rt_fn("mana_rt_map_put", || {
+                let ctx = BasicMetadataTypeEnum::PointerType(self.ptrt);
+                self.i64t.fn_type(&[ctx, word, word, word], false)
+            });
+            let args = [self.ctx_val().into(), key.into(), value.into(), map.into()];
+            let call = self.builder.build_call(put, &args, "map").map_err(be)?;
+            map = call_result(call)?.into_int_value();
+        }
+        Ok(Some(map))
+    }
+
+    /// The map of the constant `flat`. It is in no heap, so it never moves.
+    fn map_built_once(
+        &self,
+        f: FunctionValue<'ctx>,
+        flat: IntValue<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        let cache = self.module.add_global(self.i64t, None, "mana_map_cache");
+        cache.set_initializer(&self.i64t.const_zero());
+        cache.set_alignment(8);
+        cache.set_linkage(Linkage::Internal);
+        let cache = cache.as_pointer_value();
+        let load = self.builder.build_load(self.i64t, cache, "map.cached");
+        let cached = load.map_err(be)?.into_int_value();
+        let load = cached.as_instruction().expect("a load");
+        load.set_alignment(8).map_err(|e| e.to_string())?;
+        // It makes the words of the tree visible that another scheduler wrote.
+        load.set_atomic_ordering(AtomicOrdering::Acquire)
+            .map_err(|e| e.to_string())?;
+        let before = self.builder.get_insert_block().unwrap();
+        let build = self.ctx.append_basic_block(f, "map.build");
+        let done = self.ctx.append_basic_block(f, "map.built");
+        let is_new = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, cached, self.i64t.const_zero(), "map.new")
+            .map_err(be)?;
+        self.builder
+            .build_conditional_branch(is_new, build, done)
+            .map_err(be)?;
+        self.builder.position_at_end(build);
+        let callee = self.rt_fn("mana_rt_map_literal", || {
+            let cache = BasicMetadataTypeEnum::PointerType(self.ptrt);
+            let flat = BasicMetadataTypeEnum::IntType(self.i64t);
+            self.i64t.fn_type(&[cache, flat], false)
+        });
+        let call = self
+            .builder
+            .build_call(callee, &[cache.into(), flat.into()], "map")
+            .map_err(be)?;
+        let built = call_result(call)?.into_int_value();
+        self.builder.build_unconditional_branch(done).map_err(be)?;
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(self.i64t, "map").map_err(be)?;
+        phi.add_incoming(&[(&cached, before), (&built, build)]);
+        Ok(phi.as_basic_value().into_int_value())
+    }
+
+    /// Whether `t` is a map in one of the two forms.
+    pub(crate) fn is_map(
+        &self,
+        f: FunctionValue<'ctx>,
+        t: IntValue<'ctx>,
+    ) -> CgResult<IntValue<'ctx>> {
+        self.kind_test(f, t, |s, header| {
+            let kind = s
+                .builder
+                .build_and(header, s.i64t.const_int(0xff & !MAP_TREE_BIT, false), "k")
+                .map_err(be)?;
+            s.builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    kind,
+                    s.i64t.const_int(KIND_MAP, false),
+                    "k.m",
+                )
+                .map_err(be)
+        })
+    }
+
+    /// Whether the header of a map is that of a large one.
+    fn is_tree(&self, header: IntValue<'ctx>) -> CgResult<IntValue<'ctx>> {
+        let bit = self
+            .builder
+            .build_and(header, self.i64t.const_int(MAP_TREE_BIT, false), "map.tree")
+            .map_err(be)?;
+        self.builder
+            .build_int_compare(IntPredicate::NE, bit, self.i64t.const_zero(), "map.large")
+            .map_err(be)
+    }
+
+    /// The value of a key that is an immediate term.
     pub(crate) fn inline_map_get(
         &self,
         f: FunctionValue<'ctx>,
@@ -33,12 +162,35 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .builder
             .build_right_shift(header, self.i64t.const_int(8, false), false, "map.n")
             .map_err(be)?;
+        let large = self.is_tree(header)?;
         let entry = self.builder.get_insert_block().unwrap();
+        let tree = self.ctx.append_basic_block(f, "mg.tree");
+        let found = self.ctx.append_basic_block(f, "mg.found");
         let head = self.ctx.append_basic_block(f, "mg.head");
         let body = self.ctx.append_basic_block(f, "mg.body");
         let next = self.ctx.append_basic_block(f, "mg.next");
         let hit = self.ctx.append_basic_block(f, "mg.hit");
-        self.builder.build_unconditional_branch(head).map_err(be)?;
+        self.builder
+            .build_conditional_branch(large, tree, head)
+            .map_err(be)?;
+
+        self.builder.position_at_end(tree);
+        let call = self
+            .builder
+            .build_call(
+                self.rt_tt_i64("mana_rt_map_pat_get"),
+                &[subject.into(), key.into()],
+                "mg.large",
+            )
+            .map_err(be)?;
+        let from_tree = call_result(call)?.into_int_value();
+        let miss = self
+            .builder
+            .build_int_compare(IntPredicate::EQ, from_tree, self.sentinel(), "mg.miss")
+            .map_err(be)?;
+        self.builder
+            .build_conditional_branch(miss, fail, found)
+            .map_err(be)?;
 
         self.builder.position_at_end(head);
         let i = self.builder.build_phi(self.i64t, "mg.i").map_err(be)?;
@@ -92,11 +244,16 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                 .build_in_bounds_gep(self.i64t, p, &[voff], "mg.vp")
                 .map_err(be)?
         };
-        Ok(self
+        let from_flat = self
             .builder
             .build_load(self.i64t, vptr, "mg.v")
-            .map_err(be)?
-            .into_int_value())
+            .map_err(be)?;
+        self.builder.build_unconditional_branch(found).map_err(be)?;
+
+        self.builder.position_at_end(found);
+        let v = self.builder.build_phi(self.i64t, "mg.r").map_err(be)?;
+        v.add_incoming(&[(&from_tree, tree), (&from_flat, hit)]);
+        Ok(v.as_basic_value().into_int_value())
     }
 
     pub(crate) fn compile_maps_bif(
@@ -326,20 +483,7 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
 
     /// Raises `{badmap, M}` when `m` is not a map.
     fn guard_map(&self, f: FunctionValue<'ctx>, m: IntValue<'ctx>) -> CgResult<()> {
-        let is_map = self.kind_test(f, m, |s, header| {
-            let k = s
-                .builder
-                .build_and(header, s.i64t.const_int(0xff, false), "k")
-                .map_err(be)?;
-            s.builder
-                .build_int_compare(
-                    IntPredicate::EQ,
-                    k,
-                    s.i64t.const_int(KIND_MAP, false),
-                    "k.m",
-                )
-                .map_err(be)
-        })?;
+        let is_map = self.is_map(f, m)?;
         let bad = self.ctx.append_basic_block(f, "badmap");
         let cont = self.ctx.append_basic_block(f, "ok");
         self.builder
@@ -372,10 +516,32 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             .build_int_to_ptr(m, self.ptrt, "ms.p")
             .map_err(be)?;
         let header = self.load_word(p, 0)?;
+        let large = self.is_tree(header)?;
+        // The size of a large map is the word after the header. A flat map can have
+        // no such word, and its size is in the header.
+        let at = self
+            .builder
+            .build_int_z_extend(large, self.i64t, "ms.at")
+            .map_err(be)?;
+        let word = unsafe {
+            self.builder
+                .build_in_bounds_gep(self.i64t, p, &[at], "ms.wp")
+                .map_err(be)?
+        };
+        let word = self
+            .builder
+            .build_load(self.i64t, word, "ms.w")
+            .map_err(be)?
+            .into_int_value();
         let n = self
             .builder
-            .build_right_shift(header, self.i64t.const_int(8, false), false, "ms.n")
+            .build_right_shift(word, self.i64t.const_int(8, false), false, "ms.n")
             .map_err(be)?;
-        self.retag_int(n)
+        let n = self.retag_int(n)?;
+        Ok(self
+            .builder
+            .build_select(large, word, n, "ms.size")
+            .map_err(be)?
+            .into_int_value())
     }
 }

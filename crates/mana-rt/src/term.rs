@@ -81,6 +81,8 @@ pub(crate) fn payload_words(header: u64) -> usize {
         KIND_FLOAT => 1,
         KIND_FUN => 1 + fun_captures(header),
         KIND_MAP => 2 * (header >> 8) as usize,
+        KIND_MAP_TREE => 1 + node_words(header),
+        KIND_MAP_NODE => node_words(header),
         KIND_BIN => (((header & !BIN_BUFFER) >> 8) as usize).div_ceil(8),
         KIND_SUBBIN => 2,
         KIND_BIGNUM => (header >> 9) as usize,
@@ -222,7 +224,7 @@ pub(crate) fn type_rank(t: u64) -> u8 {
             match header & 0xff {
                 KIND_FLOAT => 0,
                 KIND_FUN => 3,
-                KIND_MAP => 6,
+                KIND_MAP | KIND_MAP_TREE => 6,
                 KIND_BIN | KIND_SUBBIN => 9,
                 KIND_BIGNUM => 0,
                 _ => 5,

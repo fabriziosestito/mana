@@ -214,9 +214,8 @@ fn match_vars(pat: u64, out: &mut Vec<i64>) -> Result<(), ()> {
         for &e in elems {
             match_vars(e, out)?;
         }
-    } else if let Some((p, n)) = map_parts(pat) {
-        for i in 0..n {
-            let (key, value) = unsafe { (*p.add(1 + i), *p.add(1 + n + i)) };
+    } else if let Some(map) = MapRef::of(pat) {
+        for (key, value) in map.entries(SlotOrder::Up) {
             if is_any(key) || match_var(key).is_some() {
                 return Err(());
             }
@@ -239,7 +238,7 @@ fn is_ground(pat: u64) -> bool {
         let p = (pat & !TAG_MASK) as *const u64;
         return unsafe { is_ground(*p) && is_ground(*p.add(1)) };
     }
-    !is_any(pat) && match_var(pat).is_none() && map_parts(pat).is_none()
+    !is_any(pat) && match_var(pat).is_none() && MapRef::of(pat).is_none()
 }
 
 /// The key of the only rows that can match.
@@ -325,7 +324,7 @@ fn builds_match(pat: u64, expr: u64, literal: bool) -> bool {
         let special = matches!(atom_bytes(expr), b"_" | b"$_" | b"$$");
         return pat == expr && !special && !(literal && match_var(expr).is_some());
     }
-    map_parts(expr).is_none() && mana_rt_eq_exact(pat, expr) == 1
+    MapRef::of(expr).is_none() && mana_rt_eq_exact(pat, expr) == 1
 }
 
 fn parse_expr(roots: &mut Roots, t: u64, vars: &[i64]) -> Result<Expr, ()> {
@@ -366,10 +365,9 @@ fn parse_expr(roots: &mut Roots, t: u64, vars: &[i64]) -> Result<Expr, ()> {
             Box::new(parse_expr(roots, tl, vars)?),
         ));
     }
-    if let Some((p, n)) = map_parts(t) {
-        let mut pairs = Vec::with_capacity(n);
-        for i in 0..n {
-            let (k, v) = unsafe { (*p.add(1 + i), *p.add(1 + n + i)) };
+    if let Some(map) = MapRef::of(t) {
+        let mut pairs = Vec::with_capacity(map.size());
+        for (k, v) in map.entries(SlotOrder::Up) {
             pairs.push((parse_expr(roots, k, vars)?, parse_expr(roots, v, vars)?));
         }
         return Ok(Expr::Map(pairs));
@@ -479,7 +477,7 @@ fn eval_unscoped(roots: &mut Roots, expr: &Expr, row: &Row, base: usize) -> Opti
                     *m.add(1 + n + i) = roots.get(base + 2 * i + 1);
                 }
             }
-            mana_rt_map_norm(m as u64)
+            mana_rt_map_norm(roots.ctx, m as u64)
         }
         Expr::Call(op @ (Op::Andalso | Op::Orelse), args) => {
             let stop = *op == Op::Orelse;
@@ -534,11 +532,8 @@ fn call(roots: &mut Roots, op: Op, base: usize) -> Option<u64> {
         Op::IsPort => test(port_id(a).is_some()),
         Op::IsReference => test(a & 0xF == REF_TAG4),
         Op::IsTuple => test(tuple_elems(a).is_some()),
-        Op::IsMap => test(map_parts(a).is_some()),
-        Op::IsMapKey => {
-            let (p, n) = map_parts(b)?;
-            test(map_index(p, n, a).is_ok())
-        }
+        Op::IsMap => test(MapRef::of(a).is_some()),
+        Op::IsMapKey => test(MapRef::of(b)?.get(a).is_some()),
         Op::IsBinary => test(bin_parts(a).is_some()),
         Op::IsBoolean => test(as_bool(a).is_some()),
         Op::IsFunction if args.len() == 1 => test(fun_arity(a).is_some()),
@@ -569,8 +564,8 @@ fn call(roots: &mut Roots, op: Op, base: usize) -> Option<u64> {
             Order::Le => compare_terms(a, b, false).is_le(),
             Order::Gt => compare_terms(a, b, false).is_gt(),
             Order::Ge => compare_terms(a, b, false).is_ge(),
-            Order::Eq => compare_terms(a, b, false).is_eq(),
-            Order::Ne => compare_terms(a, b, false).is_ne(),
+            Order::Eq => mana_rt_equal(a, b) == 1,
+            Order::Ne => mana_rt_equal(a, b) == 0,
             Order::ExactEq => mana_rt_eq_exact(a, b) == 1,
             Order::ExactNe => mana_rt_eq_exact(a, b) != 1,
         }),
@@ -583,12 +578,8 @@ fn call(roots: &mut Roots, op: Op, base: usize) -> Option<u64> {
             let i = usize::try_from(int(a)? - 1).ok()?;
             tuple_elems(b)?.get(i).copied()
         }
-        Op::MapGet => {
-            let (p, n) = map_parts(b)?;
-            let i = map_index(p, n, a).ok()?;
-            Some(unsafe { *p.add(1 + n + i) })
-        }
-        Op::MapSize => Some(small(map_parts(a)?.1)),
+        Op::MapGet => MapRef::of(b)?.get(a),
+        Op::MapSize => Some(small(MapRef::of(a)?.size())),
         Op::TupleSize => Some(small(tuple_elems(a)?.len())),
         Op::ByteSize => Some(small(bin_parts(a)?.1)),
         Op::BitSize => Some(small(bin_parts(a)?.1 * 8)),
@@ -636,11 +627,9 @@ fn match_term(pat: u64, val: u64, vars: &mut Vec<(i64, u64)>) -> bool {
         return pats.len() == vals.len()
             && (pats.iter().zip(vals)).all(|(&p, &v)| match_term(p, v, vars));
     }
-    if let (Some((pp, pn)), Some((vp, vn))) = (map_parts(pat), map_parts(val)) {
-        return (0..pn).all(|i| unsafe {
-            map_index(vp, vn, *pp.add(1 + i))
-                .is_ok_and(|j| match_term(*pp.add(1 + pn + i), *vp.add(1 + vn + j), vars))
-        });
+    if let (Some(pats), Some(map)) = (MapRef::of(pat), MapRef::of(val)) {
+        return (pats.entries(SlotOrder::Up))
+            .all(|(key, pat)| (map.get(key)).is_some_and(|val| match_term(pat, val, vars)));
     }
     if pat & TAG_MASK == TAG_CONS && val & TAG_MASK == TAG_CONS {
         let (pp, vp) = (

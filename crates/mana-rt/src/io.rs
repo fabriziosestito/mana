@@ -220,16 +220,16 @@ pub(crate) fn write_term(t: u64, out: &mut Vec<u8>) {
                         out.push(b'>');
                     }
                 },
-                KIND_MAP => {
-                    let n = (header >> 8) as usize;
+                KIND_MAP | KIND_MAP_TREE => {
                     out.extend_from_slice(b"#{");
-                    for i in 0..n {
+                    let map = MapRef::of(t).expect("a map");
+                    for (i, (key, value)) in map.entries(SlotOrder::Up).enumerate() {
                         if i > 0 {
                             out.push(b',');
                         }
-                        write_term(*p.add(1 + i), out);
+                        write_term(key, out);
                         out.extend_from_slice(b"=>");
-                        write_term(*p.add(1 + n + i), out);
+                        write_term(value, out);
                     }
                     out.push(b'}');
                 }

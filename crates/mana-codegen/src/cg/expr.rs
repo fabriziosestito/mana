@@ -529,19 +529,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
             Expr::Binary(segs) => self.compile_binary_construct(f, segs, scope),
             Expr::Map { pairs, update } => match update {
                 None => {
-                    let lit_keys: Option<Vec<&Literal>> = pairs
-                        .iter()
-                        .map(|(k, _, _)| match k {
-                            Expr::Lit(l @ (Literal::Int(_) | Literal::Atom(_) | Literal::Nil)) => {
-                                Some(l)
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    if let Some(keys) = lit_keys {
-                        let mut sorted: Vec<&Literal> = keys.clone();
-                        sorted.sort_by(|a, b| lit_key_ord(a, b));
-                        sorted.dedup();
+                    if let Some(c) = self.const_term(f, e)? {
+                        return Ok(c);
+                    }
+                    if let Some(map) = self.large_literal_map(f, pairs, scope)? {
+                        return Ok(map);
+                    }
+                    let flat =
+                        flat_literal_keys(pairs).filter(|(_, keys)| keys.len() <= MAP_FLAT_MAX);
+                    if let Some((keys, sorted)) = flat {
                         let m2 = sorted.len();
                         let children: Vec<&Expr> = pairs.iter().map(|(_, _, v)| v).collect();
                         let slots = self.eval_all_rooted(f, &children, scope)?;
@@ -589,10 +585,15 @@ impl<'ctx, 'p> Cg<'ctx, 'p> {
                         .builder
                         .build_call(
                             self.rt_fn("mana_rt_map_norm", || {
-                                self.i64t
-                                    .fn_type(&[BasicMetadataTypeEnum::IntType(self.i64t)], false)
+                                self.i64t.fn_type(
+                                    &[
+                                        BasicMetadataTypeEnum::PointerType(self.ptrt),
+                                        BasicMetadataTypeEnum::IntType(self.i64t),
+                                    ],
+                                    false,
+                                )
                             }),
-                            &[raw.into()],
+                            &[self.ctx_val().into(), raw.into()],
                             "map",
                         )
                         .map_err(be)?;

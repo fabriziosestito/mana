@@ -6,7 +6,15 @@ pub(crate) const POISON: u64 = 0xdead_beef_dead_bee5;
 pub(crate) fn valid_kind(header: u64) -> bool {
     matches!(
         header & 0xff,
-        KIND_TUPLE | KIND_FLOAT | KIND_FUN | KIND_BIGNUM | KIND_MAP | KIND_BIN | KIND_SUBBIN
+        KIND_TUPLE
+            | KIND_FLOAT
+            | KIND_FUN
+            | KIND_BIGNUM
+            | KIND_MAP
+            | KIND_MAP_TREE
+            | KIND_MAP_NODE
+            | KIND_BIN
+            | KIND_SUBBIN
     )
 }
 
@@ -280,8 +288,8 @@ pub(crate) unsafe fn scan_fields(p: *mut u64, is_cons: bool, f: &mut impl FnMut(
                     f(p.add(2 + i));
                 }
             }
-            KIND_MAP => {
-                for i in 0..2 * (header >> 8) as usize {
+            KIND_MAP | KIND_MAP_TREE | KIND_MAP_NODE => {
+                for i in 0..payload_words(header) {
                     f(p.add(1 + i));
                 }
             }
@@ -617,6 +625,8 @@ mod tests {
             KIND_FUN,
             KIND_BIGNUM,
             KIND_MAP,
+            KIND_MAP_TREE,
+            KIND_MAP_NODE,
             KIND_BIN,
             KIND_SUBBIN,
         ] {
