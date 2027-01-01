@@ -191,6 +191,12 @@ defmodule Conf.EtsTables do
       show(:row, fn -> :ets.lookup(t, :e) end)
       show(:none, fn -> :ets.update_element(t, :none, {2, 1}) end)
       show(:none, fn -> :ets.update_element(t, :none, {1, 1}) end)
+
+      for spec <- [:bad, [], [:bad], {2}, {:a, 1}, {9, 1}, [{2, 1} | :x]] do
+        show({:none, spec}, fn -> :ets.update_element(t, :none, spec) end)
+        show({:default, spec}, fn -> :ets.update_element(t, {:d, spec}, spec, {:ignored, 1, 2}) end)
+      end
+
       show(:default, fn -> :ets.update_element(t, :new, {2, 5}, {:ignored, 1, 2}) end)
       show(:default, fn -> :ets.update_element(t, :new, {3, 6}, {:ignored, 1, 2}) end)
       show(:default, fn -> :ets.update_element(t, :bad, {4, 6}, {:ignored, 1, 2}) end)

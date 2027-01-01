@@ -1514,16 +1514,13 @@ pub extern "C" fn mana_rt_ets_update_element(
     let has_default = !default.is_missing();
     let (heap, [tab, key, spec, default]) = Heap::enter(ctx, [tab, key, spec, default]);
     let specs = one_or_list(heap.get(spec));
-    let pairs = specs.into_iter().map(|t| match t.as_tuple() {
-        Some(&[pos, value]) if pos.as_small().is_some() => Some((pos, value)),
-        _ => None,
-    });
-    let Some(pairs) = pairs.collect::<Option<Vec<_>>>() else {
-        return heap.badarg();
-    };
     let default = has_default.then_some(default);
+    // BEAM does not look at the specs if the table has no such key.
     let done = update_row(&heap, tab, key, default, |keypos, fields| {
-        for &(pos, value) in &pairs {
+        for t in &specs {
+            let &[pos, value] = t.as_tuple()? else {
+                return None;
+            };
             *field_at(fields, keypos, pos)? = value;
         }
         Some(())
