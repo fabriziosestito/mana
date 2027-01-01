@@ -399,9 +399,10 @@ pub(crate) fn run_match_spec(heap: &mut Heap, clauses: &[Clause], object: Root) 
         if !bind(heap, clause, object, &mut vars) {
             continue;
         }
-        let row = Row {
+        let mut row = Row {
             object,
             vars: &vars,
+            in_body: false,
         };
         let results = heap.mark();
         let holds = clause.guards.iter().all(|guard| {
@@ -411,13 +412,13 @@ pub(crate) fn run_match_spec(heap: &mut Heap, clauses: &[Clause], object: Root) 
             holds
         });
         if holds {
+            row.in_body = true;
             // Most bodies only name a term that has a root.
             let result = match &clause.body {
-                Expr::Object => Some(object),
-                Expr::Lit(literal) => Some(*literal),
-                body => eval(heap, body, &row),
+                Expr::Object => object,
+                Expr::Lit(literal) => *literal,
+                body => eval(heap, body, &row).expect("an error in a body is a value"),
             };
-            let result = result.unwrap_or_else(|| heap.root(Term::atom(b"EXIT")));
             return Some(heap.keep(mark, heap.get(result)));
         }
     }
@@ -444,10 +445,13 @@ struct Row<'a> {
     object: Root,
     /// In the order of the variables.
     vars: &'a [(i64, Root)],
+    /// In a body, a call that fails has the value 'EXIT', and the rest goes on. In a
+    /// guard, it makes the whole guard false.
+    in_body: bool,
 }
 
-/// The value is the only root that this adds. None is an error, and adds none: it
-/// makes a guard false and a result 'EXIT'.
+/// The value is the only root that this adds. None is an error in a guard, and adds
+/// none.
 #[inline]
 fn eval(heap: &mut Heap, expr: &Expr, row: &Row) -> Option<Root> {
     match expr {
@@ -463,6 +467,9 @@ fn eval(heap: &mut Heap, expr: &Expr, row: &Row) -> Option<Root> {
     let value = eval_from(heap, expr, row, mark);
     if value.is_none() {
         heap.truncate(mark);
+        if row.in_body {
+            return Some(heap.root(Term::atom(b"EXIT")));
+        }
     }
     value
 }

@@ -9,6 +9,7 @@ defmodule Conf.MatchSpec do
   def go do
     guards()
     bodies()
+    errors()
     operators()
     invalid()
     limits()
@@ -196,6 +197,62 @@ defmodule Conf.MatchSpec do
     for a <- [true, false, 5, 1.5, :a], op <- [:not, :+, :-, :bnot, :and, :or, :andalso, :orelse] do
       eval({:k, a}, {:k, :"$1"}, {op, :"$1"})
     end
+  end
+
+  # In a body, only the call that fails becomes 'EXIT'. In a guard, an error makes
+  # the whole guard false, also inside `orelse`.
+  defp errors do
+    t = :ets.new(:conf_ms, [])
+    :ets.insert(t, {1, :x, 0})
+    bad = {:length, :"$2"}
+
+    for expr <- [
+          bad,
+          {{:"$1", bad}},
+          [bad | :"$1"],
+          [:"$1", bad, {:hd, []}],
+          %{a: bad},
+          %{bad => 1},
+          %{bad => 1, {:hd, :"$2"} => 2},
+          {:is_atom, bad},
+          {:+, bad, 1},
+          {:"/=", {:rem, 7, :"$3"}, 0},
+          {:element, 1, {{bad, {{bad}}}}},
+          {:andalso, bad, true},
+          {:andalso, true, bad, true},
+          {:andalso, true, bad},
+          {:andalso, false, bad},
+          {:andalso, true, 5},
+          {:andalso, 5, true},
+          {:orelse, bad, true},
+          {:orelse, true, bad},
+          {:orelse, false, bad},
+          {{:"$1", {:andalso, 5, true}}},
+          {:and, bad, true},
+          {:or, true, bad},
+          {:or, 5, true},
+          {:not, 5},
+          {:xor, true, bad},
+          {{{:binary_part, :"$2", 0, 1}, {:map_get, :a, :"$2"}, {:element, 9, :"$_"}}},
+          {{{:is_map_key, :a, :"$2"}, :"$_", :"$$"}}
+        ] do
+      show(expr, fn ->
+        {:ets.select(t, [{{:"$1", :"$2", :"$3"}, [], [expr]}]),
+         :ets.select(t, [{{:"$1", :"$2", :"$3"}, [expr], [:guard]}]),
+         :ets.select(t, [{{:"$1", :"$2", :"$3"}, [], [expr, :"$1"]}])}
+      end)
+    end
+
+    # BEAM counts and deletes the rows with the value true.
+    for body <- [{:is_atom, bad}, bad, {:orelse, bad, true}] do
+      spec = [{{:"$1", :"$2", :"$3"}, [], [body]}]
+      :ets.insert(t, {1, :x, 0})
+      show(:count, fn -> {:ets.select_count(t, spec), :ets.select_delete(t, spec)} end)
+    end
+
+    :ets.insert(t, {1, :x, 0})
+    spec = [{{:"$1", :"$2", :"$3"}, [], [{{:"$1", bad, {:hd, :"$3"}}}]}]
+    show(:replace, fn -> {:ets.select_replace(t, spec), :ets.tab2list(t)} end)
   end
 
   defp invalid do
