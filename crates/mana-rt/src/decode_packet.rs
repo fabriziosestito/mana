@@ -542,6 +542,19 @@ fn dp_uri(heap: &mut Heap, uri: &[u8]) -> Root {
     heap.binary(uri)
 }
 
+/// The port of a URI, or None for 0 and for text that is not a number. BEAM keeps
+/// the low 32 bits of a larger number.
+fn uri_port(digits: &[u8]) -> Option<i64> {
+    let mut port = 0i32;
+    for digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        port = port.wrapping_mul(10).wrapping_add((digit - b'0') as i32);
+    }
+    (port != 0).then_some(port as i64)
+}
+
 /// `{absoluteURI, Scheme, Host, Port, Path}` from the URI after `scheme://`.
 fn dp_absolute_uri(heap: &mut Heap, scheme: &[u8], after: &[u8]) -> Root {
     let path_at = after.iter().position(|&b| b == b'/').unwrap_or(after.len());
@@ -558,12 +571,7 @@ fn dp_absolute_uri(heap: &mut Heap, scheme: &[u8], after: &[u8]) -> Root {
     };
     let colon = hostport[address..].iter().position(|&b| b == b':');
     let (host, port) = match colon.map(|c| address + c) {
-        Some(c) => {
-            let p = std::str::from_utf8(&hostport[c + 1..])
-                .ok()
-                .and_then(|s| s.parse::<i64>().ok());
-            (&hostport[..c], p)
-        }
+        Some(c) => (&hostport[..c], uri_port(&hostport[c + 1..])),
         None => (hostport, None),
     };
     let host = heap.binary(host);
