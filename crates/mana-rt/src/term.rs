@@ -362,16 +362,18 @@ pub(crate) fn atom_error() -> u64 {
     known().error_a
 }
 
+/// The words that the nursery has left before the slow path of the allocator.
+pub(crate) fn free_words(ctx: &ProcCtx) -> usize {
+    (ctx.heap_end as usize).saturating_sub(ctx.heap_top as usize) / 8
+}
+
 pub(crate) fn alloc_nursery(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
-    unsafe {
-        if ctx.heap_top.add(words) <= ctx.heap_end {
-            let p = ctx.heap_top;
-            ctx.heap_top = ctx.heap_top.add(words);
-            p
-        } else {
-            mana_rt_alloc_slow(ctx, words as u64)
-        }
+    if words > free_words(ctx) {
+        return mana_rt_alloc_slow(ctx, words as u64);
     }
+    let p = ctx.heap_top;
+    ctx.heap_top = unsafe { p.add(words) };
+    p
 }
 
 pub(crate) fn tuple_term(ctx: &mut ProcCtx, elems: &[u64]) -> u64 {

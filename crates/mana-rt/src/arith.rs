@@ -114,7 +114,7 @@ pub(crate) fn raise_badarith(ctx: &mut ProcCtx) -> u64 {
 
 pub(crate) fn box_float(ctx: &mut ProcCtx, f: f64) -> u64 {
     let p = unsafe {
-        if ctx.heap_top.add(2) <= ctx.heap_end {
+        if free_words(ctx) >= 2 {
             let p = ctx.heap_top;
             ctx.heap_top = ctx.heap_top.add(2);
             p
