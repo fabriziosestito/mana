@@ -1100,10 +1100,9 @@ fn recv_refusal(entry: &mut SockEntry, pid: usize, want: usize) -> Option<u64> {
 }
 
 /// Waits until the messages of a pump on another scheduler are with their owner. A
-/// pump does not block, so the wait is short. A pump that sees the end of the stream
-/// removes the socket before it sends `tcp_closed`, and only `CLOSES` tells that.
+/// pump does not block, so the wait is short.
 fn wait_for_pump(idx: usize) {
-    while SOCKETS.lock().get(idx).is_some_and(|e| e.pumping) || CLOSES.load(Ordering::SeqCst) != 0 {
+    while SOCKETS.lock().get(idx).is_some_and(|e| e.pumping) {
         std::thread::yield_now();
     }
 }
@@ -1275,26 +1274,9 @@ fn mark_socket_owner(ctx: &ProcCtx, pid: usize) -> bool {
     })
 }
 
-fn peer_closed(ctx: &ProcCtx, idx: usize) {
-    let close = SOCKETS
-        .lock()
-        .get(idx)
-        .is_some_and(|e| e.opts.exit_on_close);
-    if close {
-        close_socket(ctx, idx);
-    }
-}
-
-/// The pumps between the end of a stream and its `tcp_closed` message.
-static CLOSES: AtomicUsize = AtomicUsize::new(0);
-
 /// `gen_tcp:close/1` also removes the `tcp_closed` message of the socket.
 fn close_and_flush(ctx: &ProcCtx, idx: usize) {
     close_socket(ctx, idx);
-    // A pump does not block or collect there, so the wait is short.
-    while CLOSES.load(Ordering::SeqCst) != 0 {
-        std::thread::yield_now();
-    }
     remove_messages(cur_proc(ctx), None, |msg| match tuple_elems(msg) {
         Some(&[tag, socket]) => {
             tag == atom_intern(b"tcp_closed") && sock_resolve(socket) == Some(idx)
@@ -1304,13 +1286,18 @@ fn close_and_flush(ctx: &ProcCtx, idx: usize) {
 }
 
 fn close_socket(ctx: &ProcCtx, idx: usize) {
-    // The drop of the source closes the fd. epoll deregisters it on close.
     let entry = SOCKETS.lock().remove(idx);
-    if let Some(mut entry) = entry {
-        entry.wake_waiters(true);
-        entry.wake_waiters(false);
-        Notifier::new(ctx.global).wake_all();
+    if let Some(entry) = entry {
+        end_socket(ctx, entry);
     }
+}
+
+/// Wakes the processes that wait for a socket that is no longer in the table. The
+/// drop of the source closes the fd. epoll deregisters it on close.
+fn end_socket(ctx: &ProcCtx, mut entry: SockEntry) {
+    entry.wake_waiters(true);
+    entry.wake_waiters(false);
+    Notifier::new(ctx.global).wake_all();
 }
 
 pub(crate) fn socket_owner_died(ctx: &ProcCtx, pid: usize) {
@@ -1336,15 +1323,8 @@ const PUMP_READS: usize = 16;
 
 pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
     use std::io::Read;
-    enum Ev {
-        /// Whether it is the last message.
-        Data(Vec<u8>, Form, bool),
-        /// The error to tell the owner before the end, and whether it does not
-        /// know the end yet.
-        Closed(Option<u64>, bool),
-    }
     for round in 0.. {
-        let (ev, owner) = {
+        let (bytes, form, last, owner) = {
             let mut tab = SOCKETS.lock();
             let Some(entry) = tab.get_mut(idx) else {
                 return;
@@ -1383,7 +1363,7 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                 let rest = entry.rbuf.split_off(limit.min(entry.rbuf.len()));
                 Ok(std::mem::replace(&mut entry.rbuf, rest))
             };
-            let ev = match read {
+            let (bytes, last) = match read {
                 Ok(data) if !data.is_empty() => {
                     let (next, last) = match entry.opts.active {
                         ActiveMode::Once => (ActiveMode::Passive, false),
@@ -1393,7 +1373,7 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                     };
                     entry.opts.active = next;
                     entry.received.add(data.len());
-                    Ev::Data(data, Form::of(&entry.opts), last)
+                    (data, last)
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
@@ -1401,9 +1381,6 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                     continue;
                 }
                 read => {
-                    // Under the lock, so that a close that finds no socket or
-                    // removes it waits for the message.
-                    CLOSES.fetch_add(1, Ordering::SeqCst);
                     let closed = atom_intern(b"closed");
                     let reason = match read {
                         Err(e) => socket_error(&e, entry.opts.show_econnreset),
@@ -1413,44 +1390,41 @@ pub(crate) fn active_pump(ctx: &mut ProcCtx, idx: usize) {
                         entry.send_reason = Some(closed);
                     }
                     let first = !std::mem::replace(&mut entry.told_closed, true);
-                    Ev::Closed(Some(reason).filter(|&r| r != closed), first)
+                    let (owner, remove) = (entry.owner, entry.opts.exit_on_close);
+                    let handle = shared_sock_handle(ctx, idx);
+                    let mut messages = Vec::new();
+                    if reason != closed {
+                        let error = [atom_intern(b"tcp_error"), reason].map(Promoted::immediate);
+                        messages.push(shared_tuple(ctx, &[error[0], handle, error[1]]));
+                    }
+                    if first {
+                        let tag = Promoted::immediate(atom_intern(b"tcp_closed"));
+                        messages.push(shared_tuple(ctx, &[tag, handle]));
+                    }
+                    // One step under the lock: a process that finds the socket closed
+                    // also finds the message.
+                    let process = push_all(ctx, owner, &messages);
+                    let removed = if remove { tab.remove(idx) } else { None };
+                    drop(tab);
+                    if let Some(entry) = removed {
+                        end_socket(ctx, entry);
+                    }
+                    if let Some(process) = process {
+                        wake(ctx, owner, process);
+                    }
+                    return;
                 }
             };
             entry.pumping = true;
-            (ev, entry.owner)
+            (bytes, Form::of(&entry.opts), last, entry.owner)
         };
         let handle = shared_sock_handle(ctx, idx);
-        let msg = match ev {
-            Ev::Data(bytes, form, last) => {
-                let payload = form.shared(ctx, &bytes);
-                let tag = Promoted::immediate(atom_intern(b"tcp"));
-                let msg = shared_tuple(ctx, &[tag, handle, payload]);
-                if last {
-                    push_and_wake(ctx, owner, msg);
-                    send_passive(ctx, owner, idx);
-                    continue;
-                }
-                msg
-            }
-            Ev::Closed(reason, first) => {
-                if let Some(reason) = reason {
-                    let error = [atom_intern(b"tcp_error"), reason].map(Promoted::immediate);
-                    let msg = shared_tuple(ctx, &[error[0], handle, error[1]]);
-                    push_and_wake(ctx, owner, msg);
-                }
-                let tag = Promoted::immediate(atom_intern(b"tcp_closed"));
-                let msg = shared_tuple(ctx, &[tag, handle]);
-                peer_closed(ctx, idx);
-                if first {
-                    push_and_wake(ctx, owner, msg);
-                }
-                CLOSES.fetch_sub(1, Ordering::SeqCst);
-                if let Some(entry) = SOCKETS.lock().get_mut(idx) {
-                    entry.pumping = false;
-                }
-                return;
-            }
-        };
+        let payload = form.shared(ctx, &bytes);
+        let tag = Promoted::immediate(atom_intern(b"tcp"));
+        let msg = shared_tuple(ctx, &[tag, handle, payload]);
         push_and_wake(ctx, owner, msg);
+        if last {
+            send_passive(ctx, owner, idx);
+        }
     }
 }

@@ -150,6 +150,7 @@ defmodule Conf.SocketOpts do
     buffer(l, port)
     counted(l, port)
     reads_at_once(l, port)
+    closed_first(l, port)
     resets(l, port)
     send_timeouts(l, port)
     addresses()
@@ -346,6 +347,50 @@ defmodule Conf.SocketOpts do
 
       :gen_tcp.close(c)
       flush(c)
+    end
+  end
+
+  # If a call fails because the peer has closed the socket, the message is there.
+  defp closed_first(l, port) do
+    calls = [
+      setopts: &:inet.setopts(&1, active: :once),
+      getopts: &:inet.getopts(&1, [:active]),
+      peername: &:inet.peername/1,
+      controlling_process: &:gen_tcp.controlling_process(&1, self())
+    ]
+
+    for {name, call} <- calls do
+      # Several clients at once, so that one scheduler reads the end of the stream of
+      # a process that runs on another.
+      me = self()
+
+      clients =
+        for _ <- 1..4 do
+          spawn_link(fn -> send(me, {self(), Enum.count(1..75, fn _ -> late?(call, l, port) end)}) end)
+        end
+
+      IO.inspect({name, for(pid <- clients, do: receive(do: ({^pid, late} -> late)))})
+    end
+  end
+
+  defp late?(call, l, port) do
+    {:ok, c} = :gen_tcp.connect(@loopback, port, active: :once)
+    {:ok, s} = :gen_tcp.accept(l)
+    # It can be the connection of another client, which also closes.
+    :ok = :gen_tcp.close(s)
+    until_error(call, c)
+
+    receive do
+      {:tcp_closed, ^c} -> false
+    after
+      0 -> true
+    end
+  end
+
+  defp until_error(call, socket) do
+    case call.(socket) do
+      {:error, _} -> :ok
+      _ -> until_error(call, socket)
     end
   end
 
