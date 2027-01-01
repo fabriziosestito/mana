@@ -410,6 +410,15 @@ defmodule Conf.MatchSpec do
     show(:run, fn -> :ets.match_spec_run([{:a, 2} | :b], compiled) end)
     show(:run, fn -> :ets.match_spec_run([{:a, 1}], spec) end)
     show(:compile, fn -> :ets.match_spec_compile([{:_, [{:nope}], [true]}]) end)
+    show(:compile, fn -> :ets.match_spec_compile([]) end)
+    show(:test_ms, fn -> elem(:ets.test_ms({:a, 0}, []), 0) end)
+
+    for term <- [1, :a, [], "x", %{}, {}] do
+      show({:test_ms, term}, fn -> :ets.test_ms(term, [{:_, [], [:"$_"]}]) end)
+      show({:test_ms, term}, fn -> :ets.test_ms(term, [{:"$1", [{:is_atom, :"$1"}], [:"$$"]}]) end)
+      show({:test_ms, term}, fn -> :ets.test_ms(term, spec) end)
+    end
+
     show(:test_ms, fn -> :ets.test_ms({:a, 3}, spec) end)
     show(:test_ms, fn -> :ets.test_ms({:a, 0}, spec) end)
     show(:test_ms, fn -> elem(:ets.test_ms({:a, 0}, [{:_, [{:nope}], [true]}]), 0) end)

@@ -674,7 +674,7 @@ pub(crate) fn compiled_spec(t: Term) -> Option<Term> {
 #[no_mangle]
 pub extern "C" fn mana_rt_match_spec_compile(ctx: Ctx, spec: Arg) -> Ret {
     let (mut heap, [spec]) = Heap::enter(ctx, [spec]);
-    if parse_match_spec(&heap, heap.get(spec)).is_err() {
+    if !parse_match_spec(&heap, heap.get(spec)).is_ok_and(|clauses| !clauses.is_empty()) {
         return heap.badarg();
     }
     let compiled = heap.tuple(&[Term::atom(COMPILED).into(), spec.into()]);
@@ -719,10 +719,11 @@ pub extern "C" fn mana_rt_match_spec_run(ctx: Ctx, list: Arg, compiled: Arg, acc
 #[no_mangle]
 pub extern "C" fn mana_rt_match_spec_test(ctx: Ctx, term: Arg, spec: Arg, kind: Arg) -> Ret {
     let (mut heap, [term, spec, kind]) = Heap::enter(ctx, [term, spec, kind]);
-    if heap.get(kind).as_atom() != Some(b"table") || heap.get(term).as_tuple().is_none() {
+    if heap.get(kind).as_atom() != Some(b"table") {
         return heap.badarg();
     }
-    let Ok(clauses) = parse_match_spec(&heap, heap.get(spec)) else {
+    let clauses = parse_match_spec(&heap, heap.get(spec));
+    let Some(clauses) = clauses.ok().filter(|clauses| !clauses.is_empty()) else {
         let text = heap.byte_list(b"invalid match specification");
         let error = Term::atom(b"error");
         let reason = heap.tuple(&[error.into(), text.into()]);
