@@ -431,16 +431,25 @@ fn stw_major(ctx: &mut ProcCtx) {
     garbage.free(g.gc_poison);
 }
 
+/// The context of a scheduler while `ctx` has stopped the others. None is a
+/// scheduler that has not started. A second reference to `ctx` itself would be
+/// undefined behaviour, so this lends `ctx` for its own id.
+pub(crate) fn stopped_ctx(ctx: &mut ProcCtx, id: usize) -> Option<&mut ProcCtx> {
+    if id == ctx.sched_id {
+        return Some(ctx);
+    }
+    let other = ctx.global.scheds[id].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
+    unsafe { other.as_mut() }
+}
+
 fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
     let g = ctx.global;
     let used_before = g.old_used.load(Ordering::Relaxed);
 
     for id in 0..g.n_scheds {
-        let octx = g.scheds[id].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
-        if octx.is_null() {
-            continue;
+        if let Some(octx) = stopped_ctx(ctx, id) {
+            minor_collect(octx);
         }
-        minor_collect(unsafe { &mut *octx });
     }
 
     let mut old = g.old.lock();
@@ -460,11 +469,9 @@ fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
 
     unsafe {
         for id in 0..g.n_scheds {
-            let octx = g.scheds[id].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
-            if octx.is_null() {
+            let Some(octx) = stopped_ctx(ctx, id) else {
                 continue;
-            }
-            let octx = &mut *octx;
+            };
             if octx.current != usize::MAX {
                 running.push(octx.current);
             }
@@ -526,7 +533,7 @@ fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
         Ordering::Relaxed,
     );
     if g.gc_verify {
-        verify_after_major(g, &old, suspects);
+        verify_after_major(ctx, &old, suspects);
     }
     if g.gc_log {
         eprintln!(

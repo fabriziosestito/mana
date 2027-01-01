@@ -127,16 +127,15 @@ pub(crate) fn verify_after_minor(ctx: &ProcCtx) {
     unsafe { verify_reachable("minor collection", roots, &forbidden, &old) };
 }
 
-pub(crate) fn verify_after_major(g: &'static Global, old: &OldSpace, suspects: &Suspects) {
+pub(crate) fn verify_after_major(ctx: &mut ProcCtx, old: &OldSpace, suspects: &Suspects) {
+    let g = ctx.global;
     let mut roots = Vec::new();
     let mut nurseries = Vec::new();
     let mut running: Vec<usize> = Vec::new();
     for id in 0..g.n_scheds {
-        let octx = g.scheds[id].ctx_addr.load(Ordering::Acquire) as *const ProcCtx;
-        if octx.is_null() {
+        let Some(octx) = stopped_ctx(ctx, id) else {
             continue;
-        }
-        let octx = unsafe { &*octx };
+        };
         nurseries.push(nursery_range(octx));
         if octx.current != usize::MAX {
             running.push(octx.current);
