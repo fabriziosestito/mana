@@ -420,7 +420,7 @@ fn send_all(ctx: &mut ProcCtx, idx: usize, data: &[u8]) -> Result<(), u64> {
                 }
                 if active {
                     active_pump(ctx, idx); // It tells the owner.
-                    wait_for_pump(idx);
+                    drop(lock_settled(idx));
                 }
                 if removes {
                     reason = atom_intern(b"closed");
@@ -924,7 +924,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 return raise_badarg(ctx);
             };
             let closed_or_bad = OptError::Invalid;
-            let mut tab = SOCKETS.lock();
+            let mut tab = lock_settled(idx);
             let Some(entry) = tab.get_mut(idx) else {
                 drop(tab);
                 return bad_option(ctx, closed_or_bad);
@@ -1019,10 +1019,8 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             let Some(items) = list_elems(b) else {
                 return raise_badarg(ctx);
             };
-            // `{active, false}` after a message means that the message is there.
-            wait_for_pump(idx);
             let answers = {
-                let tab = SOCKETS.lock();
+                let tab = lock_settled(idx);
                 match tab.get(idx) {
                     Some(entry) => entry.opts.answers(ctx, entry.source.fd(), &items),
                     None => Err(OptError::Invalid),
@@ -1102,10 +1100,16 @@ fn recv_refusal(entry: &mut SockEntry, pid: usize, want: usize) -> Option<u64> {
     Some(atom_intern(reason))
 }
 
-/// Waits until the messages of a pump on another scheduler are with their owner. A
-/// pump does not block, so the wait is short.
-fn wait_for_pump(idx: usize) {
-    while SOCKETS.lock().get(idx).is_some_and(|e| e.pumping) {
+/// The lock of the sockets, at a moment when no message of this socket is on its way
+/// to the owner. A caller that reads or changes the mode under this lock agrees with
+/// what is in the mailbox. A pump does not block, so the wait is short.
+fn lock_settled(idx: usize) -> parking_lot::MutexGuard<'static, Handles<SockEntry>> {
+    loop {
+        let tab = SOCKETS.lock();
+        if !tab.get(idx).is_some_and(|e| e.pumping) {
+            return tab;
+        }
+        drop(tab);
         std::thread::yield_now();
     }
 }
@@ -1121,7 +1125,7 @@ fn start_active(ctx: &mut ProcCtx, idx: usize, always: bool) {
     } else {
         active_pump(ctx, idx);
         // Another scheduler can be in the pump of this socket.
-        wait_for_pump(idx);
+        drop(lock_settled(idx));
     }
 }
 
@@ -1144,7 +1148,7 @@ fn controlling_process(ctx: &mut ProcCtx, idx: usize, pid: usize) -> u64 {
         std::mem::replace(&mut entry.opts.active, ActiveMode::Passive)
     };
     // A pump that took data before the change still sends it to this process.
-    wait_for_pump(idx);
+    drop(lock_settled(idx));
     let (tcp, tcp_closed) = (atom_intern(b"tcp"), atom_intern(b"tcp_closed"));
     let mut moved = Vec::new();
     let mut closed = false;
@@ -1280,14 +1284,7 @@ fn mark_socket_owner(ctx: &ProcCtx, pid: usize) -> bool {
 /// `gen_tcp:close/1` also removes the `tcp_closed` message of the socket. No message
 /// comes after it.
 fn close_and_flush(ctx: &ProcCtx, idx: usize) {
-    let entry = loop {
-        let mut tab = SOCKETS.lock();
-        if !tab.get(idx).is_some_and(|e| e.pumping) {
-            break tab.remove(idx);
-        }
-        drop(tab);
-        std::thread::yield_now();
-    };
+    let entry = lock_settled(idx).remove(idx);
     if let Some(entry) = entry {
         end_socket(ctx, entry);
     }

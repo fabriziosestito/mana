@@ -151,6 +151,7 @@ defmodule Conf.SocketOpts do
     counted(l, port)
     reads_at_once(l, port)
     closed_first(l, port)
+    passive_first(l, port)
     resets(l, port)
     send_timeouts(l, port)
     addresses()
@@ -386,6 +387,46 @@ defmodule Conf.SocketOpts do
       0 -> true
     end
   end
+
+  # If a socket is passive, the last message is there.
+  defp passive_first(l, port) do
+    # A socket that the peer has closed is passive too.
+    shown = fn c -> :inet.getopts(c, [:active]) in [{:ok, [active: false]}, {:error, :einval}] end
+
+    calls = [
+      once: {:once, shown},
+      count: {1, shown},
+      setopts: {true, fn c -> :inet.setopts(c, active: false) in [:ok, {:error, :einval}] end}
+    ]
+
+    me = self()
+
+    for {name, {mode, passive?}} <- calls do
+      clients =
+        for _ <- 1..4 do
+          spawn_link(fn ->
+            send(me, {self(), Enum.count(1..75, fn _ -> stray?(l, port, mode, passive?) end)})
+          end)
+        end
+
+      IO.inspect({name, for(pid <- clients, do: receive(do: ({^pid, late} -> late)))})
+    end
+  end
+
+  defp stray?(l, port, mode, passive?) do
+    {:ok, c} = :gen_tcp.connect(@loopback, port, active: mode)
+    {:ok, s} = :gen_tcp.accept(l)
+    :ok = :gen_tcp.send(s, "x")
+    until_passive(c, passive?)
+    data = fn time -> receive(do: ({:tcp, ^c, _} -> true), after: (time -> false)) end
+    now = data.(0)
+    stray = not now and data.(2)
+    :gen_tcp.close(c)
+    :gen_tcp.close(s)
+    stray
+  end
+
+  defp until_passive(c, passive?), do: passive?.(c) || until_passive(c, passive?)
 
   defp until_error(call, socket) do
     case call.(socket) do
