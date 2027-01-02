@@ -420,6 +420,7 @@ fn send_all(ctx: &mut ProcCtx, idx: usize, data: &[u8]) -> Result<(), u64> {
                 }
                 if active {
                     active_pump(ctx, idx); // It tells the owner.
+                    wait_for_pump(idx);
                 }
                 if removes {
                     reason = atom_intern(b"closed");
@@ -1018,6 +1019,8 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             let Some(items) = list_elems(b) else {
                 return raise_badarg(ctx);
             };
+            // `{active, false}` after a message means that the message is there.
+            wait_for_pump(idx);
             let answers = {
                 let tab = SOCKETS.lock();
                 match tab.get(idx) {
@@ -1274,9 +1277,20 @@ fn mark_socket_owner(ctx: &ProcCtx, pid: usize) -> bool {
     })
 }
 
-/// `gen_tcp:close/1` also removes the `tcp_closed` message of the socket.
+/// `gen_tcp:close/1` also removes the `tcp_closed` message of the socket. No message
+/// comes after it.
 fn close_and_flush(ctx: &ProcCtx, idx: usize) {
-    close_socket(ctx, idx);
+    let entry = loop {
+        let mut tab = SOCKETS.lock();
+        if !tab.get(idx).is_some_and(|e| e.pumping) {
+            break tab.remove(idx);
+        }
+        drop(tab);
+        std::thread::yield_now();
+    };
+    if let Some(entry) = entry {
+        end_socket(ctx, entry);
+    }
     remove_messages(cur_proc(ctx), None, |msg| match tuple_elems(msg) {
         Some(&[tag, socket]) => {
             tag == atom_intern(b"tcp_closed") && sock_resolve(socket) == Some(idx)
