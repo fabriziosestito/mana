@@ -419,8 +419,7 @@ fn send_all(ctx: &mut ProcCtx, idx: usize, data: &[u8]) -> Result<(), u64> {
                     Notifier::new(ctx.global).wake_all();
                 }
                 if active {
-                    active_pump(ctx, idx); // It tells the owner.
-                    drop(lock_settled(idx));
+                    tell_closed(ctx, idx);
                 }
                 if removes {
                     reason = atom_intern(b"closed");
@@ -761,7 +760,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                     Err(u64),
                 }
                 let step = {
-                    let mut tab = SOCKETS.lock();
+                    let mut tab = lock_settled(idx);
                     let Some(entry) = tab.get_mut(idx) else {
                         drop(tab);
                         return closed_err(ctx);
@@ -936,16 +935,25 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
             let owner = entry.owner;
             let always = entry.opts.active == ActiveMode::Always
                 && matches!(entry.source, SockSource::Stream(_));
+            // Under the lock: a process that finds the socket passive also finds the
+            // message.
+            let told = match &applied {
+                Ok(applied) if applied.used_up => {
+                    let message = passive_message(ctx, idx);
+                    push_all(ctx, owner, &[message])
+                }
+                _ => None,
+            };
             drop(tab);
             let applied = match applied {
                 Ok(applied) => applied,
                 Err(e) => return bad_option(ctx, e),
             };
+            if let Some(process) = told {
+                wake(ctx, owner, process);
+            }
             if applied.activated {
                 start_active(ctx, idx, always);
-            }
-            if applied.used_up {
-                send_passive(ctx, owner, idx);
             }
             atom_intern(b"ok")
         }
@@ -995,7 +1003,7 @@ pub extern "C" fn mana_rt_tcp(ctx: *mut ProcCtx, op: u64, a: u64, b: u64, c: u64
                 return raise_function_clause(ctx);
             };
             let stats: Option<Vec<Promoted>> = {
-                let tab = SOCKETS.lock();
+                let tab = lock_settled(idx);
                 tab.get(idx).and_then(|entry| {
                     let pair = |&item: &u64| {
                         let value = Promoted::immediate(small_term(entry.stat(item)?));
@@ -1114,6 +1122,19 @@ fn lock_settled(idx: usize) -> parking_lot::MutexGuard<'static, Handles<SockEntr
     }
 }
 
+/// Sends the rest of the data and the end of a disconnected socket to its owner. A pump
+/// stops after `PUMP_READS`, so one call may not be enough.
+fn tell_closed(ctx: &mut ProcCtx, idx: usize) {
+    loop {
+        active_pump(ctx, idx);
+        let tab = lock_settled(idx);
+        let waits = |e: &SockEntry| !e.told_closed && e.opts.active != ActiveMode::Passive;
+        if !tab.get(idx).is_some_and(waits) {
+            return;
+        }
+    }
+}
+
 /// Starts to send messages after the mode of a passive socket has changed.
 fn start_active(ctx: &mut ProcCtx, idx: usize, always: bool) {
     ensure_registered_active(ctx, idx);
@@ -1223,10 +1244,14 @@ impl Form {
 }
 
 /// Tells the owner that the socket sends no more messages.
-fn send_passive(ctx: &mut ProcCtx, owner: usize, idx: usize) {
+fn passive_message(ctx: &mut ProcCtx, idx: usize) -> Promoted {
     let tag = Promoted::immediate(atom_intern(b"tcp_passive"));
     let handle = shared_sock_handle(ctx, idx);
-    let msg = shared_tuple(ctx, &[tag, handle]);
+    shared_tuple(ctx, &[tag, handle])
+}
+
+fn send_passive(ctx: &mut ProcCtx, owner: usize, idx: usize) {
+    let msg = passive_message(ctx, idx);
     push_and_wake(ctx, owner, msg);
 }
 

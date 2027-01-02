@@ -396,6 +396,8 @@ defmodule Conf.SocketOpts do
     calls = [
       once: {:once, shown},
       count: {1, shown},
+      recv: {:once, fn c -> :gen_tcp.recv(c, 1, 0) in [{:error, :timeout}, {:error, :closed}] end},
+      getstat: {true, fn c -> :inet.getstat(c, [:recv_cnt]) != {:ok, [recv_cnt: 0]} end},
       setopts: {true, fn c -> :inet.setopts(c, active: false) in [:ok, {:error, :einval}] end}
     ]
 
