@@ -525,11 +525,31 @@ fn to_binary(heap: &mut Heap, t: Root, sorted: bool) -> Result<Root, Ret<'static
     Ok(heap.binary(&bytes))
 }
 
+/// True if the options of `term_to_binary/2` ask for sorted keys. `None` if one of them
+/// is invalid.
+fn encode_options(mut opts: Term) -> Option<bool> {
+    let (mut sorted, mut local) = (false, false);
+    while let Some((option, rest)) = opts.as_cons() {
+        // TODO(etf-options): `compressed`, `local` and `minor_version` have no effect.
+        match (option.as_atom(), option.as_option()) {
+            (Some(b"deterministic"), _) => sorted = true,
+            (Some(b"local"), _) => local = true,
+            (Some(b"compressed"), _) => {}
+            (_, Some((b"compressed", level))) if matches!(level.as_small(), Some(0..=9)) => {}
+            (_, Some((b"minor_version", n))) if matches!(n.as_small(), Some(0..=2)) => {}
+            _ => return None,
+        }
+        opts = rest;
+    }
+    (opts.is_nil() && !(sorted && local)).then_some(sorted)
+}
+
 #[no_mangle]
 pub extern "C" fn mana_rt_term_to_binary(ctx: Ctx, t: Arg, opts: Arg) -> Ret {
     let (mut heap, [t, opts]) = Heap::enter(ctx, [t, opts]);
-    let opts = heap.get(opts).as_list().unwrap_or_default();
-    let sorted = opts.iter().any(|o| o.as_atom() == Some(b"deterministic"));
+    let Some(sorted) = encode_options(heap.get(opts)) else {
+        return heap.badarg();
+    };
     match to_binary(&mut heap, t, sorted) {
         Ok(bin) => heap.ret(bin),
         Err(raised) => raised,
@@ -549,8 +569,11 @@ pub extern "C" fn mana_rt_term_to_iovec(ctx: Ctx, t: Arg) -> Ret {
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_external_size(ctx: Ctx, t: Arg, _opts: Arg) -> Ret {
-    let (heap, [t]) = Heap::enter(ctx, [t]);
+pub extern "C" fn mana_rt_external_size(ctx: Ctx, t: Arg, opts: Arg) -> Ret {
+    let (heap, [t, opts]) = Heap::enter(ctx, [t, opts]);
+    if encode_options(heap.get(opts)).is_none() {
+        return heap.badarg();
+    }
     let size = external_format(&heap, t, false).map(|bytes| bytes.len());
     match size {
         Ok(size) => Term::size(size).into(),

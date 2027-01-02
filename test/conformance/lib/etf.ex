@@ -71,6 +71,24 @@ defmodule Conf.Etf do
     for opts <- [[], [:safe, :safe], [:used, :safe], [:x], [:safe, :x], [:safe | :x], [x: 1], :x] do
       IO.inspect({opts, badarg(fn -> :erlang.binary_to_term(bytes, opts) end)})
     end
+
+    for opts <- [
+          [],
+          [:deterministic],
+          [:compressed],
+          [compressed: 9],
+          [compressed: 10],
+          [minor_version: 2],
+          [minor_version: 3],
+          [:foo],
+          [:deterministic, :foo],
+          [:local, :deterministic],
+          [:deterministic | :x],
+          :deterministic
+        ] do
+      bytes = badarg(fn -> :erlang.term_to_binary({1.5, :a}, opts) end)
+      IO.inspect({opts, bytes, badarg(fn -> :erlang.external_size({1.5, :a}, opts) end)})
+    end
   end
 
   defp round_trip(t, opts \\ []), do: :erlang.binary_to_term(:erlang.term_to_binary(t), opts)
