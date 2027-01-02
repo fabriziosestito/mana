@@ -19,6 +19,14 @@ defmodule Conf.DecodePacket do
     d.(:http_bin, "GET http://example.com:8080/p HTTP/1.1\r\n")
     d.(:http_bin, "GET https://example.com HTTP/1.1\r\n")
 
+    for port <- ~w(0 00080 +5 -5 80a 65536 2147483648 4294967296 1152921504606846975 99999999999999999999) do
+      d.(:http_bin, "GET http://h:#{port}/p HTTP/1.1\r\n")
+    end
+
+    for host <- ~w([::1]?x [::1]x:80/a [::1]/a [::1]:80x/a [::1 [::1:80/a []:8/a []?x []x:8/a [] [abc]?x [abc]x:1 x[]:8 [::1]]:8/a [a/b]:8/c h?x:8/a [::1]: [ h:8?x [::1]:8 :8/a [/]) do
+      d.(:http_bin, "GET http://#{host} HTTP/1.1\r\n")
+    end
+
     # response line
     d.(:http_bin, "HTTP/1.1 200 OK\r\nrest")
     d.(:http_bin, "HTTP/1.0 404 Not Found\r\n")

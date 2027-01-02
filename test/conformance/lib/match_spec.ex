@@ -9,6 +9,8 @@ defmodule Conf.MatchSpec do
   def go do
     guards()
     bodies()
+    errors()
+    variables()
     operators()
     invalid()
     limits()
@@ -198,6 +200,86 @@ defmodule Conf.MatchSpec do
     end
   end
 
+  # In a body, only the call that fails becomes 'EXIT'. In a guard, an error makes
+  # the whole guard false, also inside `orelse`.
+  defp errors do
+    t = :ets.new(:conf_ms, [])
+    :ets.insert(t, {1, :x, 0})
+    bad = {:length, :"$2"}
+
+    for expr <- [
+          bad,
+          {{:"$1", bad}},
+          [bad | :"$1"],
+          [:"$1", bad, {:hd, []}],
+          %{a: bad},
+          %{bad => 1},
+          %{bad => 1, {:hd, :"$2"} => 2},
+          {:is_atom, bad},
+          {:+, bad, 1},
+          {:"/=", {:rem, 7, :"$3"}, 0},
+          {:element, 1, {{bad, {{bad}}}}},
+          {:andalso, bad, true},
+          {:andalso, true, bad, true},
+          {:andalso, true, bad},
+          {:andalso, false, bad},
+          {:andalso, true, 5},
+          {:andalso, 5, true},
+          {:orelse, bad, true},
+          {:orelse, true, bad},
+          {:orelse, false, bad},
+          {{:"$1", {:andalso, 5, true}}},
+          {:and, bad, true},
+          {:or, true, bad},
+          {:or, 5, true},
+          {:not, 5},
+          {:is_function, :"$2", -1},
+          {:is_function, :"$2", 1_180_591_620_717_411_303_424},
+          {:is_function, :"$2", :a},
+          {:is_record, 1, "a", 1},
+          {:is_record, 1, :a, -1},
+          {:is_record, 1, :a, :b},
+          {:is_record, {{:x}}, :x, 1},
+          {:xor, true, bad},
+          {{{:binary_part, :"$2", 0, 1}, {:map_get, :a, :"$2"}, {:element, 9, :"$_"}}},
+          {{{:is_map_key, :a, :"$2"}, :"$_", :"$$"}}
+        ] do
+      show(expr, fn ->
+        {:ets.select(t, [{{:"$1", :"$2", :"$3"}, [], [expr]}]),
+         :ets.select(t, [{{:"$1", :"$2", :"$3"}, [expr], [:guard]}]),
+         :ets.select(t, [{{:"$1", :"$2", :"$3"}, [], [expr, :"$1"]}])}
+      end)
+    end
+
+    # BEAM counts and deletes the rows with the value true.
+    for body <- [{:is_atom, bad}, bad, {:orelse, bad, true}] do
+      spec = [{{:"$1", :"$2", :"$3"}, [], [body]}]
+      :ets.insert(t, {1, :x, 0})
+      show(:count, fn -> {:ets.select_count(t, spec), :ets.select_delete(t, spec)} end)
+    end
+
+    :ets.insert(t, {1, :x, 0})
+    spec = [{{:"$1", :"$2", :"$3"}, [], [{{:"$1", bad, {:hd, :"$3"}}}]}]
+    show(:replace, fn -> {:ets.select_replace(t, spec), :ets.tab2list(t)} end)
+  end
+
+  # Which atoms are variables, and which of them are the same one.
+  defp variables do
+    for name <- [:"$0", :"$1", :"$01", :"$00", :"$+1", :"$1a", :"$", :"$100000000", :"$2147483648",
+                 :"$4294967295", :"$4294967296", :"$4294967297", :"$99999999999999999999"] do
+      t = :ets.new(:conf_ms, [])
+      :ets.insert(t, [{1, 2}, {3, 3}, {name, name}])
+
+      show(name, fn ->
+        {Enum.sort(:ets.match(t, {name, :_})), Enum.sort(:ets.match(t, {name, name})),
+         Enum.sort(:ets.match(t, {:"$1", name})), Enum.sort(:ets.match(t, {:"$0", name}))}
+      end)
+
+      show(name, fn -> Enum.sort(:ets.select(t, [{{name, :_}, [], [{{name}}]}])) end)
+      show(name, fn -> length(:ets.select(t, [{:_, [], [{{name}}]}])) end)
+    end
+  end
+
   defp invalid do
     t = :ets.new(:conf_ms, [])
     :ets.insert(t, {1, 2})
@@ -335,6 +417,15 @@ defmodule Conf.MatchSpec do
     show(:run, fn -> :ets.match_spec_run([{:a, 2} | :b], compiled) end)
     show(:run, fn -> :ets.match_spec_run([{:a, 1}], spec) end)
     show(:compile, fn -> :ets.match_spec_compile([{:_, [{:nope}], [true]}]) end)
+    show(:compile, fn -> :ets.match_spec_compile([]) end)
+    show(:test_ms, fn -> elem(:ets.test_ms({:a, 0}, []), 0) end)
+
+    for term <- [1, :a, [], "x", %{}, {}] do
+      show({:test_ms, term}, fn -> :ets.test_ms(term, [{:_, [], [:"$_"]}]) end)
+      show({:test_ms, term}, fn -> :ets.test_ms(term, [{:"$1", [{:is_atom, :"$1"}], [:"$$"]}]) end)
+      show({:test_ms, term}, fn -> :ets.test_ms(term, spec) end)
+    end
+
     show(:test_ms, fn -> :ets.test_ms({:a, 3}, spec) end)
     show(:test_ms, fn -> :ets.test_ms({:a, 0}, spec) end)
     show(:test_ms, fn -> elem(:ets.test_ms({:a, 0}, [{:_, [{:nope}], [true]}]), 0) end)

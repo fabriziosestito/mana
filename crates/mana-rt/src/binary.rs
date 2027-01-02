@@ -1147,6 +1147,7 @@ mod tests {
     ];
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow")]
     fn read_bits_at_every_offset() {
         for off in 0..16 {
             for nbits in 0..=64 {
@@ -1158,6 +1159,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow")]
     fn copy_bits_at_every_offset() {
         for (to, from) in (0..9).flat_map(|to| (0..9).map(move |from| (to, from))) {
             for nbits in 0..=80 {

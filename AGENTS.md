@@ -26,11 +26,12 @@ make test
 make fmt
 make test-conformance
 make example-elixir    # prints 832040
+make test-miri         # needs nightly with the component miri
 ```
 
 - Codegen bugs only show when a compiled program runs. Run `make test-conformance` for every codegen or runtime change.
 - Every language or runtime feature needs a `Conf.*` module with `go/0` in `test/conformance/lib/`.
-- For scheduler, GC, or mailbox changes, run the suite with `MANA_NURSERY_WORDS=512` and `4096`, each with `MANA_SCHEDULERS=2` and `8`. Set `MANA_GC_VERIFY=1` on one run.
+- For scheduler, GC, or mailbox changes, run the suite with `MANA_NURSERY_WORDS=512` and `4096`, each with `MANA_SCHEDULERS=2` and `8`. Set `MANA_GC_VERIFY=1` on one run. Run `make test-miri` too.
 - For effect analysis changes, run the suite with `MANA_CHECK_ANALYSIS=1`.
 
 ## Codegen rules
@@ -47,7 +48,7 @@ make example-elixir    # prints 832040
 
 ## Runtime and GC rules
 
-- A term in a Rust local is not a GC root. Root it before the next allocation.
+- A term in a Rust local is not a GC root. Root it before the next allocation. In code on the interface of `heap.rs`, the compiler checks this. Use it for new code, and do not go around it in the files that are converted.
 - There is no remembered set. Call `promote_term` before you store a term into old space or another process.
 - Never mutate a heap term after construction.
 - The low 3 bits of a heap header are never `0b111`. That rules out kind 7.

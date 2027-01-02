@@ -162,7 +162,7 @@ fn hash_term(t: u64, hash: &mut u32, pairs: &mut u32, work: &mut Vec<Work>) {
         }
         TAG_BOXED if t != 0 => hash_boxed(t, hash, pairs, work),
         _ if t & 0xF == PID_TAG4 => step(hash, (t >> 4) as u32, 0, 5),
-        _ => step(hash, etf::reference_words(t).1[0], 0, 7),
+        _ => step(hash, etf::reference_words(Term::reference(t)).1[0], 0, 7),
     }
 }
 

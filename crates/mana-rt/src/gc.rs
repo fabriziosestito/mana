@@ -431,16 +431,25 @@ fn stw_major(ctx: &mut ProcCtx) {
     garbage.free(g.gc_poison);
 }
 
+/// The context of a scheduler while `ctx` has stopped the others. None is a
+/// scheduler that has not started. A second reference to `ctx` itself would be
+/// undefined behaviour, so this lends `ctx` for its own id.
+pub(crate) fn stopped_ctx(ctx: &mut ProcCtx, id: usize) -> Option<&mut ProcCtx> {
+    if id == ctx.sched_id {
+        return Some(ctx);
+    }
+    let other = ctx.global.scheds[id].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
+    unsafe { other.as_mut() }
+}
+
 fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
     let g = ctx.global;
     let used_before = g.old_used.load(Ordering::Relaxed);
 
     for id in 0..g.n_scheds {
-        let octx = g.scheds[id].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
-        if octx.is_null() {
-            continue;
+        if let Some(octx) = stopped_ctx(ctx, id) {
+            minor_collect(octx);
         }
-        minor_collect(unsafe { &mut *octx });
     }
 
     let mut old = g.old.lock();
@@ -460,11 +469,9 @@ fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
 
     unsafe {
         for id in 0..g.n_scheds {
-            let octx = g.scheds[id].ctx_addr.load(Ordering::Acquire) as *mut ProcCtx;
-            if octx.is_null() {
+            let Some(octx) = stopped_ctx(ctx, id) else {
                 continue;
-            }
-            let octx = &mut *octx;
+            };
             if octx.current != usize::MAX {
                 running.push(octx.current);
             }
@@ -526,7 +533,7 @@ fn major_collect_stw(ctx: &mut ProcCtx, suspects: &mut Suspects) {
         Ordering::Relaxed,
     );
     if g.gc_verify {
-        verify_after_major(g, &old, suspects);
+        verify_after_major(ctx, &old, suspects);
     }
     if g.gc_log {
         eprintln!(
@@ -632,5 +639,51 @@ mod tests {
         ] {
             assert!(valid_kind(k));
         }
+    }
+
+    /// Calls a runtime function whose first allocation collects.
+    fn collecting<T>(ctx: &mut ProcCtx, call: impl FnOnce(&mut ProcCtx) -> T) -> T {
+        ctx.heap_top = ctx.heap_end;
+        call(ctx)
+    }
+
+    /// These functions write their root frames by hand. The collector writes to a
+    /// frame, so its pointer must be mutable. `make test-miri` finds a pointer that
+    /// is not.
+    #[test]
+    fn frames_without_roots_follow_their_terms() {
+        let ctx = unsafe { &mut *mana_rt_init() };
+        let bytes = |t: u64| unsafe { bin_bytes_unguarded(t) }.to_vec();
+        let small = |n: i64| small_of(n);
+        let long = [7u8; 100];
+
+        let bin = bytes_to_new_bin(ctx, &long);
+        let part = collecting(ctx, |ctx| mana_rt_bin_slice(ctx, bin, 1, 4));
+        assert_eq!(bytes(part), long[1..5]);
+
+        let bin = bytes_to_new_bin(ctx, &long);
+        let part = collecting(ctx, |ctx| mana_rt_bin_slice(ctx, bin, 1, 90));
+        assert_eq!(bytes(part), long[1..91]);
+
+        let bin = bytes_to_new_bin(ctx, b"abcd");
+        let pair = collecting(ctx, |ctx| mana_rt_split_binary(ctx, bin, small(1)));
+        let halves: Vec<Vec<u8>> = tuple_elems(pair)
+            .unwrap()
+            .iter()
+            .map(|&t| bytes(t))
+            .collect();
+        assert_eq!(halves, [&b"a"[..], b"bcd"]);
+
+        let bin = bytes_to_new_bin(ctx, b"ab");
+        let list = collecting(ctx, |ctx| mana_rt_binary_to_list(ctx, bin));
+        let tuple = collecting(ctx, |ctx| mana_rt_list_to_tuple(ctx, list));
+        let list = collecting(ctx, |ctx| mana_rt_tuple_to_list(ctx, tuple));
+        let list = collecting(ctx, |ctx| mana_rt_append(ctx, list, list));
+        let tuple = collecting(ctx, |ctx| mana_rt_list_to_tuple(ctx, list));
+        let bin = bytes_to_new_bin(ctx, b"new");
+        let tuple = collecting(ctx, |ctx| mana_rt_setelement(ctx, small(1), tuple, bin));
+        let fields = tuple_elems(tuple).unwrap();
+        assert_eq!(bytes(fields[0]), b"new");
+        assert_eq!(&fields[1..], [b'b', b'a', b'b'].map(|b| small(b as i64)));
     }
 }

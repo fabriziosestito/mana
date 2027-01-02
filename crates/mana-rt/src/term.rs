@@ -362,16 +362,18 @@ pub(crate) fn atom_error() -> u64 {
     known().error_a
 }
 
+/// The words that the nursery has left before the slow path of the allocator.
+pub(crate) fn free_words(ctx: &ProcCtx) -> usize {
+    (ctx.heap_end as usize).saturating_sub(ctx.heap_top as usize) / 8
+}
+
 pub(crate) fn alloc_nursery(ctx: &mut ProcCtx, words: usize) -> *mut u64 {
-    unsafe {
-        if ctx.heap_top.add(words) <= ctx.heap_end {
-            let p = ctx.heap_top;
-            ctx.heap_top = ctx.heap_top.add(words);
-            p
-        } else {
-            mana_rt_alloc_slow(ctx, words as u64)
-        }
+    if words > free_words(ctx) {
+        return mana_rt_alloc_slow(ctx, words as u64);
     }
+    let p = ctx.heap_top;
+    ctx.heap_top = unsafe { p.add(words) };
+    p
 }
 
 pub(crate) fn tuple_term(ctx: &mut ProcCtx, elems: &[u64]) -> u64 {
@@ -393,8 +395,54 @@ pub(crate) fn small_int(t: u64) -> Option<i64> {
     (t & TAG_MASK == TAG_SMALL).then_some(t as i64 >> 3)
 }
 
+pub(crate) fn tuple_elems(t: u64) -> Option<&'static [u64]> {
+    if t & TAG_MASK != TAG_BOXED || t == 0 {
+        return None;
+    }
+    let p = t as *const u64;
+    let header = unsafe { *p };
+    (header & 0xff == KIND_TUPLE)
+        .then(|| unsafe { std::slice::from_raw_parts(p.add(1), (header >> 8) as usize) })
+}
+
+/// The elements of a proper list.
+pub(crate) fn list_elems(list: u64) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    let mut cur = list;
+    while cur != NIL {
+        if cur & TAG_MASK != TAG_CONS {
+            return None;
+        }
+        let p = (cur & !TAG_MASK) as *const u64;
+        out.push(unsafe { *p });
+        cur = unsafe { *p.add(1) };
+    }
+    Some(out)
+}
+
+pub(crate) fn bool_term(v: bool) -> u64 {
+    if v {
+        known().true_a
+    } else {
+        known().false_a
+    }
+}
+
+pub(crate) fn as_bool(t: u64) -> Option<bool> {
+    match t {
+        t if t == known().true_a => Some(true),
+        t if t == known().false_a => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn small_of(v: i64) -> u64 {
+    ((v << 3) as u64) | TAG_SMALL
+}
+
 /// A growable GC root frame. A term that is pushed stays valid across
 /// allocations when it is read back with `get`.
+// TODO(rooted-type): move the files that use this to `Heap`.
 pub(crate) struct Roots<'a> {
     pub(crate) ctx: &'a mut ProcCtx,
     words: Vec<u64>,
@@ -418,15 +466,15 @@ impl<'a> Roots<'a> {
         self.words.len() - 2
     }
 
+    pub(crate) fn extend(&mut self, terms: impl Iterator<Item = u64>) {
+        self.words.extend(terms);
+        self.install();
+    }
+
     pub(crate) fn push(&mut self, t: u64) -> usize {
         self.words.push(t);
         self.install();
         self.len() - 1
-    }
-
-    pub(crate) fn extend(&mut self, terms: impl Iterator<Item = u64>) {
-        self.words.extend(terms);
-        self.install();
     }
 
     pub(crate) fn get(&self, i: usize) -> u64 {
@@ -450,19 +498,6 @@ impl<'a> Roots<'a> {
             *cell.add(1) = self.get(tail);
         }
         cell as u64 | TAG_CONS
-    }
-
-    /// Takes the terms from `first` on out of the frame and returns their list.
-    /// The list is not rooted.
-    pub(crate) fn list_from(&mut self, first: usize) -> u64 {
-        let list = self.push(NIL);
-        for i in (first..list).rev() {
-            let cell = self.cons(i, list);
-            self.set(list, cell);
-        }
-        let out = self.get(list);
-        self.truncate(first);
-        out
     }
 
     /// Replaces the rooted list `list` with `[head | list]`.
@@ -504,6 +539,20 @@ extern "C" {
     #[cfg_attr(target_os = "macos", link_name = "\u{1}section$end$__DATA$mana_atoms")]
     static __stop_mana_atoms: u64;
 }
+
+// A unit test has no compiled program, so the linker of ELF has no section to
+// take the bounds from. They are equal here: the table starts empty.
+#[cfg(all(test, not(target_os = "macos")))]
+std::arch::global_asm!(
+    ".pushsection .data",
+    ".balign 8",
+    ".globl __start_mana_atoms",
+    ".globl __stop_mana_atoms",
+    "__start_mana_atoms:",
+    "__stop_mana_atoms:",
+    ".quad 0",
+    ".popsection",
+);
 
 pub(crate) type AtomTable = std::sync::RwLock<rustc_hash::FxHashMap<&'static [u8], u64>>;
 

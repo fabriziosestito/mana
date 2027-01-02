@@ -6,7 +6,8 @@
 //! the memory if it finds no pointer into it.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::btree_map::{BTreeMap, Entry};
+use std::marker::PhantomData;
 use std::ops::Range;
 
 use super::*;
@@ -31,8 +32,34 @@ impl Block {
         }
     }
 
+    /// The copy of a tuple with these fields.
+    pub(crate) fn of_tuple(fields: &[Term]) -> Block {
+        let words = |field: &Term| copied_words(unsafe { field.raw() });
+        let words = 1 + fields.len() + fields.iter().map(words).sum::<usize>();
+        let base = alloc_space(1 + words);
+        unsafe {
+            *base = words as u64;
+            let tuple = base.add(1);
+            *tuple = ((fields.len() as u64) << 8) | KIND_TUPLE;
+            let mut top = tuple.add(1 + fields.len());
+            for (i, field) in fields.iter().enumerate() {
+                *tuple.add(1 + i) = copy_to(field.raw(), &mut top);
+            }
+            Block(tuple as u64)
+        }
+    }
+
+    pub(crate) fn of(t: Term) -> Block {
+        Block::copy(unsafe { t.raw() })
+    }
+
     pub(crate) fn term(&self) -> u64 {
         self.0
+    }
+
+    /// The term, which stays valid without its owner while `hold` is borrowed.
+    pub(crate) fn read<'h>(&self, _hold: &'h impl Hold) -> Term<'h> {
+        unsafe { Term::from_raw(self.0) }
     }
 
     /// The first word of the block is the number of the others, and the term
@@ -189,33 +216,62 @@ impl Batch {
 /// The number of pins so far.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) const NO_PIN: u64 = u64::MAX;
+const NO_PIN: u64 = u64::MAX;
 
 /// Keeps every block alive that has an owner now or gets one while the pin is
 /// alive. A scan of a table holds one instead of a root for each row. The
 /// process must not suspend, because the pin belongs to the scheduler.
 pub(crate) struct Pin {
-    slot: &'static AtomicU64,
-    outer: u64,
+    pins: &'static Pins,
+    /// Another thread must not drop it.
+    scheduler: PhantomData<*const ()>,
+}
+
+/// The pins of one scheduler. Only its thread changes them.
+pub(crate) struct Pins {
+    /// The epoch of the first pin of those that are alive, or `NO_PIN`.
+    epoch: AtomicU64,
+    alive: AtomicUsize,
+}
+
+impl Pins {
+    pub(crate) fn new() -> Pins {
+        Pins {
+            epoch: AtomicU64::new(NO_PIN),
+            alive: AtomicUsize::new(0),
+        }
+    }
 }
 
 impl Pin {
     pub(crate) fn new(ctx: &ProcCtx) -> Pin {
-        let slot = &ctx.global.scheds[ctx.sched_id].pin;
-        let outer = slot.load(Ordering::SeqCst);
-        // Before the scan takes the lock of the table. A drop of one of its rows
-        // comes after that lock, so it reads this epoch or a later one.
-        let epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-        slot.store(epoch.min(outer), Ordering::SeqCst);
-        Pin { slot, outer }
+        Pin::among(&ctx.global.scheds[ctx.sched_id].pins)
+    }
+
+    fn among(pins: &'static Pins) -> Pin {
+        if pins.alive.fetch_add(1, Ordering::Relaxed) == 0 {
+            // Before the scan takes the lock of the table. A drop of one of its rows
+            // comes after that lock, so it reads this epoch or a later one.
+            let epoch = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+            pins.epoch.store(epoch, Ordering::SeqCst);
+        }
+        Pin {
+            pins,
+            scheduler: PhantomData,
+        }
     }
 }
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        self.slot.store(self.outer, Ordering::SeqCst);
+        // The pins can end in any order.
+        if self.pins.alive.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.pins.epoch.store(NO_PIN, Ordering::SeqCst);
+        }
     }
 }
+
+unsafe impl Hold for Pin {}
 
 /// The retired blocks during one major collection.
 pub(crate) struct Suspects {
@@ -269,7 +325,7 @@ impl Suspects {
     }
 
     pub(crate) fn mark_pinned(&mut self, g: &Global) {
-        let pins = g.scheds.iter().map(|s| s.pin.load(Ordering::SeqCst));
+        let pins = (g.scheds.iter()).map(|s| s.pins.epoch.load(Ordering::SeqCst));
         let oldest = pins.min().unwrap_or(NO_PIN);
         for i in 0..self.blocks.len() {
             if self.blocks[i].epoch >= oldest {
@@ -319,7 +375,7 @@ impl Garbage {
 }
 
 /// A map that owns its keys and values.
-pub(crate) struct TermMap(BTreeMap<Key, (Block, Block)>);
+pub(crate) struct TermMap(BTreeMap<Key<'static>, (Block, Block)>);
 
 impl TermMap {
     pub(crate) const fn new() -> TermMap {
@@ -330,27 +386,55 @@ impl TermMap {
         self.0.len()
     }
 
-    pub(crate) fn get(&self, key: u64) -> Option<u64> {
-        let (_, value) = self.0.get(&Key::exact(key))?;
-        Some(value.term())
-    }
-
-    pub(crate) fn get_mut(&mut self, key: u64) -> Option<&mut Block> {
-        let (_, value) = self.0.get_mut(&Key::exact(key))?;
+    pub(crate) fn get(&self, key: Term) -> Option<&Block> {
+        // Only for the comparison.
+        let key = unsafe { Key::ordered(key, true).into_stored() };
+        let (_, value) = self.0.get(&key)?;
         Some(value)
     }
 
-    pub(crate) fn insert(&mut self, key: u64, value: Block) {
-        let key = Block::copy(key);
-        self.0.insert(Key::exact(key.term()), (key, value));
+    /// Whether the key was not there.
+    pub(crate) fn insert(&mut self, key: Term, value: Block) -> bool {
+        let key = Block::of(key);
+        // The map owns the block of the key. An equal key that is there stays, with
+        // its own block, so this must not replace the pair.
+        let stored = unsafe { Key::ordered(Term::from_raw(key.term()), true).into_stored() };
+        match self.0.entry(stored) {
+            Entry::Vacant(place) => {
+                place.insert((key, value));
+                true
+            }
+            Entry::Occupied(mut same) => {
+                same.get_mut().1 = value;
+                false
+            }
+        }
     }
 
     /// Whether the key was there.
-    pub(crate) fn remove(&mut self, key: u64) -> bool {
-        self.0.remove(&Key::exact(key)).is_some()
+    pub(crate) fn remove(&mut self, key: Term) -> bool {
+        // Only for the comparison.
+        let key = unsafe { Key::ordered(key, true).into_stored() };
+        self.0.remove(&key).is_some()
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.0.values().map(|(k, v)| (k.term(), v.term()))
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Block, &Block)> + '_ {
+        self.0.values().map(|(key, value)| (key, value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pin_outlives_an_older_one() {
+        let pins: &Pins = Box::leak(Box::new(Pins::new()));
+        let first = Pin::among(pins);
+        let second = Pin::among(pins);
+        drop(first);
+        assert_ne!(pins.epoch.load(Ordering::SeqCst), NO_PIN);
+        drop(second);
+        assert_eq!(pins.epoch.load(Ordering::SeqCst), NO_PIN);
     }
 }

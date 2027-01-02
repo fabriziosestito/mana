@@ -72,7 +72,8 @@
 //! # Modules
 //!
 //! * `term.rs` holds tags, kinds, atoms, allocation primitives, and error
-//!   helpers.
+//!   helpers. `heap.rs` holds the interface that makes a term without a root a
+//!   compile error. New code uses it.
 //! * `sched.rs` holds `ProcCtx`, processes, and schedulers. `gc.rs` holds
 //!   minor and major collection and the always-on heap checks.
 //!   `heap_limit.rs` holds the flag `max_heap_size`. `stacks.rs` keeps the
@@ -100,8 +101,8 @@
 //!   `ram_file.rs` the driver of the files in memory.
 //! * `fun_info.rs` holds the origin of a fun.
 //!   `system.rs` holds time and timers. `phash2.rs` holds the portable hash.
-//!   `stats.rs` holds `statistics/1` and `system_info/1`. `ets.rs` holds ets and persistent_term, and
-//!   `match_spec.rs` the match specs of ets. `app.rs` holds the data of
+//!   `stats.rs` holds `statistics/1` and `system_info/1`. `ets.rs` holds ets and persistent_term,
+//!   `rows.rs` the rows of a table, and `match_spec.rs` the match specs of ets. `app.rs` holds the data of
 //!   the applications. `atomics.rs` holds atomics and counters. `apply.rs`
 //!   holds the export table, apply, and the code BIFs. `entry.rs` holds the start and the end of the program.
 //!   `os_signal.rs` holds the signals of the operating system.
@@ -146,6 +147,8 @@ mod gc;
 mod gc_verify;
 mod group_leader;
 mod handles;
+#[doc(hidden)] // Public for the tests in its documentation.
+pub mod heap;
 mod heap_limit;
 mod inet_opts;
 mod io;
@@ -166,6 +169,7 @@ mod promoted;
 mod ram_file;
 mod re;
 mod reactor;
+mod rows;
 mod sched;
 mod segment;
 mod signals;
@@ -181,7 +185,7 @@ mod unicode;
 pub(crate) use app::*;
 pub(crate) use apply::*;
 pub(crate) use arith::*;
-pub(crate) use atomics::{info_map, ARRAY_REF};
+pub(crate) use atomics::info_map;
 pub(crate) use binary::*;
 pub(crate) use blocks::*;
 pub(crate) use compare::*;
@@ -195,6 +199,7 @@ pub(crate) use gc::*;
 pub(crate) use gc_verify::*;
 pub(crate) use group_leader::*;
 pub(crate) use handles::*;
+pub(crate) use heap::*;
 pub(crate) use heap_limit::*;
 pub(crate) use inet_opts::*;
 pub(crate) use io::*;
@@ -202,7 +207,6 @@ pub(crate) use mailbox::*;
 pub(crate) use map_hash::*;
 pub(crate) use map_tree::*;
 pub(crate) use maps::*;
-pub(crate) use match_spec::*;
 pub(crate) use os_signal::*;
 pub(crate) use overflow::*;
 pub(crate) use phash2::*;
@@ -213,6 +217,7 @@ pub(crate) use process_info::*;
 pub(crate) use promoted::*;
 pub(crate) use ram_file::*;
 pub(crate) use reactor::*;
+pub(crate) use rows::*;
 pub(crate) use sched::*;
 pub(crate) use signals::*;
 pub(crate) use sockaddr::*;

@@ -1,6 +1,5 @@
 //! `erlang:fun_info`: the origin of a fun.
 
-use super::decode_packet::small_of;
 use super::*;
 
 /// The record that codegen writes for a fun of the source, see `fun_origin.rs` there.

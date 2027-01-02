@@ -1,12 +1,20 @@
 BIN := $(CURDIR)/target/debug/manac
 
-.PHONY: build test test-conformance example-elixir bench bench-profile build-release fmt fmt-check
+.PHONY: build test test-miri test-conformance example-elixir bench bench-profile build-release fmt fmt-check
 
 build:
 	cargo build
 
 test:
 	cargo test
+
+# The collector and the helpers for terms under Miri. The address of a root frame is an
+# integer in the context, and only Tree Borrows finds a wrong access through it. Other
+# tests use FFI or are slow.
+MIRI_TESTS := heap:: gc:: blocks:: mailbox::
+test-miri:
+	MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-permissive-provenance -Zmiri-ignore-leaks -Zmiri-disable-isolation" \
+	MANA_NURSERY_WORDS=512 cargo +nightly miri test -p mana-rt --lib -- $(MIRI_TESTS)
 
 # rustfmt on every Rust crate: the workspace and the native hex crates
 NATIVE_CRATES := hex/mana_json/native/mana_json

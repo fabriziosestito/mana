@@ -241,6 +241,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg_attr(miri, ignore = "slow")]
     fn every_f16_survives_a_round_trip() {
         for bits in 0..=u16::MAX {
             let x = f16_to_f64(bits);

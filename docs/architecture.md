@@ -143,7 +143,7 @@ The analysis runs on the per-function summaries. `MANA_CHECK_ANALYSIS=1` compare
 
 ### Heap checks
 
-Compiled code tests the kind and the bounds before each indexed access. The runtime handles raw tagged words, and the Rust compiler cannot check that a term is rooted. Three checks cover this gap:
+Compiled code tests the kind and the bounds before each indexed access. The interface in `crates/mana-rt/src/heap.rs` lets the Rust compiler check that a term is rooted. A raw term borrows the heap, and an operation that can collect needs the heap mutably. So a raw term that is held across an allocation does not compile. `ets.rs`, `match_spec.rs`, `etf.rs`, and `decode_packet.rs` have no other access to terms, and a unit test checks their source for other ways. The other files of the runtime still handle raw words, which the compiler cannot check (`TODO(rooted-type)`). Three checks cover this gap:
 
 - The collector always checks the objects that it copies. The kind must be valid, the object must end inside its space, and the tag must be a term tag. On failure the process prints the phase, the address, and the word, and exits with code 70.
 - `MANA_GC_POISON=1` fills evacuated memory and freed blocks with an invalid word after each collection. A stale pointer then reads the poison, and the next collection that reaches it aborts. Debug builds of the runtime always do this.
@@ -290,14 +290,13 @@ The runtime prefers the Rust standard library. Crypto, regular expressions, and 
 - Regular expressions run on PCRE2 10.46, and OTP 28 has 10.47. The position in some `re:compile` errors is one lower.
 - A regex match does not yield. The match limit is that of BEAM and ends most runaway matches.
 - Compressed bytes differ, and deflate always uses a 32K window.
-- Bit operations abort if one operand is a bignum and either is negative (`TODO(bignum-bitops)`).
 - After `Application.stop(:logger)`, the handler of `Logger` stays in place, and it logs the stop.
 - `gen_tcp` supports the packet modes `raw` and `0` (`TODO(packet)`). The rare options of a socket, such as `bind_to_device` and `tclass`, raise an error that names the option. A send waits until the kernel has all of the data, so `delay_send` and the watermarks are stored but have no effect.
 - A stacktrace has at most one frame (`TODO(stacktraces)`): the function that raised, with its arguments, or the first call of the process. Elixir reads the map of a `KeyError` from it. The option `error_info` of `erlang:error/3` is in the frame, but the file and the line are not. A `function_clause` error, an error of a BIF, and some `undef` errors have no frame. So the reports of the logger have the message of the error, but not where it happened.
 - The logger reports a process that hibernates and then calls a function that does not exist. BEAM does not.
 - `select_delete` and `select_replace` of ETS are atomic for each row, not for the table. `ets:info/2` does not support `stats`.
 - `process_info` gives `undefined` for the current function. The `current_stacktrace` of a process is its initial call. It does not support `backtrace` and `garbage_collection_info`. It raises an error that names the item, and so do `statistics` and `system_info` for the items that have no meaning here. `system_info(cpu_topology)` is always `undefined`.
-- `term_to_binary` does not support a local fun and raises an error that names it. `binary_to_term` accepts a reference of another program. Like an atom, such a reference is never freed.
+- `term_to_binary` does not support a local fun and raises an error that names it. `binary_to_term` accepts a reference of another program, but not a pid of another program. The text of an error from `ets:test_ms/2` is always the same. Like an atom, such a reference is never freed.
 - An `--entry` build knows the applications of `elixir -e`, the project with its dependencies, and the common ones of OTP. The callback module of an application of OTP or Elixir never runs, and `Application.spec(App, :mod)` is `[]` for those that `elixir -e` does not start.
 - Process stacks have a fixed size (`TODO(stacks)`). An overflow ends the program with a message and exit code 70. A process that waits costs about 33 KB on macOS, and 2.5 KB on BEAM: one page of 16 KB for its stack, one for the page table of the stack, and 1 KB for the rest. A process that hibernates with `erlang:hibernate/3` costs 1 KB.
 - `max_heap_size` limits the live words of a process (see [Heap limits](#heap-limits)). BEAM also counts the garbage and the stack, so a process can grow further here before it ends. The report of `error_logger` goes to standard error.

@@ -13,6 +13,11 @@ impl Forbidden<'_> {
     }
 }
 
+/// The schedulers are parked, and no block is freed before the end of the walk.
+struct Stopped;
+
+unsafe impl Hold for Stopped {}
+
 unsafe fn verify_reachable(
     phase: &str,
     roots: Vec<u64>,
@@ -127,16 +132,15 @@ pub(crate) fn verify_after_minor(ctx: &ProcCtx) {
     unsafe { verify_reachable("minor collection", roots, &forbidden, &old) };
 }
 
-pub(crate) fn verify_after_major(g: &'static Global, old: &OldSpace, suspects: &Suspects) {
+pub(crate) fn verify_after_major(ctx: &mut ProcCtx, old: &OldSpace, suspects: &Suspects) {
+    let g = ctx.global;
     let mut roots = Vec::new();
     let mut nurseries = Vec::new();
     let mut running: Vec<usize> = Vec::new();
     for id in 0..g.n_scheds {
-        let octx = g.scheds[id].ctx_addr.load(Ordering::Acquire) as *const ProcCtx;
-        if octx.is_null() {
+        let Some(octx) = stopped_ctx(ctx, id) else {
             continue;
-        }
-        let octx = unsafe { &*octx };
+        };
         nurseries.push(nursery_range(octx));
         if octx.current != usize::MAX {
             running.push(octx.current);
@@ -150,7 +154,7 @@ pub(crate) fn verify_after_major(g: &'static Global, old: &OldSpace, suspects: &
             proc_roots(unsafe { proc_mut(cell) }, running.contains(&id), &mut roots);
         }
     }
-    stored_terms(&mut roots);
+    stored_terms(&Stopped, |t| roots.push(unsafe { t.raw() }));
     let forbidden = Forbidden {
         nurseries,
         suspects: Some(suspects),

@@ -1,6 +1,12 @@
 //! The match specifications of ets: patterns, guards and result terms.
 
-use super::*;
+use smallvec::SmallVec;
+
+use super::heap::{Arg, Ctx, Heap, Mark, Ret, Root, Term};
+use super::{
+    AR_ABS, AR_ADD, AR_BAND, AR_BNOT, AR_BOR, AR_BSL, AR_BSR, AR_BXOR, AR_FDIV, AR_IDIV, AR_MUL,
+    AR_NEG, AR_REM, AR_SUB, F2I_CEIL, F2I_FLOOR, F2I_ROUND, F2I_TRUNC,
+};
 
 /// A guard or a result term.
 enum Expr {
@@ -9,8 +15,7 @@ enum Expr {
     /// `'$$'`
     AllVars,
     Var(i64),
-    /// An index into the root frame.
-    Lit(usize),
+    Lit(Root),
     Tuple(Vec<Expr>),
     Cons(Box<Expr>, Box<Expr>),
     Map(Vec<(Expr, Expr)>),
@@ -18,7 +23,7 @@ enum Expr {
 }
 
 pub(crate) struct Clause {
-    head: usize,
+    head: Root,
     guards: Vec<Expr>,
     body: Expr,
 }
@@ -166,23 +171,23 @@ impl Op {
 }
 
 /// Reads a match spec. Roots every term that it keeps.
-pub(crate) fn parse_match_spec(roots: &mut Roots, spec: u64) -> Result<Vec<Clause>, ()> {
+pub(crate) fn parse_match_spec(heap: &Heap, spec: Term) -> Result<Vec<Clause>, ()> {
     let mut clauses = Vec::new();
-    for clause in list_elems(spec).ok_or(())? {
-        let Some(&[head, guards, body]) = tuple_elems(clause) else {
+    for clause in spec.as_list().ok_or(())? {
+        let Some(&[head, guards, body]) = clause.as_tuple() else {
             return Err(());
         };
         let mut vars = Vec::new();
         match_vars(head, &mut vars)?;
-        let mut parse_all = |list: u64| -> Result<Vec<Expr>, ()> {
-            let exprs = list_elems(list).ok_or(())?;
-            exprs.iter().map(|&e| parse_expr(roots, e, &vars)).collect()
+        let parse_all = |list: Term| -> Result<Vec<Expr>, ()> {
+            let exprs = list.as_list().ok_or(())?;
+            exprs.iter().map(|&e| parse_expr(heap, e, &vars)).collect()
         };
         let guards = parse_all(guards)?;
         // The value of a body is its last expression.
         let body = parse_all(body)?.pop().ok_or(())?;
         clauses.push(Clause {
-            head: roots.push(head),
+            head: heap.root(head),
             guards,
             body,
         });
@@ -190,129 +195,142 @@ pub(crate) fn parse_match_spec(roots: &mut Roots, spec: u64) -> Result<Vec<Claus
     Ok(clauses)
 }
 
-/// The number of a match variable such as '$1'.
-fn match_var(t: u64) -> Option<i64> {
-    if t & TAG_MASK != TAG_ATOM {
+/// The number of a match variable such as '$1'. '$01' is not one. BEAM keeps the low
+/// 32 bits of the number, and a negative result is not a variable.
+fn match_var(t: Term) -> Option<i64> {
+    let digits = t.as_atom()?.strip_prefix(b"$")?;
+    if digits.is_empty() || (digits[0] == b'0' && digits.len() > 1) {
         return None;
     }
-    let digits = atom_bytes(t).strip_prefix(b"$")?;
-    if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
-        return None;
+    let mut number = 0i32;
+    for digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        number = (number.wrapping_mul(10)).wrapping_add((digit - b'0') as i32);
     }
-    std::str::from_utf8(digits).unwrap().parse().ok()
+    (number >= 0).then_some(number as i64)
 }
 
-fn is_any(t: u64) -> bool {
-    t & TAG_MASK == TAG_ATOM && atom_bytes(t) == b"_"
+fn is_any(t: Term) -> bool {
+    t.as_atom() == Some(b"_")
 }
 
 /// Collects the variables of a pattern. Fails if a map key is one.
-fn match_vars(pat: u64, out: &mut Vec<i64>) -> Result<(), ()> {
+fn match_vars(pat: Term, out: &mut Vec<i64>) -> Result<(), ()> {
     if let Some(n) = match_var(pat) {
         out.push(n);
-    } else if let Some(elems) = tuple_elems(pat) {
+    } else if let Some(elems) = pat.as_tuple() {
         for &e in elems {
             match_vars(e, out)?;
         }
-    } else if let Some(map) = MapRef::of(pat) {
-        for (key, value) in map.entries(SlotOrder::Up) {
+    } else if let Some(map) = pat.as_map() {
+        for (key, value) in map.pairs() {
             if is_any(key) || match_var(key).is_some() {
                 return Err(());
             }
             match_vars(value, out)?;
         }
-    } else if pat & TAG_MASK == TAG_CONS {
-        let p = (pat & !TAG_MASK) as *const u64;
-        match_vars(unsafe { *p }, out)?;
-        match_vars(unsafe { *p.add(1) }, out)?;
+    } else if let Some((head, tail)) = pat.as_cons() {
+        match_vars(head, out)?;
+        match_vars(tail, out)?;
     }
     Ok(())
 }
 
 /// Whether the pattern matches one term only.
-fn is_ground(pat: u64) -> bool {
-    if let Some(elems) = tuple_elems(pat) {
+fn is_ground(pat: Term) -> bool {
+    if let Some(elems) = pat.as_tuple() {
         return elems.iter().all(|&e| is_ground(e));
     }
-    if pat & TAG_MASK == TAG_CONS {
-        let p = (pat & !TAG_MASK) as *const u64;
-        return unsafe { is_ground(*p) && is_ground(*p.add(1)) };
+    if let Some((head, tail)) = pat.as_cons() {
+        return is_ground(head) && is_ground(tail);
     }
-    !is_any(pat) && match_var(pat).is_none() && MapRef::of(pat).is_none()
+    !is_any(pat) && match_var(pat).is_none() && pat.as_map().is_none()
 }
 
 /// The key of the only rows that can match.
-pub(crate) fn ground_key(roots: &Roots, clauses: &[Clause], keypos: usize) -> Option<u64> {
+pub(crate) fn ground_key<'h>(
+    heap: &'h Heap,
+    clauses: &[Clause],
+    keypos: usize,
+) -> Option<Term<'h>> {
     let [clause] = clauses else {
         return None;
     };
-    let key = *tuple_elems(roots.get(clause.head))?.get(keypos - 1)?;
+    let key = *heap.get(clause.head).as_tuple()?.get(keypos - 1)?;
     is_ground(key).then_some(key)
 }
 
 /// Whether each clause gives a tuple with the key of the row. This is the test
 /// of BEAM for `select_replace`. None is a spec that has no clauses.
-pub(crate) fn keeps_key(spec: u64, keypos: usize) -> Option<bool> {
-    let keeps = |clause: u64| -> Option<bool> {
-        let &[head, _, body] = tuple_elems(clause)? else {
-            return None;
-        };
-        let &[result] = &list_elems(body)?[..] else {
-            return Some(false);
-        };
-        if result == atom_intern(b"$_") {
-            return Some(true);
-        }
-        let key = |t: u64| tuple_elems(t)?.get(keypos - 1).copied();
-        let (new, literal) = match tuple_elems(result) {
-            Some(&[new]) => (key(new), false),
-            _ => (
-                option_pair(result).and_then(const_value).and_then(key),
-                true,
-            ),
-        };
-        let (Some(old), Some(new)) = (key(head), new) else {
-            return Some(false);
-        };
-        let small = ((keypos as u64) << 3) | TAG_SMALL;
-        let element = !literal
-            && tuple_elems(new) == Some(&[atom_intern(b"element"), small, atom_intern(b"$_")]);
-        Some(element || builds_match(old, new, literal))
-    };
-    let clauses = list_elems(spec)?;
-    let all: Option<Vec<bool>> = clauses.into_iter().map(keeps).collect();
-    Some(all?.iter().all(|&keeps| keeps))
+pub(crate) fn keeps_key(spec: Term, keypos: usize) -> Option<bool> {
+    let mut all = true;
+    for clause in spec.as_list()? {
+        all &= clause_keeps_key(clause, keypos)?;
+    }
+    Some(all)
 }
 
-fn const_value(pair: (&[u8], u64)) -> Option<u64> {
-    (pair.0 == b"const").then_some(pair.1)
+fn clause_keeps_key(clause: Term, keypos: usize) -> Option<bool> {
+    let &[head, _, body] = clause.as_tuple()? else {
+        return None;
+    };
+    let &[result] = &body.as_list()?[..] else {
+        return Some(false);
+    };
+    if result.as_atom() == Some(b"$_") {
+        return Some(true);
+    }
+    let (new, literal) = match result.as_tuple() {
+        Some(&[new]) => (key_at(new, keypos), false),
+        _ => (
+            const_value(result).and_then(|value| key_at(value, keypos)),
+            true,
+        ),
+    };
+    let (Some(old), Some(new)) = (key_at(head, keypos), new) else {
+        return Some(false);
+    };
+    let element = !literal
+        && matches!(new.as_tuple(), Some(&[name, position, object])
+            if name.as_atom() == Some(b"element")
+                && position.as_size() == Some(keypos)
+                && object.as_atom() == Some(b"$_"));
+    Some(element || builds_match(old, new, literal))
+}
+
+fn key_at(row: Term, keypos: usize) -> Option<Term> {
+    row.as_tuple()?.get(keypos - 1).copied()
+}
+
+/// The value of `{const, Value}`.
+fn const_value(t: Term) -> Option<Term> {
+    match t.as_option()? {
+        (b"const", value) => Some(value),
+        _ => None,
+    }
 }
 
 /// Whether the expression gives the term that the pattern matched. In a
 /// `literal`, a tuple and a variable stand for themselves. A map pattern does
 /// not tell the other pairs of the map.
-fn builds_match(pat: u64, expr: u64, literal: bool) -> bool {
-    if expr & TAG_MASK == TAG_CONS {
-        if pat & TAG_MASK != TAG_CONS {
-            return false;
-        }
-        let cell = |t: u64| unsafe {
-            let p = (t & !TAG_MASK) as *const u64;
-            (*p, *p.add(1))
-        };
-        let ((h, t), (eh, et)) = (cell(pat), cell(expr));
-        return builds_match(h, eh, literal) && builds_match(t, et, literal);
+fn builds_match(pat: Term, expr: Term, literal: bool) -> bool {
+    if let Some((expr_head, expr_tail)) = expr.as_cons() {
+        return pat.as_cons().is_some_and(|(head, tail)| {
+            builds_match(head, expr_head, literal) && builds_match(tail, expr_tail, literal)
+        });
     }
-    if let Some(elems) = tuple_elems(expr) {
-        if let (false, Some(value)) = (literal, option_pair(expr).and_then(const_value)) {
+    if let Some(elems) = expr.as_tuple() {
+        if let (false, Some(value)) = (literal, const_value(expr)) {
             return builds_match(pat, value, true);
         }
         let fields = match elems {
             _ if literal => Some(elems),
-            &[inner] => tuple_elems(inner),
+            &[inner] => inner.as_tuple(),
             _ => None,
         };
-        return match (tuple_elems(pat), fields) {
+        return match (pat.as_tuple(), fields) {
             (Some(pats), Some(fields)) => {
                 pats.len() == fields.len()
                     && (pats.iter().zip(fields)).all(|(&p, &e)| builds_match(p, e, literal))
@@ -320,236 +338,262 @@ fn builds_match(pat: u64, expr: u64, literal: bool) -> bool {
             _ => false,
         };
     }
-    if expr & TAG_MASK == TAG_ATOM {
-        let special = matches!(atom_bytes(expr), b"_" | b"$_" | b"$$");
-        return pat == expr && !special && !(literal && match_var(expr).is_some());
+    if let Some(name) = expr.as_atom() {
+        let special = matches!(name, b"_" | b"$_" | b"$$");
+        return pat.is(expr) && !special && !(literal && match_var(expr).is_some());
     }
-    MapRef::of(expr).is_none() && mana_rt_eq_exact(pat, expr) == 1
+    expr.as_map().is_none() && pat.eq_exact(expr)
 }
 
-fn parse_expr(roots: &mut Roots, t: u64, vars: &[i64]) -> Result<Expr, ()> {
+fn parse_expr(heap: &Heap, t: Term, vars: &[i64]) -> Result<Expr, ()> {
     if let Some(n) = match_var(t) {
         return vars.contains(&n).then_some(Expr::Var(n)).ok_or(());
     }
-    if t & TAG_MASK == TAG_ATOM {
-        return Ok(match atom_bytes(t) {
+    if let Some(name) = t.as_atom() {
+        return Ok(match name {
             b"$_" => Expr::Object,
             b"$$" => Expr::AllVars,
-            _ => Expr::Lit(roots.push(t)),
+            _ => Expr::Lit(heap.root(t)),
         });
     }
-    if let Some(elems) = tuple_elems(t) {
+    let parse_all = |elems: &[Term]| -> Result<Vec<Expr>, ()> {
+        elems.iter().map(|&e| parse_expr(heap, e, vars)).collect()
+    };
+    if let Some(elems) = t.as_tuple() {
         let (&first, args) = elems.split_first().ok_or(())?;
-        if let ([], Some(fields)) = (args, tuple_elems(first)) {
-            let fields: Result<_, _> = (fields.iter())
-                .map(|&e| parse_expr(roots, e, vars))
-                .collect();
-            return Ok(Expr::Tuple(fields?));
+        if let ([], Some(fields)) = (args, first.as_tuple()) {
+            return Ok(Expr::Tuple(parse_all(fields)?));
         }
-        if first & TAG_MASK != TAG_ATOM {
-            return Err(());
-        }
-        let name = atom_bytes(first);
+        let name = first.as_atom().ok_or(())?;
         if let (b"const", &[value]) = (name, args) {
-            return Ok(Expr::Lit(roots.push(value)));
+            return Ok(Expr::Lit(heap.root(value)));
         }
         let op = Op::find(name, args.len()).ok_or(())?;
-        let args: Result<_, _> = (args.iter()).map(|&e| parse_expr(roots, e, vars)).collect();
-        return Ok(Expr::Call(op, args?));
+        return Ok(Expr::Call(op, parse_all(args)?));
     }
-    if t & TAG_MASK == TAG_CONS && t != NIL {
-        let p = (t & !TAG_MASK) as *const u64;
-        let (h, tl) = unsafe { (*p, *p.add(1)) };
+    if let Some((head, tail)) = t.as_cons() {
         return Ok(Expr::Cons(
-            Box::new(parse_expr(roots, h, vars)?),
-            Box::new(parse_expr(roots, tl, vars)?),
+            Box::new(parse_expr(heap, head, vars)?),
+            Box::new(parse_expr(heap, tail, vars)?),
         ));
     }
-    if let Some(map) = MapRef::of(t) {
-        let mut pairs = Vec::with_capacity(map.size());
-        for (k, v) in map.entries(SlotOrder::Up) {
-            pairs.push((parse_expr(roots, k, vars)?, parse_expr(roots, v, vars)?));
-        }
-        return Ok(Expr::Map(pairs));
+    if let Some(map) = t.as_map() {
+        let pairs = map.pairs();
+        let pairs: Result<_, ()> = pairs
+            .map(|(k, v)| Ok((parse_expr(heap, k, vars)?, parse_expr(heap, v, vars)?)))
+            .collect();
+        return Ok(Expr::Map(pairs?));
     }
-    Ok(Expr::Lit(roots.push(t)))
+    Ok(Expr::Lit(heap.root(t)))
 }
 
-/// Whether the term matches the pattern of a clause. This does not allocate a
-/// term, and it does not look at the guards.
-pub(crate) fn may_match(roots: &Roots, clauses: &[Clause], t: u64) -> bool {
-    let mut vars = Vec::new();
+/// Whether the term matches the pattern of a clause. This does not look at the
+/// guards.
+pub(crate) fn may_match(heap: &Heap, clauses: &[Clause], t: Term) -> bool {
+    let mut vars = Vars::new();
     clauses.iter().any(|c| {
         vars.clear();
-        match_term(roots.get(c.head), t, &mut vars)
+        match_term(heap.get(c.head), t, &mut vars)
     })
 }
 
-/// The result of the first clause that matches the term at `object` in the root
-/// frame. The result is not rooted.
-pub(crate) fn run_match_spec(roots: &mut Roots, clauses: &[Clause], object: usize) -> Option<u64> {
-    let base = roots.len();
-    let result = clauses.iter().find_map(|clause| {
-        roots.truncate(base);
-        let mut found = Vec::new();
-        if !match_term(roots.get(clause.head), roots.get(object), &mut found) {
-            return None;
+/// The result of the first clause that matches `object`. It is the only root that
+/// this adds.
+pub(crate) fn run_match_spec(heap: &mut Heap, clauses: &[Clause], object: Root) -> Option<Root> {
+    let mark = heap.mark();
+    let mut vars = Vars::new();
+    for clause in clauses {
+        heap.truncate(mark);
+        if !bind(heap, clause, object, &mut vars) {
+            continue;
         }
-        found.sort_by_key(|&(n, _)| n);
-        let vars: Vec<(i64, usize)> = (found.into_iter())
-            .map(|(n, v)| (n, roots.push(v)))
-            .collect();
-        let row = Row {
+        let mut row = Row {
             object,
             vars: &vars,
+            in_body: false,
         };
-        let holds = (clause.guards.iter()).all(|g| eval(roots, g, &row) == Some(known().true_a));
-        holds.then(|| eval(roots, &clause.body, &row).unwrap_or_else(|| atom_intern(b"EXIT")))
-    });
-    roots.truncate(base);
-    result
+        let results = heap.mark();
+        let holds = clause.guards.iter().all(|guard| {
+            let value = eval(heap, guard, &row);
+            let holds = value.and_then(|value| heap.get(value).as_bool()) == Some(true);
+            heap.truncate(results);
+            holds
+        });
+        if holds {
+            row.in_body = true;
+            // Most bodies only name a term that has a root.
+            let result = match &clause.body {
+                Expr::Object => object,
+                Expr::Lit(literal) => *literal,
+                body => eval(heap, body, &row).expect("an error in a body is a value"),
+            };
+            return Some(heap.keep(mark, heap.get(result)));
+        }
+    }
+    heap.truncate(mark);
+    None
 }
 
-/// Indexes into the root frame.
+/// Whether the pattern of the clause matches. Then it roots the values of the
+/// variables and puts them in `vars`, in the order of the variables.
+fn bind(heap: &Heap, clause: &Clause, object: Root, vars: &mut Vars<Root>) -> bool {
+    let mut found = Vars::new();
+    if !match_term(heap.get(clause.head), heap.get(object), &mut found) {
+        return false;
+    }
+    found.sort_by_key(|&(n, _)| n);
+    vars.clear();
+    for &(n, value) in &found {
+        vars.push((n, heap.root(value)));
+    }
+    true
+}
+
 struct Row<'a> {
-    object: usize,
+    object: Root,
     /// In the order of the variables.
-    vars: &'a [(i64, usize)],
+    vars: &'a [(i64, Root)],
+    /// In a body, a call that fails has the value 'EXIT', and the rest goes on. In a
+    /// guard, it makes the whole guard false.
+    in_body: bool,
 }
 
-/// None is an error: it makes a guard false and a result 'EXIT'. The value is
-/// not rooted.
-fn eval(roots: &mut Roots, expr: &Expr, row: &Row) -> Option<u64> {
-    let base = roots.len();
-    let value = eval_unscoped(roots, expr, row, base);
-    roots.truncate(base);
+/// The value is the only root that this adds. None is an error in a guard, and adds
+/// none.
+#[inline]
+fn eval(heap: &mut Heap, expr: &Expr, row: &Row) -> Option<Root> {
+    match expr {
+        Expr::Object => return Some(heap.root(heap.get(row.object))),
+        Expr::Lit(literal) => return Some(heap.root(heap.get(*literal))),
+        Expr::Var(n) => {
+            let (_, value) = row.vars.iter().find(|(var, _)| var == n)?;
+            return Some(heap.root(heap.get(*value)));
+        }
+        _ => {}
+    }
+    let mark = heap.mark();
+    let value = eval_from(heap, expr, row, mark);
+    if value.is_none() {
+        heap.truncate(mark);
+        if row.in_body {
+            return Some(heap.root(Term::atom(b"EXIT")));
+        }
+    }
     value
 }
 
-fn eval_unscoped(roots: &mut Roots, expr: &Expr, row: &Row, base: usize) -> Option<u64> {
+/// `eval`, but an error can leave roots after `mark`, which is the newest one.
+fn eval_from(heap: &mut Heap, expr: &Expr, row: &Row, mark: Mark) -> Option<Root> {
     Some(match expr {
-        Expr::Object => roots.get(row.object),
-        Expr::Var(n) => {
-            let (_, i) = row.vars.iter().find(|(var, _)| var == n)?;
-            roots.get(*i)
-        }
-        Expr::Lit(i) => roots.get(*i),
+        Expr::Object | Expr::Lit(_) | Expr::Var(_) => unreachable!("`eval` has a value for it"),
         Expr::AllVars => {
-            let list = roots.push(NIL);
-            for &(_, i) in row.vars.iter().rev() {
-                let v = roots.get(i);
-                roots.prepend(list, v);
+            for &(_, value) in row.vars {
+                heap.root(heap.get(value));
             }
-            roots.get(list)
+            heap.list_from(mark)
         }
         Expr::Cons(head, tail) => {
-            for e in [head, tail] {
-                let v = eval(roots, e, row)?;
-                roots.push(v);
-            }
-            roots.cons(base, base + 1)
+            eval(heap, head, row)?;
+            eval(heap, tail, row)?;
+            heap.list_onto(mark)
         }
         Expr::Tuple(elems) => {
             for e in elems {
-                let v = eval(roots, e, row)?;
-                roots.push(v);
+                eval(heap, e, row)?;
             }
-            let t = alloc_nursery(roots.ctx, 1 + elems.len());
-            unsafe {
-                *t = ((elems.len() as u64) << 8) | KIND_TUPLE;
-                for i in 0..elems.len() {
-                    *t.add(1 + i) = roots.get(base + i);
-                }
-            }
-            t as u64
+            heap.tuple_from(mark)
         }
         Expr::Map(pairs) => {
             for e in pairs.iter().flat_map(|(k, v)| [k, v]) {
-                let v = eval(roots, e, row)?;
-                roots.push(v);
+                eval(heap, e, row)?;
             }
-            let n = pairs.len();
-            let m = alloc_nursery(roots.ctx, 1 + 2 * n);
-            unsafe {
-                *m = ((n as u64) << 8) | KIND_MAP;
-                for i in 0..n {
-                    *m.add(1 + i) = roots.get(base + 2 * i);
-                    *m.add(1 + n + i) = roots.get(base + 2 * i + 1);
-                }
-            }
-            mana_rt_map_norm(roots.ctx, m as u64)
+            heap.map_from(mark)
         }
         Expr::Call(op @ (Op::Andalso | Op::Orelse), args) => {
             let stop = *op == Op::Orelse;
             let (last, init) = args.split_last()?;
             for e in init {
-                if as_bool(eval(roots, e, row)?)? == stop {
-                    return Some(bool_term(stop));
+                let value = eval(heap, e, row)?;
+                let value = heap.get(value).as_bool()?;
+                heap.truncate(mark);
+                if value == stop {
+                    return Some(heap.root(Term::bool(stop)));
                 }
             }
-            eval(roots, last, row)?
+            eval(heap, last, row)?
         }
         Expr::Call(op, args) => {
             for e in args {
-                let v = eval(roots, e, row)?;
-                roots.push(v);
+                eval(heap, e, row)?;
             }
-            return call(roots, *op, base);
+            return call(heap, *op, mark);
         }
     })
 }
 
-pub(crate) fn as_bool(t: u64) -> Option<bool> {
-    match t {
-        t if t == known().true_a => Some(true),
-        t if t == known().false_a => Some(false),
-        _ => None,
+/// Replaces the roots after `mark`, which are the arguments, with the result of a
+/// function.
+fn call(heap: &mut Heap, op: Op, mark: Mark) -> Option<Root> {
+    if op != Op::BinaryPart {
+        let value = call_in_place(heap, op, mark)?;
+        return Some(heap.keep(mark, value));
     }
+    if heap.count(mark) == 2 {
+        let &[start, len] = heap.get(mark.root(1)).as_tuple()? else {
+            return None;
+        };
+        heap.truncate(mark.after(1));
+        heap.root(start);
+        heap.root(len);
+    }
+    let part = heap.binary_part(mark.root(0), mark.root(1), mark.root(2))?;
+    Some(heap.keep(mark, heap.get(part)))
 }
 
-fn small(n: usize) -> u64 {
-    ((n as u64) << 3) | TAG_SMALL
-}
-
-/// Calls a function with the terms from `base` on in the root frame.
-fn call(roots: &mut Roots, op: Op, base: usize) -> Option<u64> {
-    let args: Vec<u64> = (base..roots.len()).map(|i| roots.get(i)).collect();
-    let a = args.first().copied().unwrap_or(NIL);
-    let b = args.get(1).copied().unwrap_or(NIL);
-    let int = |t: u64| (t & TAG_MASK == TAG_SMALL).then_some(t as i64 >> 3);
-    let header = |t: u64| (t & TAG_MASK == TAG_BOXED).then(|| unsafe { *(t as *const u64) } & 0xff);
-    let is_integer = |t: u64| int(t).is_some() || header(t) == Some(KIND_BIGNUM);
-    let test = |v: bool| Some(bool_term(v));
-    // The functions of the runtime that raise.
-    let raising = |v: u64| (v != EXC_SENTINEL).then_some(v);
+/// A function that never collects, with the roots after `mark` as its arguments.
+fn call_in_place<'h>(heap: &'h Heap, op: Op, mark: Mark) -> Option<Term<'h>> {
+    let args: SmallVec<[Term; 4]> = heap.since(mark).collect();
+    let a = args.first().copied().unwrap_or(Term::NIL);
+    let b = args.get(1).copied().unwrap_or(Term::NIL);
+    let test = |v: bool| -> Option<Term<'h>> { Some(Term::bool(v)) };
+    let size = |n: usize| -> Option<Term<'h>> { Some(Term::size(n)) };
     match op {
-        Op::IsAtom => test(a & TAG_MASK == TAG_ATOM),
-        Op::IsFloat => test(header(a) == Some(KIND_FLOAT)),
-        Op::IsInteger => test(is_integer(a)),
-        Op::IsList => test(a == NIL || a & TAG_MASK == TAG_CONS),
-        Op::IsNumber => test(is_integer(a) || header(a) == Some(KIND_FLOAT)),
-        Op::IsPid => test(pid_id(a).is_some()),
-        Op::IsPort => test(port_id(a).is_some()),
-        Op::IsReference => test(a & 0xF == REF_TAG4),
-        Op::IsTuple => test(tuple_elems(a).is_some()),
-        Op::IsMap => test(MapRef::of(a).is_some()),
-        Op::IsMapKey => test(MapRef::of(b)?.get(a).is_some()),
-        Op::IsBinary => test(bin_parts(a).is_some()),
-        Op::IsBoolean => test(as_bool(a).is_some()),
-        Op::IsFunction if args.len() == 1 => test(fun_arity(a).is_some()),
+        Op::IsAtom => test(a.as_atom().is_some()),
+        Op::IsFloat => test(a.is_float()),
+        Op::IsInteger => test(a.is_integer()),
+        Op::IsList => test(a.is_nil() || a.as_cons().is_some()),
+        Op::IsNumber => test(a.is_number()),
+        Op::IsPid => test(a.as_pid().is_some()),
+        Op::IsPort => test(a.is_port()),
+        Op::IsReference => test(a.is_reference()),
+        Op::IsTuple => test(a.as_tuple().is_some()),
+        Op::IsMap => test(a.as_map().is_some()),
+        Op::IsMapKey => test(b.as_map()?.get(a).is_some()),
+        Op::IsBinary => test(a.as_bytes().is_some()),
+        Op::IsBoolean => test(a.as_bool().is_some()),
+        Op::IsFunction if args.len() == 1 => test(a.fun_arity().is_some()),
         Op::IsFunction => {
-            let arity = usize::try_from(int(b)?).ok()?;
-            test(fun_arity(a) == Some(arity))
+            if !b.is_integer() || b.compare(Term::size(0), true).is_lt() {
+                return None;
+            }
+            test(
+                a.fun_arity()
+                    .is_some_and(|arity| b.as_size() == Some(arity)),
+            )
         }
         Op::IsRecord => {
-            let size = usize::try_from(int(args[2])?).ok()?;
-            let fields = tuple_elems(a);
-            test(fields.is_some_and(|f| f.len() == size && f.first() == Some(&b)))
+            b.as_atom()?;
+            let size = args[2].as_small()?;
+            let fields = a.as_tuple();
+            test(
+                fields
+                    .is_some_and(|f| f.len() as i64 == size && f.first().is_some_and(|f| f.is(b))),
+            )
         }
-        Op::Not => test(!as_bool(a)?),
-        Op::Xor => test(as_bool(a)? != as_bool(b)?),
+        Op::Not => test(!a.as_bool()?),
+        Op::Xor => test(a.as_bool()? != b.as_bool()?),
         Op::And | Op::Or => {
-            let values: Vec<bool> = args.iter().map(|&t| as_bool(t)).collect::<Option<_>>()?;
+            let values: Vec<bool> = args.iter().map(|t| t.as_bool()).collect::<Option<_>>()?;
             test(if op == Op::And {
                 values.iter().all(|&v| v)
             } else {
@@ -557,177 +601,154 @@ fn call(roots: &mut Roots, op: Op, base: usize) -> Option<u64> {
             })
         }
         Op::Andalso | Op::Orelse => unreachable!("they do not evaluate every operand"),
-        Op::Arith(code) => raising(mana_rt_arith(roots.ctx, code, a, b)),
-        Op::Plus => (type_rank(a) == 0).then_some(a),
+        Op::Arith(code) => heap.arith(code, a, b),
+        Op::Plus => a.is_number().then_some(a),
         Op::Compare(order) => test(match order {
-            Order::Lt => compare_terms(a, b, false).is_lt(),
-            Order::Le => compare_terms(a, b, false).is_le(),
-            Order::Gt => compare_terms(a, b, false).is_gt(),
-            Order::Ge => compare_terms(a, b, false).is_ge(),
-            Order::Eq => mana_rt_equal(a, b) == 1,
-            Order::Ne => mana_rt_equal(a, b) == 0,
-            Order::ExactEq => mana_rt_eq_exact(a, b) == 1,
-            Order::ExactNe => mana_rt_eq_exact(a, b) != 1,
+            Order::Lt => a.compare(b, false).is_lt(),
+            Order::Le => a.compare(b, false).is_le(),
+            Order::Gt => a.compare(b, false).is_gt(),
+            Order::Ge => a.compare(b, false).is_ge(),
+            Order::Eq => a.equal(b),
+            Order::Ne => !a.equal(b),
+            Order::ExactEq => a.eq_exact(b),
+            Order::ExactNe => !a.eq_exact(b),
         }),
-        Op::Round(mode) => raising(mana_rt_f2i(roots.ctx, mode, a)),
-        Op::Float => raising(mana_rt_to_float(roots.ctx, a)),
-        Op::Min if compare_terms(b, a, false).is_lt() => Some(b),
-        Op::Max if compare_terms(b, a, false).is_gt() => Some(b),
+        Op::Round(mode) => heap.round(mode, a),
+        Op::Float => heap.to_float(a),
+        Op::Min if b.compare(a, false).is_lt() => Some(b),
+        Op::Max if b.compare(a, false).is_gt() => Some(b),
         Op::Min | Op::Max => Some(a),
         Op::Element => {
-            let i = usize::try_from(int(a)? - 1).ok()?;
-            tuple_elems(b)?.get(i).copied()
+            let i = usize::try_from(a.as_small()? - 1).ok()?;
+            b.as_tuple()?.get(i).copied()
         }
-        Op::MapGet => MapRef::of(b)?.get(a),
-        Op::MapSize => Some(small(MapRef::of(a)?.size())),
-        Op::TupleSize => Some(small(tuple_elems(a)?.len())),
-        Op::ByteSize => Some(small(bin_parts(a)?.1)),
-        Op::BitSize => Some(small(bin_parts(a)?.1 * 8)),
-        Op::Size => match tuple_elems(a) {
-            Some(elems) => Some(small(elems.len())),
-            None => Some(small(bin_parts(a)?.1)),
+        Op::MapGet => b.as_map()?.get(a),
+        Op::MapSize => size(a.as_map()?.size()),
+        Op::TupleSize => size(a.as_tuple()?.len()),
+        Op::ByteSize => size(a.as_bytes()?.len()),
+        Op::BitSize => size(a.as_bytes()?.len() * 8),
+        Op::Size => match a.as_tuple() {
+            Some(elems) => size(elems.len()),
+            None => size(a.as_bytes()?.len()),
         },
-        Op::Length => Some(small(proper_list_len(a, usize::MAX)?)),
-        Op::Hd | Op::Tl => {
-            let cell = (a & TAG_MASK == TAG_CONS).then_some((a & !TAG_MASK) as *const u64)?;
-            Some(unsafe { *cell.add((op == Op::Tl) as usize) })
-        }
-        Op::BinaryPart => {
-            let (start, len) = match args.get(2) {
-                Some(&len) => (b, len),
-                None => match tuple_elems(b)? {
-                    &[start, len] => (start, len),
-                    _ => return None,
-                },
-            };
-            raising(mana_rt_binary_part(roots.ctx, a, start, len))
-        }
-        Op::Node if args.is_empty() => Some(node_name()),
-        Op::Node => raising(mana_rt_node1(roots.ctx, a)),
-        Op::SelfPid => Some(make_pid(roots.ctx.current)),
+        Op::Length => size(a.list_len()?),
+        Op::Hd => Some(a.as_cons()?.0),
+        Op::Tl => Some(a.as_cons()?.1),
+        Op::BinaryPart => unreachable!("it can collect"),
+        Op::Node if args.is_empty() => Some(Term::this_node()),
+        Op::Node => a.node(),
+        Op::SelfPid => Some(Term::pid(heap.current())),
     }
 }
 
-fn match_term(pat: u64, val: u64, vars: &mut Vec<(i64, u64)>) -> bool {
-    if pat & TAG_MASK == TAG_ATOM {
+/// The variables of a pattern with their values. Most patterns have few.
+type Vars<T> = SmallVec<[(i64, T); 4]>;
+
+fn match_term<'h>(pat: Term<'h>, val: Term<'h>, vars: &mut Vars<Term<'h>>) -> bool {
+    if pat.as_atom().is_some() {
         if is_any(pat) {
             return true;
         }
         let Some(n) = match_var(pat) else {
-            return pat == val;
+            return pat.is(val);
         };
         // A variable that occurs twice must match the same term.
         if let Some(&(_, bound)) = vars.iter().find(|&&(var, _)| var == n) {
-            return mana_rt_eq_exact(bound, val) == 1;
+            return bound.eq_exact(val);
         }
         vars.push((n, val));
         return true;
     }
-    if let (Some(pats), Some(vals)) = (tuple_elems(pat), tuple_elems(val)) {
+    if let (Some(pats), Some(vals)) = (pat.as_tuple(), val.as_tuple()) {
         return pats.len() == vals.len()
             && (pats.iter().zip(vals)).all(|(&p, &v)| match_term(p, v, vars));
     }
-    if let (Some(pats), Some(map)) = (MapRef::of(pat), MapRef::of(val)) {
-        return (pats.entries(SlotOrder::Up))
-            .all(|(key, pat)| (map.get(key)).is_some_and(|val| match_term(pat, val, vars)));
+    if let (Some(pats), Some(map)) = (pat.as_map(), val.as_map()) {
+        return (pats.pairs())
+            .all(|(key, value)| map.get(key).is_some_and(|v| match_term(value, v, vars)));
     }
-    if pat & TAG_MASK == TAG_CONS && val & TAG_MASK == TAG_CONS {
-        let (pp, vp) = (
-            (pat & !TAG_MASK) as *const u64,
-            (val & !TAG_MASK) as *const u64,
-        );
-        return unsafe { match_term(*pp, *vp, vars) && match_term(*pp.add(1), *vp.add(1), vars) };
+    if let (Some((pat_head, pat_tail)), Some((head, tail))) = (pat.as_cons(), val.as_cons()) {
+        return match_term(pat_head, head, vars) && match_term(pat_tail, tail, vars);
     }
-    mana_rt_eq_exact(pat, val) == 1
+    pat.eq_exact(val)
 }
 
 /// A compiled specification is `{mana_match_spec, Spec}`.
 pub(crate) const COMPILED: &[u8] = b"mana_match_spec";
 
-pub(crate) fn compiled_spec(t: u64) -> Option<u64> {
-    match option_pair(t)? {
+pub(crate) fn compiled_spec(t: Term) -> Option<Term> {
+    match t.as_option()? {
         (COMPILED, spec) => Some(spec),
         _ => None,
     }
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_match_spec_compile(ctx: *mut ProcCtx, spec: u64) -> u64 {
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    let spec = roots.push(spec);
-    let term = roots.get(spec);
-    if parse_match_spec(&mut roots, term).is_err() {
-        return raise_badarg(roots.ctx);
+pub extern "C" fn mana_rt_match_spec_compile(ctx: Ctx, spec: Arg) -> Ret {
+    let (mut heap, [spec]) = Heap::enter(ctx, [spec]);
+    if !parse_match_spec(&heap, heap.get(spec)).is_ok_and(|clauses| !clauses.is_empty()) {
+        return heap.badarg();
     }
-    let term = roots.get(spec);
-    pair_term(roots.ctx, COMPILED, term)
+    let compiled = heap.tuple(&[Term::atom(COMPILED).into(), spec.into()]);
+    heap.ret(compiled)
 }
 
 #[no_mangle]
-pub extern "C" fn mana_rt_is_compiled_ms(_ctx: *mut ProcCtx, t: u64) -> u64 {
-    bool_term(compiled_spec(t).is_some())
+pub extern "C" fn mana_rt_is_compiled_ms(ctx: Ctx, t: Arg) -> Ret {
+    let (heap, [t]) = Heap::enter(ctx, [t]);
+    Term::bool(compiled_spec(heap.get(t)).is_some()).into()
 }
 
 /// `ets:match_spec_run_r/3`: the results in reverse order, before `acc`.
 #[no_mangle]
-pub extern "C" fn mana_rt_match_spec_run(
-    ctx: *mut ProcCtx,
-    list: u64,
-    compiled: u64,
-    acc: u64,
-) -> u64 {
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    let acc = roots.push(acc);
-    let (Some(terms), Some(spec)) = (list_elems(list), compiled_spec(compiled)) else {
-        return raise_badarg(roots.ctx);
+pub extern "C" fn mana_rt_match_spec_run(ctx: Ctx, list: Arg, compiled: Arg, acc: Arg) -> Ret {
+    let (mut heap, [list, compiled, acc]) = Heap::enter(ctx, [list, compiled, acc]);
+    let first = heap.mark();
+    let Some(terms) = heap.get(list).as_list() else {
+        return heap.badarg();
     };
-    let first = roots.len();
-    for &t in &terms {
-        roots.push(t);
+    let count = terms.len();
+    for t in terms {
+        heap.root(t);
     }
-    let Ok(clauses) = parse_match_spec(&mut roots, spec) else {
-        return raise_badarg(roots.ctx);
+    let Some(spec) = compiled_spec(heap.get(compiled)) else {
+        return heap.badarg();
     };
-    for i in first..first + terms.len() {
-        if let Some(v) = run_match_spec(&mut roots, &clauses, i) {
-            roots.prepend(acc, v);
+    let Ok(clauses) = parse_match_spec(&heap, spec) else {
+        return heap.badarg();
+    };
+    let results = heap.mark();
+    for i in 0..count {
+        if let Some(v) = run_match_spec(&mut heap, &clauses, first.root(i)) {
+            heap.prepend(acc, v);
+            heap.truncate(results);
         }
     }
-    roots.get(acc)
+    heap.ret(acc)
 }
 
 /// `erlang:match_spec_test/3`, for the type `table`.
 #[no_mangle]
-pub extern "C" fn mana_rt_match_spec_test(
-    ctx: *mut ProcCtx,
-    term: u64,
-    spec: u64,
-    kind: u64,
-) -> u64 {
-    let mut roots = Roots::new(unsafe { &mut *ctx });
-    if kind != atom_intern(b"table") {
-        return raise_badarg(roots.ctx);
+pub extern "C" fn mana_rt_match_spec_test(ctx: Ctx, term: Arg, spec: Arg, kind: Arg) -> Ret {
+    let (mut heap, [term, spec, kind]) = Heap::enter(ctx, [term, spec, kind]);
+    if heap.get(kind).as_atom() != Some(b"table") {
+        return heap.badarg();
     }
-    let term = roots.push(term);
-    if tuple_elems(roots.get(term)).is_none() {
-        return raise_badarg(roots.ctx);
-    }
-    let Ok(clauses) = parse_match_spec(&mut roots, spec) else {
-        let text = shared_byte_list(roots.ctx, b"invalid match specification");
-        let error = Promoted::immediate(atom_error());
-        let reason = shared_tuple(roots.ctx, &[error, text]);
-        let reasons = shared_list(roots.ctx, &[reason]);
-        return shared_tuple(roots.ctx, &[error, reasons]).term();
+    let clauses = parse_match_spec(&heap, heap.get(spec));
+    let Some(clauses) = clauses.ok().filter(|clauses| !clauses.is_empty()) else {
+        let text = heap.byte_list(b"invalid match specification");
+        let error = Term::atom(b"error");
+        let reason = heap.tuple(&[error.into(), text.into()]);
+        let reasons = heap.root(Term::NIL);
+        heap.prepend(reasons, reason);
+        let result = heap.tuple(&[error.into(), reasons.into()]);
+        return heap.ret(result);
     };
-    let result = run_match_spec(&mut roots, &clauses, term);
-    let result = roots.push(result.unwrap_or(known().false_a));
-    let t = alloc_nursery(roots.ctx, 5);
-    unsafe {
-        *t = (4 << 8) | KIND_TUPLE;
-        *t.add(1) = known().ok;
-        *t.add(2) = roots.get(result);
-        *t.add(3) = NIL;
-        *t.add(4) = NIL;
-    }
-    t as u64
+    let result = match run_match_spec(&mut heap, &clauses, term) {
+        Some(result) => result,
+        None => heap.root(Term::bool(false)),
+    };
+    let nil = Term::NIL.into();
+    let result = heap.tuple(&[Term::atom(b"ok").into(), result.into(), nil, nil]);
+    heap.ret(result)
 }

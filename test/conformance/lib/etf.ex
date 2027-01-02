@@ -11,6 +11,7 @@ defmodule Conf.Etf do
 
   def go do
     references()
+    options()
     me = self()
     ref = make_ref()
 
@@ -54,9 +55,39 @@ defmodule Conf.Etf do
           <<131, 88, 97, 1, 0::96>>,
           <<131, 90, 0, 9, 119, 13, "nonode@nohost", 0::32>>,
           <<131, 113, 97, 1, 119, 1, "a", 97, 1>>,
-          <<131, 113, 119, 1, "a", 119, 1, "a", 98, 1::32>>
+          <<131, 113, 119, 1, "a", 119, 1, "a", 98, 1::32>>,
+          # A map with the same key twice.
+          <<131, 116, 2::32, 97, 1, 97, 2, 97, 1, 97, 3>>,
+          <<131, 108, 1::32, 116, 2::32, 119, 1, "a", 97, 2, 119, 1, "a", 97, 2, 106>>
         ] do
       IO.inspect(badarg(fn -> :erlang.binary_to_term(bytes) end))
+    end
+  end
+
+  # An option that BEAM does not know must not be lost: it can be a misspelt `safe`.
+  defp options do
+    bytes = :erlang.term_to_binary(1)
+
+    for opts <- [[], [:safe, :safe], [:used, :safe], [:x], [:safe, :x], [:safe | :x], [x: 1], :x] do
+      IO.inspect({opts, badarg(fn -> :erlang.binary_to_term(bytes, opts) end)})
+    end
+
+    for opts <- [
+          [],
+          [:deterministic],
+          [:compressed],
+          [compressed: 9],
+          [compressed: 10],
+          [minor_version: 2],
+          [minor_version: 3],
+          [:foo],
+          [:deterministic, :foo],
+          [:local, :deterministic],
+          [:deterministic | :x],
+          :deterministic
+        ] do
+      bytes = badarg(fn -> :erlang.term_to_binary({1.5, :a}, opts) end)
+      IO.inspect({opts, bytes, badarg(fn -> :erlang.external_size({1.5, :a}, opts) end)})
     end
   end
 

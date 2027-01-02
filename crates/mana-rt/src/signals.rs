@@ -32,14 +32,19 @@ pub(crate) fn push_and_wake(ctx: &mut ProcCtx, id: usize, msg: Promoted) {
 }
 
 pub(crate) fn push_all_and_wake(ctx: &mut ProcCtx, id: usize, msgs: &[Promoted]) {
-    let Some(cell) = proc_ref(ctx.global, id) else {
-        return;
-    };
-    let p = unsafe { &*cell.0.get() };
+    if let Some(p) = push_all(ctx, id, msgs) {
+        wake(ctx, id, p);
+    }
+}
+
+/// The caller must `wake` the process. This takes no lock of a process, so the caller
+/// can hold the lock of a resource.
+pub(crate) fn push_all(ctx: &ProcCtx, id: usize, msgs: &[Promoted]) -> Option<&'static Process> {
+    let p = unsafe { &*proc_ref(ctx.global, id)?.0.get() };
     for &msg in msgs {
         push(p, msg);
     }
-    wake(ctx, id, p);
+    Some(p)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -161,7 +166,7 @@ pub(crate) fn process_death(ctx: &mut ProcCtx, pid: usize, reason: Promoted) {
         p.saved_roots = 0;
         ctx.free_stacks.give(coro);
     }
-    ets_owner_died(ctx, pid);
+    ets_owner_died(ctx.into(), pid);
     if p.fixes_tables.load(Ordering::Acquire) {
         unfix_tables(pid);
     }
